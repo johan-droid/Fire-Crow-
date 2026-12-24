@@ -3,7 +3,7 @@ services:
     name: firecrow-backend
     env: docker
     dockerfilePath: backend/Dockerfile
-    dockerContext: backend
+    dockerContext: .
     region: oregon
     plan: free
     healthCheckPath: /health
@@ -43,6 +43,12 @@ services:
         value: "none"
       - key: AUTH_COOKIE_SECURE
         value: "true"
+      # GitHub OAuth login (`/api/v1/auth/github`). The OAuth App callback URL
+      # must be https://<render-service-host>/api/v1/auth/github/callback.
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
       # Scanner execution backend. "container" (default) runs pinned scanner
       # images through a Docker daemon; "native" runs the pinned scanner
       # binaries directly as hardened subprocesses and needs NO daemon — this is

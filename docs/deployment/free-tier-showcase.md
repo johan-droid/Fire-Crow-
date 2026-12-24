@@ -79,6 +79,8 @@ Review and complete the environment variables in the Render Dashboard under **fi
 | `CORS_ORIGINS` | `https://your-firecrow-app.vercel.app` | Whitelisted cross-origin origin |
 | `AUTH_COOKIE_SAMESITE` | `none` | **Critical for Cross-Origin Auth**: Allows browsers to send session cookies between Vercel and Render |
 | `AUTH_COOKIE_SECURE` | `true` | Mandated by modern browsers when `SameSite=none` is used |
+| `GITHUB_CLIENT_ID` | `Iv1...` | GitHub OAuth App client ID used by `/api/v1/auth/github` |
+| `GITHUB_CLIENT_SECRET` | `...` | GitHub OAuth App client secret; callback URL is `https://<render-service-host>/api/v1/auth/github/callback` |
 | `DOCKER_HOST` | `tcp://<proxy-mesh-hostname>:2375` | Endpoint of the least-privilege Docker socket proxy, reachable **only** over an authenticated private network (Tailscale/WireGuard mesh) — never a public IP |
 | `GEMINI_API_KEY` | `AIzaSy...` | Google Gemini API key for automated executive narrative reports |
 | `GEMINI_MODEL` | `gemini-1.5-flash` | Optimized model for fast, deterministic security summaries |

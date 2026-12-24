@@ -911,6 +911,36 @@ mod port_contract_tests {
         );
     }
 
+    /// The Docker build needs the repository root as its context because
+    /// `backend/Cargo.toml` path-depends on `../crates/firecrow-core`. A
+    /// backend-only context makes every Render/Compose build fail at
+    /// `cargo build` with "no matching package named firecrow-core found".
+    #[test]
+    fn docker_build_context_includes_the_workspace_core_crate() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let render = std::fs::read_to_string(format!("{manifest}/../render.yaml"))
+            .expect("render.yaml must be readable");
+        let dockerfile = std::fs::read_to_string(format!("{manifest}/Dockerfile"))
+            .expect("Dockerfile must be readable");
+        let compose = std::fs::read_to_string(format!("{manifest}/../docker-compose.yml"))
+            .expect("docker-compose.yml must be readable");
+
+        assert!(
+            render.lines().any(|l| l.trim() == "dockerContext: ."),
+            "render.yaml must build from the repository root so crates/firecrow-core is in context"
+        );
+        assert!(
+            compose.contains(
+                "  backend:\n    build:\n      context: .\n      dockerfile: backend/Dockerfile"
+            ),
+            "docker-compose backend must build backend/Dockerfile from the repository root"
+        );
+        assert!(
+            dockerfile.contains("crates/firecrow-core"),
+            "backend/Dockerfile must copy crates/firecrow-core into the builder stage"
+        );
+    }
+
     #[test]
     fn docker_healthcheck_must_follow_the_runtime_port() {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Dockerfile"))

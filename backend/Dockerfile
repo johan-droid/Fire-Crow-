@@ -9,11 +9,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy backend manifests and source code
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-COPY migrations ./migrations
-COPY scanners ./scanners
+# Copy backend manifests and source code. The build context is the repository
+# root because backend/Cargo.toml depends on the workspace crate
+# ../crates/firecrow-core. Stage that crate at /crates/firecrow-core so the
+# path resolves from /app and the compile-time CARGO_MANIFEST_DIR stays /app
+# (workspace dirs and scanner rule packs are copied there below).
+COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/src ./src
+COPY backend/migrations ./migrations
+COPY backend/scanners ./scanners
+COPY crates/firecrow-core /crates/firecrow-core
 
 # Build release binary with optimization
 RUN cargo build --release --locked --bin firecrow-backend

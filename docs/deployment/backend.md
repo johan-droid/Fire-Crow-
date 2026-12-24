@@ -8,39 +8,12 @@ This guide documents the production deployment of the FireCrow Axum backend serv
 
 The backend is packaged using a multi-stage Docker build optimizing for small image size and minimal attack surface:
 
-```dockerfile
-# Stage 1: Build binary
-FROM rust:1-bookworm AS builder
-WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-COPY scanners ./scanners
-RUN cargo build --release --locked
-
-# Stage 2: Minimal runtime image
-FROM debian:bookworm-slim AS runner
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    libssl3 \
-    docker.io \
-    curl \
- && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /app
-COPY --from=builder /app/target/release/firecrow /app/firecrow
-COPY --from=builder /app/scanners /app/scanners
-COPY migrations /app/migrations
-
-ENV PORT=8080
-ENV HOST=0.0.0.0
-ENV WORK_DIR=/tmp/firecrow
-
-EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -f http://localhost:8080/health || exit 1
-
-ENTRYPOINT ["/app/firecrow"]
-```
+`backend/Cargo.toml` depends on the workspace crate `../crates/firecrow-core`,
+so the Docker build context must be the repository root (not `backend/`). The
+build stage stages that crate at `/crates/firecrow-core`, which lets the
+dependency path resolve from `/app` while keeping
+`CARGO_MANIFEST_DIR == /app` for the runtime workspace directories and scanner
+rule pack. The authoritative Dockerfile lives at `backend/Dockerfile`.
 
 ---
 
@@ -52,7 +25,7 @@ services:
     name: firecrow-backend
     env: docker
     dockerfilePath: backend/Dockerfile
-    dockerContext: backend
+    dockerContext: .
     plan: free
     region: oregon
     healthCheckPath: /health
