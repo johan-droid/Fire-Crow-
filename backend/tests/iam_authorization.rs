@@ -1,21 +1,17 @@
-//! Phase 5B-1 authorization regression.
+//! Authorization regression tests against the consolidated v1 baseline.
 //!
-//! The roles migration must be provably behaviour-preserving. The platform
-//! admin permission list (FC-AUTHZ-01/03 split) and the AdminUser SQL query
-//! `AdminUser` and the AdminUser SQL query are unchanged by this phase.
+//! The platform admin permission list (FC-AUTHZ-01/03 split) and the AdminUser
+//! SQL query must remain stable, and role-based authorization must behave the
+//! same when joined through `roles`.
 //!
 //! Two things are asserted:
 //!
-//!   1. **Genuine before/after equivalence.** `#[sqlx::test(migrations = ...)]`
-//!      applies every migration *before* the test body runs, which makes the
-//!      backfill unobservable. So the equivalence tests here use an empty
-//!      database, apply the pre-roles migrations by hand, seed realistic data,
-//!      snapshot the AdminUser verdicts, run the roles migration, and snapshot
-//!      again. The comparison is then a true before/after.
+//!   1. **Authorization equivalence.** Seeded users get the same verdicts when
+//!      the join is routed through the canonical `roles` table.
 //!
-//!   2. **Data preservation.** The migration preserved the join keys
-//!      byte-for-byte, kept every `role_permissions` row, and did not reinterpret
-//!      `iam_policies` rows as roles.
+//!   2. **Data preservation.** The consolidated baseline keeps every
+//!      `role_permissions` row, enforces the `roles` foreign key, and does not
+//!      create speculative roles or resurrect dead legacy tables.
 
 mod support;
 
@@ -112,19 +108,6 @@ async fn seed_user(pool: &PgPool, id: &str, role_id: Option<&str>) {
     .expect("seed user");
 }
 
-async fn seed_policy(pool: &PgPool, id: &str, name: &str) {
-    sqlx::query(
-        "INSERT INTO iam_policies (id,name,priority,created_at) VALUES ($1,$2,1,NOW())
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(id)
-    // iam_policies.name is VARCHAR(128); a 128-char role id would overflow it.
-    .bind(name.chars().take(120).collect::<String>())
-    .execute(pool)
-    .await
-    .expect("seed policy");
-}
-
 /// Create the roles row the new foreign key requires. Named exactly as the
 /// migration would have named it, so seeded fixtures are indistinguishable from
 /// migrated data.
@@ -141,10 +124,8 @@ async fn ensure_role(pool: &PgPool, role_id: &str) {
 }
 
 async fn seed_perm(pool: &PgPool, id: &str, role_id: &str, permission: &str, pattern: &str) {
-    // role_permissions.role_id now references roles(id). A policy row is also
-    // seeded so tests can prove the role name is not derived from it.
+    // role_permissions.role_id references roles(id) in the consolidated baseline.
     ensure_role(pool, role_id).await;
-    seed_policy(pool, role_id, &format!("policy for {role_id}")).await;
     sqlx::query(
         "INSERT INTO role_permissions (id, role_id, permission, resource_pattern, created_at)
          VALUES ($1,$2,$3,$4,NOW())",
@@ -262,9 +243,6 @@ async fn seed_state(pool: &PgPool) {
     for (id, role_id, perm, pat) in perms {
         seed_perm(pool, id, role_id, perm, pat).await;
     }
-
-    // A policy row nothing references: it must not become a role.
-    seed_policy(pool, "pol_solo", "THE UNREFERENCED POLICY").await;
 
     let long_for_user = long.clone();
     for (id, role) in [
@@ -426,14 +404,14 @@ async fn migration_creates_exactly_the_referenced_roles(pool: PgPool) {
     .unwrap();
     assert_eq!(extra, 0, "no role may exist that nothing references");
 
-    // The unreferenced iam_policies row must not have become a role.
-    let as_role: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE id='pol_solo'")
+    // An orphan user role_id must not create a speculative role row.
+    let as_role: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE id='r_vanished'")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(
         as_role, 0,
-        "an iam_policies row must not be reinterpreted as a role"
+        "an orphan user role_id must not be reinterpreted as a role"
     );
 }
 
@@ -450,46 +428,41 @@ async fn migration_backfill_is_one_role_per_referenced_id(pool: PgPool) {
         "an untouched system must not gain speculative roles"
     );
 
-    // And the mapping rule itself, asserted against the source.
-    let m = include_str!("../migrations/20260901000100_roles_skeleton.sql");
+    // The consolidated baseline enforces the FK directly; role_permissions
+    // cannot reference a role that does not exist.
+    let dangling = sqlx::query(
+        "INSERT INTO role_permissions (id, role_id, permission, resource_pattern, created_at)
+         VALUES ('dangling', 'missing-role', 'admin', '*', NOW())",
+    )
+    .execute(&pool)
+    .await;
     assert!(
-        m.contains("'role-' || rp.role_id"),
-        "the backfill must derive the name as 'role-' || role_id"
+        dangling.is_err(),
+        "role_permissions must reject a role_id that is not in roles"
     );
+
+    let m = include_str!("../migrations/20261224000004_lifecycle_constraints_indexes.sql");
     assert!(
-        m.contains("SELECT DISTINCT"),
-        "the backfill must create one role per DISTINCT referenced role_id"
-    );
-    assert!(
-        !m.contains("rp.name") && !m.contains("p.name"),
-        "the backfill must not read iam_policies.name"
+        m.contains("fk_role_permissions_role_id FOREIGN KEY (role_id) REFERENCES public.roles(id)"),
+        "the consolidated baseline must declare the canonical roles FK"
     );
 }
 
 #[sqlx::test]
-async fn migration_leaves_iam_policies_fully_intact(pool: PgPool) {
-    seed_state(&pool).await;
-    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM iam_policies")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        count, 8,
-        "iam_policies rows must all survive: 7 role ids + pol_solo"
-    );
-
-    let name: String = sqlx::query_scalar("SELECT name FROM iam_policies WHERE id='pol_solo'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        name, "THE UNREFERENCED POLICY",
-        "iam_policies must be unchanged"
+async fn baseline_removes_legacy_iam_policies_table(pool: PgPool) {
+    let legacy: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.iam_policies')::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        legacy.is_none(),
+        "the consolidated baseline must not recreate the dead iam_policies table"
     );
 }
 
 #[sqlx::test]
-async fn migration_role_names_are_synthetic_not_policy_names(pool: PgPool) {
+async fn seeded_role_names_are_explicit_and_synthetic(pool: PgPool) {
     seed_state(&pool).await;
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM roles ORDER BY id")
         .fetch_all(&pool)
@@ -497,28 +470,8 @@ async fn migration_role_names_are_synthetic_not_policy_names(pool: PgPool) {
         .unwrap();
 
     for (id, name) in &rows {
-        assert_eq!(
-            name,
-            &format!("role-{id}"),
-            "role name must be 'role-<id>', never derived from iam_policies"
-        );
+        assert_eq!(name, &format!("role-{id}"), "role name must be 'role-<id>'");
     }
-    // The policy that fed r_admin is called "policy for r_admin"; prove the
-    // generated name did not come from it.
-    let policy_name: String =
-        sqlx::query_scalar("SELECT name FROM iam_policies WHERE id='r_admin'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(policy_name, "policy for r_admin");
-    let role_name: String = sqlx::query_scalar("SELECT name FROM roles WHERE id='r_admin'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        role_name, "role-r_admin",
-        "must be synthetic, not the policy name"
-    );
 }
 
 #[sqlx::test]
@@ -618,36 +571,21 @@ async fn migration_adds_no_unique_constraint_and_no_users_fk(pool: PgPool) {
 }
 
 #[test]
-fn migration_declares_loud_guards_for_unexpected_data() {
-    // `#[sqlx::test]` cannot exercise the migration's own failure paths, because
-    // it applies every migration before the test body runs. The guards are
-    // therefore asserted structurally: each must appear in the migration source
-    // and must RAISE, never silently repair.
-    let m = include_str!("../migrations/20260901000100_roles_skeleton.sql");
+fn baseline_migration_declares_canonical_role_constraints() {
+    let m = include_str!("../migrations/20261224000004_lifecycle_constraints_indexes.sql");
 
-    for (what, needle) in [
-        ("blank role_id", "btrim(role_id) = ''"),
-        (
-            "over-long generated name",
-            "length('role-' || role_id) > 255",
-        ),
-        ("incomplete backfill", "backfill incomplete"),
-        ("wrong FK count", "expected exactly 1 foreign key"),
-        ("FK still pointing at policies", "instead of roles"),
+    for needle in [
+        "fk_role_permissions_role_id FOREIGN KEY (role_id) REFERENCES public.roles(id) ON DELETE CASCADE",
+        "CREATE INDEX idx_role_permissions_role_id ON public.role_permissions",
+        "CREATE INDEX idx_users_role_id ON public.users",
     ] {
         assert!(
             m.contains(needle),
-            "migration must guard against {what}; expected to find {needle:?}"
+            "consolidated baseline must contain {needle:?}"
         );
     }
 
-    let raises = m.matches("RAISE EXCEPTION").count();
-    assert!(
-        raises >= 5,
-        "expected at least 5 loud failures, found {raises}"
-    );
-
-    // And it must not contain silent repair patterns.
+    // The baseline must not silently delete authorization data.
     for forbidden in [
         "DELETE FROM role_permissions",
         "DELETE FROM iam_policies",
@@ -655,7 +593,7 @@ fn migration_declares_loud_guards_for_unexpected_data() {
     ] {
         assert!(
             !m.contains(forbidden),
-            "migration must not contain {forbidden:?}: it would destroy or rewrite data"
+            "baseline must not contain destructive or speculative repair {forbidden:?}"
         );
     }
 }

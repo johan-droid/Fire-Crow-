@@ -30,11 +30,7 @@ This guide provides a structural index of the FireCrow codebase and a decision m
 ├── scripts/                     # Local developer experience and automation scripts
 │   ├── dev.sh                   # Unified local development launcher (DB, Backend, Frontend)
 │   └── test-dev.sh              # Headless integration test suite for dev environment
-├── documentation/               # Historic/specialized audit documentation
-│   ├── API_TOPOLOGY.md          # Endpoint route reference
-│   ├── DEVELOPER_GUIDE.md       # Onboarding reference
-│   └── INTERNAL_SECURITY_AUDIT.md # Security audit findings
-├── docs/                        # Complete Engineering Handbook (this documentation system)
+├── docs/                        # Unified Engineering Handbook, API topology, audit archive & roadmap
 ├── render.yaml                  # Infrastructure-as-code blueprint for Render deployment
 └── README.md                    # Primary repository landing and quickstart guide
 ```

@@ -71,18 +71,12 @@ pub fn api_router() -> Router<Arc<AppState>> {
         )
         .nest("/system", crate::api::routes_system::router())
         .nest("/storage", crate::api::routes_storage::router())
-        .nest("/chat", crate::api::routes_chat::router())
-        .nest("/leaderboard", crate::api::routes_leaderboard::router())
-        .nest("/push", crate::api::routes_push::router())
         .nest("/user", crate::api::routes_user::router())
         .nest(
             "/mfa",
             crate::api::routes_mfa::router()
                 .layer(crate::middleware::rate_limit::rate_limiter("5/minute")),
         )
-        .nest("/sso", crate::api::routes_sso::router())
-        .nest("/pam", crate::api::routes_pam::router())
-        .nest("/iam", crate::api::routes_iam::router())
         // KNOWN ROUTING INCONSISTENCY (deferred to the API phase): `/tenant` is
         // the only collection mounted at a bare root path. `nest("/tenant",
         // route("/"))` resolves `/api/v1/tenant` and returns 404 for
@@ -92,16 +86,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         // does not belong in the schema-reconciliation phase.
         .nest("/tenant", crate::api::routes_tenant::router())
         .nest("/verify", crate::api::routes_verify::router())
-        .nest(
-            "/payments/dodo",
-            crate::api::routes_dodo::router()
-                .layer(crate::middleware::rate_limit::rate_limiter("30/minute")),
-        )
         .nest("/dashboard", crate::api::routes_dashboard::router())
         .nest("/sse", crate::api::routes_sse::router())
         // GitHub App webhooks: HMAC-verified, so no user session is required
-        // or accepted. Rate-limited like the payment webhook: the signature
-        // check is cheap, but a public endpoint still gets a ceiling.
+        // or accepted. Rate-limited so a public endpoint still gets a ceiling.
         .nest(
             "/github",
             crate::api::routes_github::router()

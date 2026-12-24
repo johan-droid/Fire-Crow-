@@ -1,0 +1,87 @@
+/* ==========================================================================
+   Fire Crow — Unified Design Tokens ("Obsidian Sentinel" / Stitch System)
+   Single source of truth for palette, typography, radii, elevation, and motion.
+   ========================================================================== */
+
+:root {
+  /* Core surfaces */
+  --dash-bg: #0a0e14;
+  --dash-surface: #111620;
+  --dash-card: #111620;
+  --dash-elev: #18202c;
+  --dash-border: #1e2632;
+  --dash-border-soft: #191f29;
+  --dash-hairline: #191f29;
+
+  /* Foreground text */
+  --dash-text: #f1f5f9;
+  --dash-text-2: #94a3b8;
+  --dash-text-3: #64748b;
+
+  /* Brand & severity semantics */
+  --dash-accent: #ea580c;
+  --dash-accent-hover: #f59e0b;
+  --dash-accent-dim: rgba(234, 88, 12, 0.14);
+  --dash-accent-border: rgba(234, 88, 12, 0.38);
+  --dash-health: #10b981;
+  --dash-warn: #eab308;
+  --dash-crit: #ef4444;
+  --dash-info: #38bdf8;
+
+  /* Legacy aliases retained for existing console components */
+  --accent: #e5484d;
+  --accent-dim: rgba(229, 72, 77, 0.12);
+  --accent-border: rgba(229, 72, 77, 0.35);
+  --bg-primary: #070709;
+  --bg-secondary: #0f1015;
+  --bg-tertiary: #161822;
+  --bg-card: rgba(255, 255, 255, 0.035);
+  --bg-card-hover: rgba(255, 255, 255, 0.07);
+  --bg-sidebar: rgba(10, 11, 15, 0.95);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-hover: rgba(255, 255, 255, 0.16);
+  --border-active: rgba(255, 255, 255, 0.24);
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --text-link: #38bdf8;
+  --green: #10b981;
+  --green-dim: rgba(16, 185, 129, 0.14);
+  --yellow: #eab308;
+  --yellow-dim: rgba(234, 179, 8, 0.14);
+  --red: #ef4444;
+  --red-dim: rgba(239, 68, 68, 0.14);
+  --blue: #38bdf8;
+  --blue-dim: rgba(56, 189, 248, 0.14);
+  --purple: #a78bfa;
+  --purple-dim: rgba(167, 139, 250, 0.14);
+
+  /* Typography */
+  --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  --console-display: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+
+  /* Geometry & layout */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-xl: 24px;
+  --radius-pill: 9999px;
+  --dash-radius: 8px;
+  --console-rail: 232px;
+
+  /* Elevation */
+  --shadow-subtle: 0 4px 20px rgba(0, 0, 0, 0.4);
+  --shadow-elevated: 0 20px 50px rgba(0, 0, 0, 0.7);
+  --shadow-card: 0 8px 30px rgba(0, 0, 0, 0.5);
+  --shadow-modal: 0 24px 64px -8px rgba(0, 0, 0, 0.85);
+
+  /* Motion */
+  --ease-standard: cubic-bezier(0.16, 1, 0.3, 1);
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}

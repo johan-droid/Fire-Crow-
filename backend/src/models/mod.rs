@@ -1,34 +1,22 @@
 //! Database models.
 
-pub mod agent_log;
-pub mod artifact;
 pub mod audit_job;
 pub mod compliance;
 pub mod domain_verification;
-pub mod finding;
 pub mod github_installation;
-pub mod iam;
 pub mod mfa;
-pub mod pam;
-pub mod payment;
-pub mod phase_ledger;
 pub mod privacy_audit;
 pub mod role;
 pub mod security_log;
-pub mod sso;
 pub mod tenant;
 pub mod user;
 
 pub use audit_job::*;
 pub use compliance::*;
 pub use domain_verification::*;
-pub use iam::*;
 pub use mfa::*;
-pub use pam::*;
-pub use payment::*;
 pub use privacy_audit::*;
 pub use role::*;
 pub use security_log::*;
-pub use sso::*;
 pub use tenant::*;
 pub use user::*;

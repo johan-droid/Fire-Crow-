@@ -67,11 +67,8 @@ pub const WORK_TMPFS_SIZE: &str = "64m";
 /// Size ceiling on each extra scratch path (`/tmp`, writable `HOME`, …).
 ///
 /// Smaller than [`WORK_TMPFS_SIZE`]: these exist so a tool's runtime can
-/// start, not so it can stage large artifacts. Note that `noexec` is
-/// deliberately *not* set here — some tools extract helper binaries into a
-/// temp directory during startup, and the container is already
-/// `no-new-privileges`, capability-free, and rootless, so an executed helper
-/// gains nothing.
+/// start, not so it can stage large artifacts. `noexec,nosuid,nodev` are all
+/// enforced unconditionally in `docker_argv`.
 pub const EXTRA_TMPFS_SIZE: &str = "32m";
 
 /// Hard cap on captured stdout. A scanner's JSON report is orders of magnitude
@@ -492,10 +489,14 @@ fn validate_tmpfs_path(path: &str) -> Result<()> {
             "sandbox scratch path {path:?} contains an invalid character"
         )));
     }
-    // The snapshot is mounted read-only; scratch must never shadow it.
-    if path == SCAN_MOUNT {
+    // The snapshot and ruleset mounts are read-only; scratch must never shadow them.
+    if path == SCAN_MOUNT
+        || path.starts_with(&format!("{SCAN_MOUNT}/"))
+        || path == CONFIG_MOUNT
+        || path.starts_with(&format!("{CONFIG_MOUNT}/"))
+    {
         return Err(AppError::BadRequest(format!(
-            "sandbox scratch path must not shadow {SCAN_MOUNT}"
+            "sandbox scratch path {path:?} must not shadow read-only mounts"
         )));
     }
     Ok(())
@@ -850,6 +851,8 @@ async fn validate_docker_cli_version() -> Result<()> {
 
     let output = tokio::process::Command::new("docker")
         .arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .output()
         .await
         .map_err(|e| AppError::Internal(format!("docker CLI not found: {e}")))?;
@@ -1096,13 +1099,16 @@ impl SandboxManager {
         // not env passthrough — preserving the anti-tamper intent (FC-SAND-03).
         cmd.env_clear();
         if let Some(raw) = std::env::var_os("DOCKER_HOST") {
-            if let Some(host) = validated_docker_host(&raw) {
-                cmd.env("DOCKER_HOST", host);
-                cmd.env("DOCKER_TLS_VERIFY", "1");
-                cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
-            } else {
-                tracing::warn!("ignoring malformed DOCKER_HOST; docker client will fail closed");
-            }
+            let Some(host) = validated_docker_host(&raw) else {
+                // Phase 2: fail closed immediately — never spawn `docker` with
+                // DOCKER_HOST unset, which could fall back to a local socket.
+                return Err(AppError::Internal(
+                    "malformed DOCKER_HOST; refusing to invoke docker".into(),
+                ));
+            };
+            cmd.env("DOCKER_HOST", host);
+            cmd.env("DOCKER_TLS_VERIFY", "1");
+            cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
         }
 
         // F-G2-05 compatibility preflight: the docker CLI must speak a daemon
@@ -1256,12 +1262,19 @@ async fn terminate(child: &mut tokio::process::Child, name: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env_clear();
-    if let Ok(docker_host) = std::env::var("DOCKER_HOST") {
-        cmd.env("DOCKER_HOST", docker_host);
+    if let Some(raw) = std::env::var_os("DOCKER_HOST") {
+        let Some(host) = validated_docker_host(&raw) else {
+            tracing::error!(
+                %name,
+                "malformed DOCKER_HOST during sandbox termination; refusing to invoke docker rm"
+            );
+            return;
+        };
+        cmd.env("DOCKER_HOST", host);
         cmd.env("DOCKER_TLS_VERIFY", "1");
         cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
     }
-    let _ = cmd.status().await;
+    let _ = tokio::time::timeout(KILL_GRACE, cmd.status()).await;
     tracing::debug!(%name, "Sandbox terminated and container removed");
 }
 

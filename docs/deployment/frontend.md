@@ -91,7 +91,7 @@ In traditional setups, developers often configure a rewrite like:
 ## 4. Verification After Vercel Deployment
 
 1. Check deployment URL in browser: `https://firecrow.dev`
-2. Verify asset loads: `index.html`, hashed JS chunks, and `fire-crow-logo.png`.
+2. Verify asset loads: `index.html`, hashed JS chunks, and `fire-crow-logo.webp`.
 3. Open Developer Tools Network tab:
    - Ensure requests to `/api/auth/session` route to `https://api.firecrow.dev/api/auth/session` (or configured API URL).
    - Ensure responses return with valid CORS headers (`Access-Control-Allow-Origin: https://firecrow.dev`).

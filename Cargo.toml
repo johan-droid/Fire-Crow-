@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/firecrow-core",
+    "crates/firecrow-cli",
+    "backend",
+]
+# docker-authz-plugin stays standalone with its strictly pinned serde_json = "=1.0.151".
+exclude = [
+    "docker-authz-plugin",
+]

@@ -227,10 +227,17 @@ fn native_env(scanner: &Scanner, scratch: &Path) -> Vec<(String, String)> {
 /// killer exits non-zero — which [`crate::agents::scanner::classify`] reports as
 /// `Failed`, never as clean).
 fn apply_resource_limits() -> std::io::Result<()> {
-    // No setuid-style privilege escalation from here on.
-    unsafe {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
+    // Place the scanner in its own session/process group so timeout/cancel can
+    // terminate forked grandchildren via killpg, not only the immediate child.
+    if unsafe { libc::setsid() } < 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    // No setuid-style privilege escalation from here on.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // 300s CPU time ceiling (matches documented contract).
+    set_rlimit(libc::RLIMIT_CPU, 300)?;
     // 2 GiB address space: enough for semgrep on a normal repo, still bounded.
     set_rlimit(libc::RLIMIT_AS, 2 * 1024 * 1024 * 1024)?;
     // 1 GiB file size: a scanner must not write an unbounded file to disk.
@@ -281,22 +288,50 @@ impl Drop for ReportScratch {
     }
 }
 
-/// Read a report file, bounded so an oversized artifact cannot exhaust memory.
+/// Read a report file, bounded and symlink-safe so an oversized artifact, FIFO,
+/// or symlink swap cannot exhaust memory or leak host files.
 fn read_report_bounded(path: &Path, cap: usize) -> Result<String> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match opts.open(path) {
+        Ok(f) => f,
         // A missing report is empty stdout; `classify` treats empty-on-failure
         // as `Failed` (unknown coverage), never clean.
-        Err(_) => return Ok(String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => {
+            return Err(AppError::Internal(format!(
+                "refusing to read native scanner report: {e}"
+            )));
+        }
     };
+    let meta = file
+        .metadata()
+        .map_err(|e| AppError::Internal(format!("failed to stat native scanner report: {e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::Internal(
+            "native scanner report path is not a regular file".into(),
+        ));
+    }
     if meta.len() as usize > cap {
         return Err(AppError::OutputLimitExceeded {
             stream: "report".into(),
             cap_bytes: cap,
         });
     }
-    let bytes = std::fs::read(path)
+    let mut bytes = Vec::new();
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| AppError::Internal(format!("failed to read native scanner report: {e}")))?;
+    if bytes.len() > cap {
+        return Err(AppError::OutputLimitExceeded {
+            stream: "report".into(),
+            cap_bytes: cap,
+        });
+    }
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
@@ -415,8 +450,13 @@ pub async fn run_native(
             status.expect("Finished implies a reaped status")
         }
         other => {
-            // Terminate the real process, not just a DB flag: kill the child so
-            // nothing survives this call.
+            // Terminate the entire process group (child spawned in its own
+            // session via setsid) so forked grandchildren cannot survive.
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(match other {

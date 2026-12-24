@@ -8,64 +8,6 @@
 
 mod support;
 
-use sqlx::PgPool;
-
-// ---------------------------------------------------------------------------
-// S-15: POST /auth/policy-events was unauthenticated and wrote `user_id = None`
-// ---------------------------------------------------------------------------
-
-#[sqlx::test(migrations = "./migrations")]
-async fn security_s_15_policy_event_rejects_anonymous_callers(pool: PgPool) {
-    let app = support::test_app(pool.clone()).await;
-
-    let res = app
-        .post("/api/v1/auth/policy-events")
-        .json(&serde_json::json!({"policy_version": "2026-06-06"}))
-        .await;
-
-    assert_eq!(
-        res.status_code(),
-        401,
-        "an unauthenticated caller must not be able to write policy events, \
-         otherwise the table grows without limit and no row is attributable"
-    );
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn security_s_15_policy_event_is_attributable_to_its_author(pool: PgPool) {
-    let user = support::seed_user(&pool, "policy").await;
-    let app = support::test_app(pool.clone()).await;
-
-    let res = app
-        .post("/api/v1/auth/policy-events")
-        .add_header("authorization", user.auth_header())
-        .json(&serde_json::json!({"policy_version": "2026-06-06"}))
-        .await;
-    assert_eq!(
-        res.status_code(),
-        202,
-        "an authenticated caller must succeed"
-    );
-
-    // `record_security_event` writes to `security_logs`, not `security_events`.
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT action, COALESCE(user_id, '') FROM security_logs")
-            .fetch_all(&pool)
-            .await
-            .expect("query security_logs");
-
-    let policy: Vec<_> = rows.iter().filter(|(a, _)| a == "policy_event").collect();
-    assert!(
-        !policy.is_empty(),
-        "the event must be persisted, otherwise the endpoint is silently broken; \
-         security_logs held: {rows:?}"
-    );
-    assert!(
-        policy.iter().all(|(_, uid)| *uid == user.id),
-        "every policy event must record its author; found: {policy:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // S-16: outbound reqwest clients with no timeout pin connections from a small pool
 // ---------------------------------------------------------------------------
@@ -106,11 +48,7 @@ fn security_s_16_every_reqwest_client_is_built_with_a_timeout() {
 #[test]
 fn security_s_16_a_timeout_is_actually_configured() {
     // Guard against "the builder call exists but the timeout was forgotten".
-    for rel in [
-        "src/services/dodo_payment_service.rs",
-        "src/api/routes_auth.rs",
-        "src/api/routes_user.rs",
-    ] {
+    for rel in ["src/api/auth/oauth.rs", "src/api/routes_user.rs"] {
         let text =
             std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
                 .unwrap_or_else(|e| panic!("{rel} must be readable: {e}"));
@@ -163,9 +101,9 @@ fn audit_r_25_no_frontend_call_targets_a_nonexistent_route() {
     // If demo mode is ever reintroduced, the route must exist *and* be
     // authenticated. This fails loudly if a bare endpoint is added back.
     let backend = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/routes_auth.rs"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/auth/mod.rs"),
     )
-    .expect("routes_auth.rs must be readable");
+    .expect("auth/mod.rs must be readable");
     assert!(
         !backend.contains("\"/demo\""),
         "a /auth/demo route has been added; it must be authenticated and must not \

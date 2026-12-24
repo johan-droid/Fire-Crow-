@@ -510,7 +510,17 @@ impl Plugin {
     /// Lifecycle ops: allowed only against a container this plugin channel
     /// created (registry) or a `firecrow-scan-*` name (R-d).
     fn target_policy(&self, target: &str) -> Decision {
-        if self.registry.lock().unwrap().contains(target) {
+        let registered = match self.registry.lock() {
+            Ok(guard) => guard.contains(target),
+            Err(_) => {
+                return Decision::deny(
+                    "target-registry-poisoned",
+                    "container registry lock poisoned",
+                    Some(target.to_string()),
+                );
+            }
+        };
+        if registered {
             return Decision::allow("target-registered", Some(target.to_string()));
         }
         if is_scanner_name(target) {
@@ -617,6 +627,21 @@ impl Plugin {
         {
             return deny("create-capdrop", "CapDrop must be exactly [ALL]".into());
         }
+        // Top-level anonymous Volumes would bypass ReadonlyRootfs: true with
+        // writable storage. Reject any non-empty Volumes map.
+        if let Some(v) = obj.get("Volumes") {
+            if !v.is_null() {
+                match v.as_object() {
+                    Some(m) if m.is_empty() => {}
+                    _ => {
+                        return deny(
+                            "create-volumes",
+                            "top-level container Volumes are denied".into(),
+                        )
+                    }
+                }
+            }
+        }
         if let Some(v) = hc.and_then(|h| h.get("Binds")) {
             if !v.is_null() {
                 let binds = match v.as_array() {
@@ -644,9 +669,13 @@ impl Plugin {
                             format!("bind host source '{host}' is not permitted"),
                         );
                     }
-                    if !ALLOWED_BIND_TARGETS.contains(&container)
-                        || !opts.split(',').any(|o| o == "ro")
-                    {
+                    let bind_opts: Vec<&str> = opts.split(',').collect();
+                    let valid_opts = !bind_opts.is_empty()
+                        && bind_opts.contains(&"ro")
+                        && bind_opts
+                            .iter()
+                            .all(|o| matches!(*o, "ro" | "nosuid" | "nodev" | "noexec"));
+                    if !ALLOWED_BIND_TARGETS.contains(&container) || !valid_opts {
                         return deny(
                             "create-binds",
                             format!("bind '{s}' is not one of the read-only staging mounts"),
@@ -692,6 +721,22 @@ impl Plugin {
             return deny(
                 "create-network",
                 format!("network mode '{net}' is not permitted"),
+            );
+        }
+        // Bind image to its approved network mode: only osv-scanner may attach
+        // to scanners-internal; gitleaks and semgrep must stay on `none`.
+        let img = obj.get("Image").and_then(|v| v.as_str()).unwrap_or("");
+        let is_osv = img.contains("osv-scanner");
+        if is_osv && net != "scanners-internal" {
+            return deny(
+                "create-network",
+                format!("image '{img}' must use scanners-internal, got '{net}'"),
+            );
+        }
+        if !is_osv && net != "none" {
+            return deny(
+                "create-network",
+                format!("image '{img}' must use network mode 'none', got '{net}'"),
             );
         }
         for key in ["PidMode", "IpcMode", "UTSMode", "UsernsMode"] {
@@ -801,29 +846,47 @@ impl Plugin {
                         format!("tmpfs destination '{dest}' is not under /work"),
                     );
                 }
-                if let Some(o) = opts.as_str() {
-                    let mut seen = std::collections::HashSet::new();
-                    for flag in o.split(',') {
-                        let key = flag.split('=').next().unwrap_or(flag);
-                        if !matches!(key, "rw" | "noexec" | "nosuid" | "nodev" | "size") {
-                            return deny(
-                                "create-tmpfs",
-                                format!("tmpfs option '{flag}' is not permitted"),
-                            );
-                        }
-                        if !seen.insert(key) {
-                            return deny(
-                                "create-tmpfs",
-                                format!("duplicate tmpfs option in '{o}'"),
-                            );
-                        }
-                    }
-                    if !(o.contains("noexec") && o.contains("nosuid") && o.contains("nodev")) {
+                let Some(o) = opts.as_str() else {
+                    return deny(
+                        "create-tmpfs",
+                        format!("tmpfs options for '{dest}' must be a string"),
+                    );
+                };
+                let mut seen = std::collections::HashSet::new();
+                for flag in o.split(',') {
+                    let (key, val) = match flag.split_once('=') {
+                        Some((k, v)) => (k, Some(v)),
+                        None => (flag, None),
+                    };
+                    if !matches!(key, "rw" | "noexec" | "nosuid" | "nodev" | "size") {
                         return deny(
                             "create-tmpfs",
-                            "tmpfs must carry noexec,nosuid,nodev".into(),
+                            format!("tmpfs option '{flag}' is not permitted"),
                         );
                     }
+                    if key == "size" {
+                        let ok = val.is_some_and(valid_tmpfs_size);
+                        if !ok {
+                            return deny(
+                                "create-tmpfs",
+                                format!("tmpfs size option '{flag}' is invalid or exceeds 128m"),
+                            );
+                        }
+                    } else if val.is_some() {
+                        return deny(
+                            "create-tmpfs",
+                            format!("tmpfs flag '{flag}' must not carry a value"),
+                        );
+                    }
+                    if !seen.insert(key) {
+                        return deny("create-tmpfs", format!("duplicate tmpfs option in '{o}'"));
+                    }
+                }
+                if !(seen.contains("noexec") && seen.contains("nosuid") && seen.contains("nodev")) {
+                    return deny(
+                        "create-tmpfs",
+                        "tmpfs must carry noexec,nosuid,nodev".into(),
+                    );
                 }
             }
         }
@@ -875,8 +938,12 @@ impl Plugin {
         };
         match obj.get("Id").and_then(|v| v.as_str()) {
             Some(id) if !id.is_empty() => {
-                self.registry.lock().unwrap().insert(id.to_string());
-                true
+                if let Ok(mut guard) = self.registry.lock() {
+                    guard.insert(id.to_string());
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         }
@@ -914,6 +981,33 @@ impl Plugin {
 
     /// Test/inspection helper: current registry contents.
     pub fn registered(&self) -> Vec<String> {
-        self.registry.lock().unwrap().iter().cloned().collect()
+        self.registry
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
     }
+}
+
+/// Cap tmpfs sizes to at most 128 MiB so an attacker cannot exhaust host RAM.
+fn valid_tmpfs_size(raw: &str) -> bool {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    if raw.is_empty() {
+        return false;
+    }
+    let (digits, mult) = match raw.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&raw[..raw.len() - 1], 1024u64),
+        Some(b'm' | b'M') => (&raw[..raw.len() - 1], 1024u64 * 1024),
+        Some(b'g' | b'G') => (&raw[..raw.len() - 1], 1024u64 * 1024 * 1024),
+        _ => (raw, 1u64),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(n) = digits.parse::<u64>() else {
+        return false;
+    };
+    let Some(bytes) = n.checked_mul(mult) else {
+        return false;
+    };
+    bytes > 0 && bytes <= MAX_BYTES
 }

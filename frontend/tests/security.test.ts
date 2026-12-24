@@ -6,8 +6,10 @@ import { join } from 'node:path';
 // Static security guards over the shipped source: cheap tripwires so a future
 // edit cannot silently reintroduce a known-bad pattern. Run from the frontend
 // directory (npm test).
+import { readAppCorpus } from './source-corpus.js';
+
 const SRC = join(process.cwd(), 'src');
-const app = readFileSync(join(SRC, 'App.tsx'), 'utf8');
+const app = readAppCorpus();
 const client = readFileSync(join(SRC, 'api', 'client.ts'), 'utf8');
 const all = app + client;
 
@@ -34,7 +36,7 @@ const directivesOf = (csp: string): Record<string, string[]> => {
 };
 
 describe('Content-Security-Policy (vercel.json)', () => {
-  for (const file of ['../vercel.json', 'vercel.json']) {
+  for (const file of ['../vercel.json']) {
     const relative = file;
     const csp = cspOf(join(process.cwd(), file));
     const directives = directivesOf(csp);
@@ -79,7 +81,7 @@ describe('untrusted content', () => {
     assert.ok(!/\.innerHTML\s*=/.test(all), '.innerHTML assignment found');
   });
   it('every target=_blank link carries rel', () => {
-    const links = all.match(/<a [^>]*target="_blank"[^>]*>/g) ?? [];
+    const links = all.match(/<a\s[^>]*target="_blank"[^>]*>/g) ?? [];
     assert.ok(links.length > 0, 'expected at least one external link fixture');
     for (const link of links) {
       assert.ok(/rel=/.test(link), `external link without rel: ${link}`);

@@ -142,7 +142,7 @@ function loadVercelConfig(p: string): any {
 }
 
 describe('committed deployment configs: Preview can no longer reach production (Phase 24 fail-closed)', () => {
-  for (const file of ['vercel.json', 'frontend/vercel.json']) {
+  for (const file of ['vercel.json']) {
     it(`${file} declares no external /api rewrite`, () => {
       const cfg = loadVercelConfig(file);
       const dest = JSON.stringify(cfg.rewrites?.find((r: any) => r.source?.startsWith('/api'))?.destination ?? '');

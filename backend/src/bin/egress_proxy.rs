@@ -335,7 +335,11 @@ async fn serve_connection(
             let _ = client
                 .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 .await;
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(60),
+                tokio::io::copy_bidirectional(&mut client, &mut upstream),
+            )
+            .await;
         }
         Err(()) => {
             // Allowed but unreachable: 502, not 403 — and no retry beyond

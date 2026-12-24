@@ -425,3 +425,58 @@ async fn bomb_fetch_fails_and_cleans_up() {
 
     std::env::remove_var("GITHUB_API_BASE_URL");
 }
+
+#[test]
+fn phase2_branch_percent_and_tar_link_and_base256_overflow_rejected() {
+    use firecrow_backend::agents::fetch::is_valid_branch_name;
+
+    // Percent-encoded traversal in branch name must be rejected.
+    assert!(!is_valid_branch_name("main%2f..%2f.."));
+    assert!(!is_valid_branch_name("feat%20branch"));
+    assert!(is_valid_branch_name("release/v1.2.3"));
+
+    // Pre-existing symlink parent directory inside dest must block extraction.
+    let dir = scratch_dir("symparent");
+    let outside = scratch_dir("symoutside");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).expect("create symlink");
+        let tar = tar_entry("escape/pwned.txt", b'0', b"nope");
+        let mut full = tar;
+        full.extend([0u8; 1024]);
+        let err = extract_tarball(&gzify(&full), &dir).expect_err("symlink parent must fail");
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink error, got: {err}"
+        );
+        assert!(!outside.join("pwned.txt").exists());
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&outside).ok();
+
+    // Negative GNU base-256 size header must be rejected.
+    let mut hdr = tar_header("neg.bin", b'0', 0);
+    hdr[124..136].fill(0xff);
+    let mut tar = hdr.to_vec();
+    tar.extend([0u8; 1024]);
+    let dir2 = scratch_dir("negsize");
+    assert!(
+        extract_tarball(&gzify(&tar), &dir2).is_err(),
+        "negative base-256 size must be rejected"
+    );
+    std::fs::remove_dir_all(&dir2).ok();
+
+    // Overflowing GNU base-256 size header (> u64) must be rejected.
+    let mut hdr_ovf = tar_header("ovf.bin", b'0', 0);
+    hdr_ovf[124..136].fill(0);
+    hdr_ovf[124] = 0x80; // GNU base-256 positive marker
+    hdr_ovf[125] = 0x01; // non-zero byte above u64 range
+    let mut tar_ovf = hdr_ovf.to_vec();
+    tar_ovf.extend([0u8; 1024]);
+    let dir3 = scratch_dir("ovfsize");
+    assert!(
+        extract_tarball(&gzify(&tar_ovf), &dir3).is_err(),
+        "overflowing base-256 size must be rejected"
+    );
+    std::fs::remove_dir_all(&dir3).ok();
+}

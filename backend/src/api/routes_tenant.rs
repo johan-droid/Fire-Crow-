@@ -1,6 +1,5 @@
 use crate::error::{AppError, Result};
-use crate::models::{CreatePaymentRequest, PaymentRecord, Tenant};
-use crate::services::payment_service::PaymentService;
+use crate::models::Tenant;
 use crate::services::tenant_service::{TenantService, TenantUpdate};
 use axum::{
     extract::{Path, State},
@@ -14,7 +13,6 @@ pub fn router() -> Router<Arc<crate::AppState>> {
         .route("/", get(list_tenants).post(create_tenant))
         .route("/:id", get(get_tenant).put(update_tenant))
         .route("/:id/deactivate", post(deactivate_tenant))
-        .route("/payments", get(list_payments).post(record_payment))
 }
 
 pub async fn list_tenants(
@@ -136,21 +134,4 @@ pub async fn deactivate_tenant(
     } else {
         Err(AppError::NotFound("Tenant not found".into()))
     }
-}
-
-pub async fn list_payments(
-    State(state): State<Arc<crate::AppState>>,
-    user: crate::middleware::auth::AuthenticatedUser,
-) -> Result<Json<Vec<PaymentRecord>>> {
-    let records = PaymentService::list_user_payments(state.pool(), &user.user_id).await?;
-    Ok(Json(records))
-}
-
-pub async fn record_payment(
-    State(state): State<Arc<crate::AppState>>,
-    user: crate::middleware::auth::AdminUser,
-    Json(payload): Json<CreatePaymentRequest>,
-) -> Result<Json<PaymentRecord>> {
-    let record = PaymentService::record_payment(state.pool(), &user.0.user_id, payload).await?;
-    Ok(Json(record))
 }

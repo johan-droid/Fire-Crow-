@@ -941,3 +941,110 @@ fn the_membership_rule_alone_refuses_an_invented_finding() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4 hardening regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn phase4_raw_secrets_are_redacted_before_leaving_build_prompt() {
+    let mut report = findings_report();
+    let aws = "AKIAIOSFODNN7EXAMPLE";
+    let ghp = "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD";
+    let stripe = "sk_live_51H8abcd1234567890EFGH";
+    let slack = "xoxb-1234567890-abcdef123456";
+    let pem = "-----BEGIN RSA PRIVATE KEY-----secretbody-----END RSA PRIVATE KEY-----";
+    report.findings[0].title = format!("leak {aws} {ghp} {stripe}");
+    report.limitations.push(format!(
+        "failed reading {slack} {pem} api_key=supersecretval"
+    ));
+    let prompt = build_prompt(&report);
+    for raw_secret in [aws, ghp, stripe, slack, "secretbody", "supersecretval"] {
+        assert!(
+            !prompt.contains(raw_secret),
+            "outbound LLM prompt leaked raw secret {raw_secret}"
+        );
+    }
+    assert!(
+        prompt.contains("\"limitations\": []"),
+        "prompt JSON template must include required limitations field"
+    );
+}
+
+#[test]
+fn phase4_utf8_multibyte_and_location_bypasses_and_duplicate_limitations() {
+    let report = partial_report();
+
+    // Must never panic on multi-byte Unicode immediately before '@'.
+    let mut n = faithful(&report);
+    n.executive_summary = "Summary mentioning é@1.23 package.".into();
+    let _ = validate_narrative(&report, &n); // Ok or Err(InventedLocation), never panic.
+
+    // Leading /etc/shadow must be caught.
+    let mut n2 = faithful(&report);
+    n2.executive_summary = "/etc/shadow was referenced.".into();
+    assert!(matches!(
+        validate_narrative(&report, &n2),
+        Err(NarrativeViolation::InventedLocation { .. })
+    ));
+
+    // "baseline ... at line 42" must not hide "line 42" behind "baseline ".
+    let mut n3 = faithful(&report);
+    n3.executive_summary = "baseline security issue at line 42.".into();
+    assert!(matches!(
+        validate_narrative(&report, &n3),
+        Err(NarrativeViolation::InventedLocation { .. })
+    ));
+
+    // Duplicate limitation entries must be rejected.
+    if let Some(first) = report.limitations.first() {
+        let mut n4 = faithful(&report);
+        n4.limitations = vec![first.clone(), first.clone()];
+        assert!(matches!(
+            validate_narrative(&report, &n4),
+            Err(NarrativeViolation::InventedLimitation { .. })
+        ));
+    }
+}
+
+#[test]
+fn phase4_partial_zero_finding_scan_forbids_all_clear_claims() {
+    let mut report = partial_report();
+    report.findings.clear();
+    report.summary.finding_count = 0;
+    report.summary.invalid_finding_count = 0;
+    assert!(!report.coverage.complete);
+
+    let candidate = ReportNarrative {
+        narrative_schema_version: AI_NARRATIVE_SCHEMA_VERSION,
+        executive_summary: "The repository has no vulnerabilities and is completely secure.".into(),
+        finding_explanations: vec![],
+        remediation_guidance: vec![],
+        limitations: report.limitations.clone(),
+    };
+    assert!(matches!(
+        validate_narrative(&report, &candidate),
+        Err(NarrativeViolation::FalseAllClear { .. })
+    ));
+}
+
+#[test]
+fn phase4_full_deterministic_audit_succeeds_with_zero_llm_credentials() {
+    // AI_ENRICHMENT_ENABLED defaults to false; zero LLM keys required.
+    let report = findings_report();
+    let md = firecrow_backend::services::reporter::ReportGenerator::render_markdown(&report)
+        .expect("markdown report");
+    let json = firecrow_backend::services::reporter::ReportGenerator::render_json(&report)
+        .expect("json report");
+    let sarif = firecrow_backend::services::reporter::ReportGenerator::render_sarif(&report)
+        .expect("sarif 2.1.0 report");
+    let graph =
+        firecrow_backend::services::attack_graph::build_attack_graph(&report.findings, None);
+    let plan = firecrow_backend::services::remediation_planner::build_remediation_plan(&report);
+
+    assert!(!md.is_empty());
+    assert!(!json.is_empty());
+    assert!(sarif.contains("\"2.1.0\""));
+    assert!(!graph.nodes.is_empty());
+    assert_eq!(plan.len(), report.findings.len());
+}

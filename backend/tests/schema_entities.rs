@@ -1,61 +1,9 @@
-//! Phase 4 acceptance: every entity and endpoint that was structurally broken by
-//! schema drift, exercised against **seeded** rows.
-//!
-//! The rule these tests exist to enforce: an empty table never attempts `FromRow`
-//! decoding, so a broken model returns `200 []` and looks fine. Every assertion
-//! here therefore seeds at least one row first.
-//!
-//! Before Phase 4, `/sso/providers`, `/iam/policies`, `/pam/requests` and
-//! `/verify/domains` returned `200 []` on an empty table and `500` on a seeded
-//! one. `pam_audit`, `mfa_audit_logs` and `service_accounts` did not exist, so
-//! every write to them failed.
+//! Phase 4 acceptance: core entities exercised against **seeded** rows.
+//! (SSO/IAM/PAM endpoints were removed in Phase 1.)
 
 mod support;
 
 use sqlx::PgPool;
-
-async fn seed_sso_provider(pool: &PgPool) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO sso_providers
-           (id,name,provider_type,issuer_url,client_id,client_secret,domains,created_at)
-         VALUES ($1,'Acme Okta','oidc','https://acme.okta.com','cid-1','ENC[c2VjcmV0]','acme.com',NOW())",
-    )
-    .bind(&id)
-    .execute(pool)
-    .await
-    .expect("seed sso provider");
-    id
-}
-
-async fn seed_policy(pool: &PgPool) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO iam_policies
-           (id,name,effect,actions,resources,description,conditions,priority,created_at)
-         VALUES ($1,'deny-legacy','Deny','delete','prod-*','legacy','{}',1,NOW())",
-    )
-    .bind(&id)
-    .execute(pool)
-    .await
-    .expect("seed policy");
-    id
-}
-
-async fn seed_pam_request(pool: &PgPool, user_id: &str) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO pam_requests
-           (id,user_id,role_name,permission,requested_duration_minutes,ticket_ref,target_resource,reason,status,created_at)
-         VALUES ($1,$2,'db-admin','pg:write',30,'OPS-1','prod-db','oncall','pending',NOW())",
-    )
-    .bind(&id)
-    .bind(user_id)
-    .execute(pool)
-    .await
-    .expect("seed pam request");
-    id
-}
 
 async fn seed_domain(pool: &PgPool, user_id: &str) -> String {
     let id = uuid::Uuid::new_v4().to_string();
@@ -95,83 +43,6 @@ async fn seed_artifact(pool: &PgPool, job_id: &str, user_id: &str) -> String {
 // ---------------------------------------------------------------------------
 // Endpoint acceptance: seeded rows must no longer produce 500
 // ---------------------------------------------------------------------------
-
-#[sqlx::test(migrations = "./migrations")]
-async fn sso_list_providers_decodes_seeded_rows(pool: PgPool) {
-    let app = support::test_app(pool.clone()).await;
-    let user = support::seed_user(&pool, "sso").await;
-    // FC-AUTHZ-01: this endpoint is platform-admin-only; the decode exercise
-    // needs an authorized fixture so the gate does not mask the FromRow check.
-    support::grant_admin(&pool, &user).await;
-
-    // Empty table must still work.
-    let empty = app
-        .get("/api/v1/sso/providers")
-        .add_header("authorization", user.auth_header())
-        .await;
-    assert_eq!(empty.status_code(), 200);
-
-    seed_sso_provider(&pool).await;
-    let seeded = app
-        .get("/api/v1/sso/providers")
-        .add_header("authorization", user.auth_header())
-        .await;
-
-    assert_eq!(
-        seeded.status_code(),
-        200,
-        "seeded decode failed: {}",
-        seeded.text()
-    );
-    let body: serde_json::Value = seeded.json();
-    let arr = body.as_array().expect("array");
-    assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["provider_type"], "oidc");
-    // Phase 4 made the previously-missing columns real, so they must be present.
-    assert_eq!(arr[0]["domains"], "acme.com");
-    assert_eq!(arr[0]["auto_provision"], false);
-    assert_eq!(arr[0]["enforce_mfa"], false);
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn iam_list_policies_decodes_seeded_rows(pool: PgPool) {
-    let app = support::test_app(pool.clone()).await;
-    let user = support::seed_user(&pool, "iam").await;
-    // FC-AUTHZ-01: platform-admin-only endpoint; authorize the fixture so the
-    // decode check (not the gate) is what this test exercises.
-    support::grant_admin(&pool, &user).await;
-
-    seed_policy(&pool).await;
-    let res = app
-        .get("/api/v1/iam/policies")
-        .add_header("authorization", user.auth_header())
-        .await;
-
-    assert_eq!(res.status_code(), 200, "body: {}", res.text());
-    let body: serde_json::Value = res.json();
-    assert_eq!(body[0]["effect"], "Deny");
-    assert_eq!(body[0]["actions"], "delete");
-    assert_eq!(body[0]["resources"], "prod-*");
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn pam_list_requests_decodes_seeded_rows(pool: PgPool) {
-    let app = support::test_app(pool.clone()).await;
-    let user = support::seed_user(&pool, "pam").await;
-    seed_pam_request(&pool, &user.id).await;
-
-    let res = app
-        .get("/api/v1/pam/requests")
-        .add_header("authorization", user.auth_header())
-        .await;
-
-    assert_eq!(res.status_code(), 200, "body: {}", res.text());
-    let body: serde_json::Value = res.json();
-    assert_eq!(body[0]["role_name"], "db-admin");
-    assert_eq!(body[0]["permission"], "pg:write");
-    assert_eq!(body[0]["requested_duration_minutes"], 30);
-    assert_eq!(body[0]["ticket_ref"], "OPS-1");
-}
 
 #[sqlx::test(migrations = "./migrations")]
 async fn verify_list_domains_decodes_seeded_rows(pool: PgPool) {
@@ -263,58 +134,59 @@ async fn entities_handle_multiple_rows_and_nulls(pool: PgPool) {
 
     for i in 0..3 {
         sqlx::query(
-            "INSERT INTO sso_providers
-               (id,name,provider_type,issuer_url,client_id,client_secret,created_at)
-             VALUES ($1,$2,'oidc',$3,'cid',NULL,NOW())",
+            "INSERT INTO service_accounts
+               (id,name,token_hash,permissions,description,expires_at,created_by,is_active,created_at)
+             VALUES ($1,$2,'hash',$3,NULL,NULL,$4,true,NOW())",
         )
-        .bind(format!("p{i}"))
-        .bind(format!("Provider {i}"))
-        .bind(format!("https://p{i}.test"))
+        .bind(format!("sa{i}"))
+        .bind(format!("Service Account {i}"))
+        .bind("read:*")
+        .bind(&_user.id)
         .execute(&pool)
         .await
-        .expect("insert provider without a secret");
+        .expect("insert service account without description");
     }
-    let rows: Vec<(String, Option<String>, bool)> =
-        sqlx::query_as("SELECT name, client_secret, enforce_mfa FROM sso_providers ORDER BY name")
-            .fetch_all(&pool)
-            .await
-            .expect("read multiple");
+    let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT name, description, is_active FROM service_accounts ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read multiple");
     assert_eq!(rows.len(), 3);
     assert!(
-        rows.iter().all(|(_, s, _)| s.is_none()),
-        "NULL secret must stay NULL"
+        rows.iter().all(|(_, d, _)| d.is_none()),
+        "NULL description must stay NULL"
     );
     assert!(
-        rows.iter().all(|(_, _, m)| !*m),
-        "enforce_mfa must default to false"
+        rows.iter().all(|(_, _, active)| *active),
+        "is_active must default to true"
     );
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn entities_support_update_and_delete(pool: PgPool) {
-    let id = seed_sso_provider(&pool).await;
+    let user = support::seed_user(&pool, "upd").await;
+    let id = seed_domain(&pool, &user.id).await;
 
-    sqlx::query("UPDATE sso_providers SET enforce_mfa = true, domains = $1 WHERE id = $2")
-        .bind("updated.com")
+    sqlx::query("UPDATE domain_verifications SET verified = true WHERE id = $1")
         .bind(&id)
         .execute(&pool)
         .await
         .expect("update");
-    let (mfa, domains): (bool, String) =
-        sqlx::query_as("SELECT enforce_mfa, domains FROM sso_providers WHERE id = $1")
+    let (verified,): (bool,) =
+        sqlx::query_as("SELECT verified FROM domain_verifications WHERE id = $1")
             .bind(&id)
             .fetch_one(&pool)
             .await
             .expect("read updated");
-    assert!(mfa);
-    assert_eq!(domains, "updated.com");
+    assert!(verified);
 
-    sqlx::query("DELETE FROM sso_providers WHERE id = $1")
+    sqlx::query("DELETE FROM domain_verifications WHERE id = $1")
         .bind(&id)
         .execute(&pool)
         .await
         .expect("delete");
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sso_providers WHERE id = $1")
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM domain_verifications WHERE id = $1")
         .bind(&id)
         .fetch_one(&pool)
         .await
@@ -347,19 +219,8 @@ async fn artifacts_reject_an_owner_that_does_not_exist(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn phantom_tables_are_writable(pool: PgPool) {
+async fn remaining_tables_are_writable(pool: PgPool) {
     let user = support::seed_user(&pool, "phantom").await;
-
-    // pam_audit
-    sqlx::query(
-        "INSERT INTO pam_audit (id,request_id,action,actor_id,details,created_at)
-         VALUES ($1,'req-1','revoked',$2,'via api',NOW())",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&user.id)
-    .execute(&pool)
-    .await
-    .expect("pam_audit must be writable");
 
     // mfa_audit_logs
     sqlx::query(

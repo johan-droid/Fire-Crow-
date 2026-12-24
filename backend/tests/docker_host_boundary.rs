@@ -150,27 +150,26 @@ fn socket_proxy_is_retired_in_t1_topology() {
 
 #[test]
 fn backend_images_run_as_dedicated_non_root_user() {
-    for rel in ["Dockerfile", "../Dockerfile"] {
-        let text = std::fs::read_to_string(repo_path(&[rel])).expect("Dockerfile must be readable");
-        let users: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("USER "))
-            .collect();
-        let last = users.last().expect("Dockerfile must set USER");
-        assert!(
-            *last != "USER root" && *last != "USER 0" && *last != "USER 0:0",
-            "{rel} must never run as root, got {last}"
-        );
-        assert!(
-            last.starts_with("USER 10001"),
-            "{rel} must pin the dedicated non-root UID, got {last}"
-        );
-        assert!(
-            !text.contains("chmod 777") && !text.contains("chmod -R 777"),
-            "{rel} must not use permission workarounds"
-        );
-    }
+    let rel = "Dockerfile";
+    let text = std::fs::read_to_string(repo_path(&[rel])).expect("Dockerfile must be readable");
+    let users: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("USER "))
+        .collect();
+    let last = users.last().expect("Dockerfile must set USER");
+    assert!(
+        *last != "USER root" && *last != "USER 0" && *last != "USER 0:0",
+        "{rel} must never run as root, got {last}"
+    );
+    assert!(
+        last.starts_with("USER 10001"),
+        "{rel} must pin the dedicated non-root UID, got {last}"
+    );
+    assert!(
+        !text.contains("chmod 777") && !text.contains("chmod -R 777"),
+        "{rel} must not use permission workarounds"
+    );
 }
 
 // --- Policy: approved runs admitted -----------------------------------------
@@ -341,7 +340,7 @@ fn docker_host_accepts_only_tcp_host_port_form() {
 /// before the app could create the rest itself.
 #[test]
 fn images_precreate_all_boot_workspace_dirs() {
-    for rel in ["Dockerfile", "../Dockerfile"] {
+    for rel in ["Dockerfile"] {
         let text = std::fs::read_to_string(repo_path(&[rel])).expect("Dockerfile must be readable");
         for dir in [
             "/app/workspace/storage",
@@ -362,13 +361,12 @@ fn images_precreate_all_boot_workspace_dirs() {
 /// value the binary silently ignores. Neither image may set it.
 #[test]
 fn images_set_no_dead_workspace_dir_env() {
-    for rel in ["Dockerfile", "../Dockerfile"] {
-        let text = std::fs::read_to_string(repo_path(&[rel])).expect("Dockerfile must be readable");
-        assert!(
-            !text.lines().map(str::trim).any(|l| l.starts_with("ENV WORKSPACE_DIR")),
-            "{rel} must not set ENV WORKSPACE_DIR: config::WORKSPACE_DIR is compile-time, a runtime value would be a silent no-op"
-        );
-    }
+    let rel = "Dockerfile";
+    let text = std::fs::read_to_string(repo_path(&[rel])).expect("Dockerfile must be readable");
+    assert!(
+        !text.lines().map(str::trim).any(|l| l.starts_with("ENV WORKSPACE_DIR")),
+        "{rel} must not set ENV WORKSPACE_DIR: config::WORKSPACE_DIR is compile-time, a runtime value would be a silent no-op"
+    );
 }
 
 /// FC-ZT-SEC-001 §4 (independent review): the retired `Bridge` mode approves

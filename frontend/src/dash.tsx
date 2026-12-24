@@ -1,6 +1,6 @@
 /**
  * Dashboard state & visualization primitives.
- * Typed against the Fire Crow REST API (documentation/API_DOCUMENTATION.md).
+ * Typed against the Fire Crow REST API (docs/api/README.md).
  */
 
 import type { JobResponse } from './api/types';

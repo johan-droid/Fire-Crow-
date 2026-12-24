@@ -1,4 +1,7 @@
-const CREDENTIAL_ASSIGNMENT_PATTERNS: [&str; 10] = [
+use regex::Regex;
+use std::sync::OnceLock;
+
+const CREDENTIAL_ASSIGNMENT_PATTERNS: [&str; 15] = [
     r"(?i)password\s*[=:]\s*\S+",
     r"(?i)token\s*[=:]\s*\S+",
     r"(?i)secret\s*[=:]\s*\S+",
@@ -9,7 +12,54 @@ const CREDENTIAL_ASSIGNMENT_PATTERNS: [&str; 10] = [
     r"ASIA[0-9A-Z]{16}",
     r"gh[pousr]_[A-Za-z0-9]{36,}",
     r"github_pat_[A-Za-z0-9_]{22,}",
+    // Phase 4: additional high-signal provider/key shapes.
+    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"xox[baprs]-[A-Za-z0-9-]{10,}",
+    r"(?:sk|rk)_live_[A-Za-z0-9]{16,}",
+    r"sk-[A-Za-z0-9_-]{20,}",
+    r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
 ];
+
+fn credential_regexes() -> &'static Vec<Regex> {
+    static RE: OnceLock<Vec<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        CREDENTIAL_ASSIGNMENT_PATTERNS
+            .iter()
+            .filter_map(|p| Regex::new(p).ok())
+            .collect()
+    })
+}
+
+fn redact_rules() -> &'static Vec<(Regex, &'static str)> {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let specs: [(&str, &str); 16] = [
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[0], "password=[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[1], "token=[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[2], "secret=[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[3], "api_key=[REDACTED]"),
+            (
+                CREDENTIAL_ASSIGNMENT_PATTERNS[4],
+                "authorization: [REDACTED]",
+            ),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[5], "bearer [REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[6], "[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[7], "[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[8], "[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[9], "[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[10], "[PRIVATE_KEY_REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[11], "[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[12], "[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[13], "[REDACTED]"),
+            (CREDENTIAL_ASSIGNMENT_PATTERNS[14], "[JWT_REDACTED]"),
+            (r"[A-Za-z0-9+/]{40,}={0,2}", "[BASE64_REDACTED]"),
+        ];
+        specs
+            .iter()
+            .filter_map(|(p, r)| Regex::new(p).ok().map(|re| (re, *r)))
+            .collect()
+    })
+}
 
 /// Whether text contains a high-precision credential assignment.
 ///
@@ -17,11 +67,7 @@ const CREDENTIAL_ASSIGNMENT_PATTERNS: [&str; 10] = [
 /// broad base64 pattern used by [`redact_text`], so legitimate hashes and
 /// encoded payloads are not treated as leaked secrets.
 pub fn contains_known_credential_assignment(text: &str) -> bool {
-    CREDENTIAL_ASSIGNMENT_PATTERNS.iter().any(|pattern| {
-        regex::Regex::new(pattern)
-            .map(|expression| expression.is_match(text))
-            .unwrap_or(false)
-    })
+    credential_regexes().iter().any(|re| re.is_match(text))
 }
 
 /// Truncates `s` to at most `max` bytes, backing off to the nearest UTF-8
@@ -39,29 +85,8 @@ pub fn truncate_at_char_boundary(s: &mut String, max: usize) {
 
 pub fn redact_text(text: &str, max_length: usize) -> String {
     let mut result = text.to_string();
-    let patterns = [
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[0], "password=[REDACTED]"),
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[1], "token=[REDACTED]"),
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[2], "secret=[REDACTED]"),
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[3], "api_key=[REDACTED]"),
-        (
-            CREDENTIAL_ASSIGNMENT_PATTERNS[4],
-            "authorization: [REDACTED]",
-        ),
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[5], "bearer [REDACTED]"),
-        // High-precision credential shapes: a scanner's stderr can echo the
-        // matched line, and on a failed run there is no parsed report to do
-        // exact replacement from, so the generic pass must catch these.
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[6], "[REDACTED]"),
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[7], "[REDACTED]"),
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[8], "[REDACTED]"),
-        (CREDENTIAL_ASSIGNMENT_PATTERNS[9], "[REDACTED]"),
-        (r"[A-Za-z0-9+/]{40,}={0,2}", "[BASE64_REDACTED]"),
-    ];
-    for (pattern, replacement) in patterns {
-        if let Ok(re) = regex::Regex::new(pattern) {
-            result = re.replace_all(&result, replacement).to_string();
-        }
+    for (re, replacement) in redact_rules() {
+        result = re.replace_all(&result, *replacement).to_string();
     }
     if max_length > 0 && result.len() > max_length {
         truncate_at_char_boundary(&mut result, max_length);

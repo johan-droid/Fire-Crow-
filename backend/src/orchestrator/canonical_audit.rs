@@ -22,10 +22,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Scanner identity expected by canonical normalization.
-const KNOWN_SCANNERS: [(&str, &str); 3] = [
+const KNOWN_SCANNERS: [(&str, &str); 4] = [
     ("gitleaks", "secret"),
     ("osv", "dependency"),
     ("semgrep", "sast"),
+    ("cicd", "cicd"),
 ];
 
 /// Input for one canonical audit.
@@ -415,7 +416,7 @@ fn normalize_finding(
     let evidence_kind = match scanner {
         "gitleaks" => EvidenceKind::Secret,
         "osv" => EvidenceKind::Dependency,
-        "semgrep" => EvidenceKind::Source,
+        "semgrep" | "cicd" => EvidenceKind::Source,
         _ => EvidenceKind::Unknown,
     };
     let evidence_text = finding

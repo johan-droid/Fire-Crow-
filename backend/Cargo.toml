@@ -8,6 +8,7 @@ license = "MIT"
 default-run = "firecrow-backend"
 
 [dependencies]
+firecrow-core = { path = "../crates/firecrow-core" }
 tokio = { version = "1.43", features = ["full"] }
 axum = { version = "0.7", features = ["macros", "json", "ws"] }
 axum-extra = { version = "0.9", features = ["typed-header", "cookie"] }

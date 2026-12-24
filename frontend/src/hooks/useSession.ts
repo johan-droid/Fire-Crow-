@@ -1,0 +1,115 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from '../api/client';
+import { ApiError } from '../api/errors';
+import type { ToastTone } from '../api/toast';
+
+export interface UserProfile {
+  user_id: string;
+  username: string;
+  email: string;
+  is_active: boolean;
+  credit_balance: number;
+}
+
+export interface UseSessionResult {
+  user: UserProfile | null;
+  setUser: (u: UserProfile | null) => void;
+  sessionChecked: boolean;
+  sessionError: string | null;
+  logout: () => Promise<void>;
+  refreshSession: () => Promise<void>;
+}
+
+/**
+ * Auth session lifecycle hook.
+ * - Verifies HttpOnly cookie session via `GET /auth/me`
+ * - Redeems single-use GitHub OAuth `?code=` exchange codes
+ * - Handles explicit logout and cleans OAuth params from browser history
+ */
+export function useSession(
+  onMfaChallenge?: (mfaToken: string, username: string) => void,
+  onSignedIn?: () => void,
+  onNotify?: (tone: ToastTone, message: string) => void,
+): UseSessionResult {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [sessionChecked, setSessionChecked] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+
+  const refreshSession = useCallback(async () => {
+    try {
+      const me = await api.me();
+      setUser({
+        user_id: me.user_id,
+        username: me.username,
+        email: me.email ?? '',
+        is_active: me.is_active ?? true,
+        credit_balance: me.credit_balance ?? 0,
+      });
+      setSessionError(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setUser(null);
+        setSessionError(null);
+      } else {
+        // Session verification indeterminate (429/5xx/network): never clear
+        // the signed-in user without an explicit 401 from the server.
+        setSessionError(err instanceof Error ? err.message : 'Unable to verify session.');
+      }
+    } finally {
+      setSessionChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    const authError = params.get('error');
+
+    if (authError) {
+      onNotify?.('error', `Sign-in failed: ${authError}`);
+      params.delete('error');
+      const next = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
+      void refreshSession();
+      return;
+    }
+
+    if (code) {
+      // Remove the single-use code immediately so it never leaks via Referer or reloads.
+      params.delete('code');
+      const next = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
+      void (async () => {
+        try {
+          const res = await api.exchangeCode(code);
+          if (res.status === 'mfa_required' && res.mfa_token) {
+            onMfaChallenge?.(res.mfa_token, res.username ?? '');
+            setSessionChecked(true);
+            return;
+          }
+          await refreshSession();
+          onSignedIn?.();
+        } catch (err) {
+          onNotify?.('error', err instanceof Error ? err.message : 'GitHub sign-in failed.');
+          setSessionChecked(true);
+        }
+      })();
+      return;
+    }
+
+    void refreshSession();
+  }, [refreshSession, onMfaChallenge, onSignedIn, onNotify]);
+
+  const logout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session state even if network logout fails.
+    } finally {
+      setUser(null);
+      setSessionError(null);
+    }
+  }, []);
+
+  return { user, setUser, sessionChecked, sessionError, logout, refreshSession };
+}

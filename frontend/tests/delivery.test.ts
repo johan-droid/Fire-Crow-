@@ -6,26 +6,23 @@ import {
   withTimeout,
 } from '../src/api/errors.js';
 
-// NOTE: api.emailReport/api.telegramReport themselves need fetch + vite env,
-// so they are verified in staging. What is unit-testable here: the timeout
-// budget, the unknown-outcome copy, and the timeout plumbing they share.
+// NOTE: api.emailReport itself needs fetch + vite env,
+// so it is verified in staging. What is unit-testable here: the timeout
+// budget, the unknown-outcome copy, and the timeout plumbing it shares.
 describe('delivery timeout contract', () => {
   it('budgets 60s per channel', () => {
     assert.equal(DELIVERY_TIMEOUT_MS, 60_000);
   });
   it('timeout copy states unknown outcome per channel, never success/failure', () => {
-    for (const channel of ['email', 'telegram'] as const) {
-      const note = deliveryTimeoutNote(channel);
-      assert.match(note, /unknown/);
-      assert.match(note, /before trying again/);
-      assert.ok(!/fail/i.test(note), `must not imply conclusive failure: ${note}`);
-      assert.ok(
-        !/delivered \(|already sent/i.test(note),
-        `must not imply an outcome: ${note}`,
-      );
-    }
-    assert.match(deliveryTimeoutNote('email'), /account email/);
-    assert.match(deliveryTimeoutNote('telegram'), /Telegram chat/);
+    const note = deliveryTimeoutNote('email');
+    assert.match(note, /unknown/);
+    assert.match(note, /before trying again/);
+    assert.ok(!/fail/i.test(note), `must not imply conclusive failure: ${note}`);
+    assert.ok(
+      !/delivered \(|already sent/i.test(note),
+      `must not imply an outcome: ${note}`,
+    );
+    assert.match(note, /account email/);
   });
   it('timeout plumbing surfaces the channel note with 408', async () => {
     const err = await withTimeout(

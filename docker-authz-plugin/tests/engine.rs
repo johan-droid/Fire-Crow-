@@ -925,3 +925,57 @@ fn approved_images_all_allowed() {
         assert_eq!(allow_rule(&json), "pull-allowed", "image: {img}");
     }
 }
+
+#[test]
+fn phase2_tmpfs_binds_volumes_and_image_network_binding_enforced() {
+    let mutate = |base: &str, f: fn(&mut serde_json::Value)| {
+        let mut v: serde_json::Value = serde_json::from_str(base).unwrap();
+        f(&mut v);
+        v.to_string()
+    };
+    let compliant = compliant_body();
+
+    // Non-string Tmpfs option must not bypass noexec,nosuid,nodev.
+    let bad_tmpfs_type = mutate(&compliant, |v| {
+        v["HostConfig"]["Tmpfs"] = json!({"/work": null});
+    });
+    assert_eq!(deny_rule(&create_req("", &bad_tmpfs_type)), "create-tmpfs");
+
+    // Oversized tmpfs (> 128m) denied.
+    let bad_tmpfs_size = mutate(&compliant, |v| {
+        v["HostConfig"]["Tmpfs"] = json!({"/work": "rw,noexec,nosuid,nodev,size=512m"});
+    });
+    assert_eq!(deny_rule(&create_req("", &bad_tmpfs_size)), "create-tmpfs");
+
+    // Binds with extra disallowed options (even alongside `ro`) denied.
+    let bad_bind_opts = mutate(&compliant, |v| {
+        v["HostConfig"]["Binds"] = json!(["/tmp/staging-xyz:/scan:ro,rw"]);
+    });
+    assert_eq!(deny_rule(&create_req("", &bad_bind_opts)), "create-binds");
+
+    // Non-empty top-level Volumes denied.
+    let bad_volumes = mutate(&compliant, |v| {
+        v["Volumes"] = json!({"/writable": {}});
+    });
+    assert_eq!(deny_rule(&create_req("", &bad_volumes)), "create-volumes");
+
+    // gitleaks cannot attach to scanners-internal.
+    let gitleaks_net = mutate(&compliant, |v| {
+        v["HostConfig"]["NetworkMode"] = json!("scanners-internal");
+    });
+    assert_eq!(deny_rule(&create_req("", &gitleaks_net)), "create-network");
+
+    // osv-scanner cannot attach to network mode none (must match pinned network).
+    let osv_wrong_net = mutate(&compliant, |v| {
+        v["Image"] = json!("ghcr.io/google/osv-scanner:v2.2.4");
+        v["HostConfig"]["NetworkMode"] = json!("none");
+    });
+    assert_eq!(deny_rule(&create_req("", &osv_wrong_net)), "create-network");
+
+    // osv-scanner on scanners-internal passes.
+    let osv_ok = mutate(&compliant, |v| {
+        v["Image"] = json!("ghcr.io/google/osv-scanner:v2.2.4");
+        v["HostConfig"]["NetworkMode"] = json!("scanners-internal");
+    });
+    assert_eq!(allow_rule(&create_req("", &osv_ok)), "create-allowed");
+}

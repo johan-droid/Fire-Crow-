@@ -157,44 +157,6 @@ async fn an_unknown_severity_finding_stays_usable_through_the_api(pool: PgPool) 
     assert_eq!(direct, "unknown");
 }
 
-#[sqlx::test(migrations = "./migrations")]
-async fn scoring_does_not_treat_unknown_as_clean(_pool: PgPool) {
-    // `Unknown` must sort below every known band in remediation priority:
-    // an advisory we could not rate is not a low-priority finding.
-    use firecrow_backend::services::remediation_planner::remediation_planner_body;
-
-    // Distinct titles, since the planner output is keyed by title.
-    let mut unknown = finding_with_severity(Severity::Unknown);
-    unknown.title = "unrated".into();
-    let mut low = unknown.clone();
-    low.title = "low-band".into();
-    low.severity = Severity::Low;
-    let mut critical = unknown.clone();
-    critical.title = "critical-band".into();
-    critical.severity = Severity::Critical;
-
-    // Input order is [unknown, low, critical]; the planner must reorder by band.
-    let bodies = remediation_planner_body(&[unknown, low, critical]);
-    let rank = |title: &str| -> i64 {
-        bodies
-            .iter()
-            .find(|b| b["title"] == title)
-            .map(|b| b["priority"].as_i64().unwrap_or(i64::MAX))
-            .unwrap_or_else(|| panic!("no plan for {title}: {bodies:?}"))
-    };
-    let (critical_rank, low_rank, unknown_rank) =
-        (rank("critical-band"), rank("low-band"), rank("unrated"));
-    assert!(
-        critical_rank < low_rank,
-        "critical ({critical_rank}) must outrank low ({low_rank})"
-    );
-    assert!(
-        low_rank < unknown_rank,
-        "low ({low_rank}) must outrank unknown ({unknown_rank}): an unrated \
-         advisory is not a low-priority finding"
-    );
-}
-
 #[test]
 fn every_severity_has_a_stable_wire_name() {
     // The stored/serialized spelling is part of the persisted contract; these

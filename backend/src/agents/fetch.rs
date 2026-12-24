@@ -84,6 +84,19 @@ pub fn github_api_base() -> String {
                 tracing::warn!(url = %val, "GITHUB_API_BASE_URL must use https:// in production; falling back to https://api.github.com");
                 return "https://api.github.com".to_string();
             }
+            // Phase 2 SSRF guard: reject private, loopback, link-local, cloud
+            // metadata (169.254.169.254), and reserved IP literals in production.
+            if is_prod {
+                let host_clean = host.trim_matches(['[', ']']);
+                if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+                    if crate::services::egress_policy::evaluate_ip(ip)
+                        != crate::services::egress_policy::EgressDecision::Allow
+                    {
+                        tracing::warn!(url = %val, "GITHUB_API_BASE_URL points to disallowed IP in production; falling back to https://api.github.com");
+                        return "https://api.github.com".to_string();
+                    }
+                }
+            }
             if scheme == "https" || scheme == "http" {
                 return val;
             }
@@ -179,6 +192,9 @@ pub async fn fetch_repo_with_cancel(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
         .user_agent("FireCrow-Scanner/1.0")
+        // Phase 2: never follow HTTP redirects blindly; a redirect could bounce
+        // to an internal/metadata address or leak the GitHub bearer token.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| AppError::HttpClientError(e.to_string()))?;
 
@@ -366,6 +382,7 @@ pub fn is_valid_branch_name(value: &str) -> bool {
                 | '|'
                 | '{'
                 | '}'
+                | '%'
         ) {
             return false;
         }
@@ -518,8 +535,16 @@ async fn fetch_branch_head_sha(
     branch: &str,
     token: &str,
 ) -> Result<String> {
+    let encoded_branch: String = branch
+        .split('/')
+        .map(|seg| {
+            percent_encoding::utf8_percent_encode(seg, percent_encoding::NON_ALPHANUMERIC)
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("/");
     let url = format!(
-        "{}/repos/{owner}/{repo}/commits/{branch}",
+        "{}/repos/{owner}/{repo}/commits/{encoded_branch}",
         github_api_base()
     );
     let mut req = client
@@ -1037,12 +1062,10 @@ pub fn extract_tarball_with_cancel(
                     .to_string(),
                 );
             }
-            // PAX extended header: honour only `path=`.
+            // PAX extended header: honour only `path=`. Clear any stale
+            // pending_name if this header carries no `path=`.
             b'x' => {
-                if let Some(p) = pax_path(&read_meta_body(&mut decoder, size, &mut total, cancel)?)
-                {
-                    pending_name = Some(p);
-                }
+                pending_name = pax_path(&read_meta_body(&mut decoder, size, &mut total, cancel)?);
             }
             // Global PAX header: ignored, but its body still occupies stream
             // bytes and must be consumed (the old positional walker skipped it
@@ -1057,8 +1080,9 @@ pub fn extract_tarball_with_cancel(
                 if size > MAX_FILE_BYTES {
                     return Err(AppError::PayloadTooLarge);
                 }
-                total = total.saturating_add(size);
-                if total > MAX_TOTAL_BYTES {
+                // Pre-check without mutating `total`; `stream_exact` charges
+                // each written byte once (fixes prior double-counting bug).
+                if total.saturating_add(size) > MAX_TOTAL_BYTES {
                     return Err(AppError::PayloadTooLarge);
                 }
                 file_count += 1;
@@ -1067,23 +1091,15 @@ pub fn extract_tarball_with_cancel(
                 }
 
                 let path = safe_join(dest, &name)?;
-                // Defence in depth: never write through a pre-existing symlink.
-                if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                    if meta.file_type().is_symlink() {
-                        return Err(AppError::Internal(
-                            "refusing to write through a symlink in the archive".into(),
-                        ));
-                    }
-                }
+                // Defence in depth: never traverse or write through a pre-existing symlink.
+                ensure_no_symlink_components(dest, &path)?;
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         AppError::Internal(format!("failed to create directory: {e}"))
                     })?;
                 }
-                // Streamed straight to disk, never materialized: a huge member
-                // cannot amplify memory no matter what its header claims.
-                let mut file = std::fs::File::create(&path)
-                    .map_err(|e| AppError::Internal(format!("failed to write file: {e}")))?;
+                // Streamed straight to disk with O_NOFOLLOW, never materialized.
+                let mut file = open_regular_no_follow(&path)?;
                 if let Err(e) = stream_exact(&mut decoder, size, &mut file, &mut total, cancel) {
                     // No half-written members: the fetch layer owns (and cleans)
                     // the whole directory, but a bare `extract_tarball` caller
@@ -1102,6 +1118,7 @@ pub fn extract_tarball_with_cancel(
                     return Err(AppError::PayloadTooLarge);
                 }
                 let path = safe_join(dest, &name)?;
+                ensure_no_symlink_components(dest, &path)?;
                 // A directory claims no body, but a hostile one might: consume
                 // any claimed bytes so the stream stays aligned.
                 discard_exact(&mut decoder, size, &mut total, cancel)?;
@@ -1221,9 +1238,24 @@ fn parse_octal(bytes: &[u8]) -> Result<u64> {
         return Ok(0);
     }
     if bytes[0] & 0x80 != 0 {
-        // GNU base-256 encoding.
+        // GNU base-256 encoding: reject negative two's-complement values and
+        // overflow beyond u64 (only the lowest 8 bytes may be non-zero).
+        if bytes[0] & 0x40 != 0 {
+            return Err(AppError::Internal(
+                "negative base-256 field in tar header".into(),
+            ));
+        }
+        let rest = &bytes[1..];
+        if rest.len() > 8 {
+            let overflow = &rest[..rest.len() - 8];
+            if overflow.iter().any(|&b| b != 0) {
+                return Err(AppError::Internal(
+                    "overflowing base-256 field in tar header".into(),
+                ));
+            }
+        }
         let mut value: u64 = 0;
-        for &b in &bytes[1..] {
+        for &b in rest {
             value = (value << 8) | b as u64;
         }
         return Ok(value);
@@ -1236,15 +1268,57 @@ fn parse_octal(bytes: &[u8]) -> Result<u64> {
         .map_err(|_| AppError::Internal("invalid octal field in tar header".into()))
 }
 
-/// Extract `path=` from a PAX extended-header payload, if present.
+/// Extract the last `path=` record from a PAX extended-header payload using
+/// proper `<byte-len> <key>=<value>\n` framing (handles embedded newlines).
 fn pax_path(body: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(body);
-    for line in text.split('\n') {
-        if let Some((_, rest)) = line.split_once(' ') {
-            if let Some(value) = rest.strip_prefix("path=") {
-                return Some(value.to_string());
+    let mut pos = 0usize;
+    let mut found: Option<String> = None;
+    while pos < body.len() {
+        let rest = &body[pos..];
+        let sp = rest.iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&rest[..sp]).ok()?;
+        let rec_len: usize = len_str.parse().ok()?;
+        if rec_len <= sp + 1 || rec_len > rest.len() {
+            break;
+        }
+        let rec = &rest[sp + 1..rec_len];
+        let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
+        if let Some(val) = rec.strip_prefix(b"path=") {
+            found = Some(String::from_utf8_lossy(val).to_string());
+        }
+        pos += rec_len;
+    }
+    found
+}
+
+/// Verify no existing path component between `dest` and `target` is a symlink.
+fn ensure_no_symlink_components(dest: &Path, target: &Path) -> Result<()> {
+    let rel = target
+        .strip_prefix(dest)
+        .map_err(|_| AppError::Internal("archive member escapes destination root".into()))?;
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::Internal(
+                    "refusing to write through a symlink in the archive".into(),
+                ));
             }
         }
     }
-    None
+    Ok(())
+}
+
+/// Open a newly extracted regular file without following symlinks (`O_NOFOLLOW`).
+fn open_regular_no_follow(path: &Path) -> Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+        .map_err(|e| AppError::Internal(format!("failed to write file: {e}")))
 }

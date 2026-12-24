@@ -60,12 +60,16 @@ pub fn evaluate_ip(ip: IpAddr) -> EgressDecision {
             if octets[0] == 0 {
                 return EgressDecision::Block("software-scope address blocked");
             }
-            // TEST-NET-1/2/3 documentation ranges: reserved, never OSV infra.
+            // TEST-NET-1/2/3 documentation ranges + RFC 2544 benchmark (198.18.0.0/15)
+            // + IETF protocol assignments (192.0.0.0/24) + 6to4 anycast (192.88.99.0/24).
             if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
                 || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
                 || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
             {
-                return EgressDecision::Block("documentation range blocked");
+                return EgressDecision::Block("documentation/reserved range blocked");
             }
             if octets[0] == 100 && (octets[1] & 0xC0) == 64 {
                 // 100.64.0.0/10 Carrier-grade NAT
@@ -83,9 +87,30 @@ pub fn evaluate_ip(ip: IpAddr) -> EgressDecision {
             if ipv6.is_unspecified() {
                 return EgressDecision::Block("IPv6 unspecified blocked");
             }
-            // Check for IPv4-mapped IPv6 addresses
+            // Check for IPv4-mapped IPv6 addresses (::ffff:a.b.c.d)
             if let Some(mapped_v4) = ipv6.to_ipv4_mapped() {
                 return evaluate_ip(IpAddr::V4(mapped_v4));
+            }
+            let segs = ipv6.segments();
+            // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+            if segs[0..6] == [0; 6] {
+                return evaluate_ip(IpAddr::V4(Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                )));
+            }
+            // NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16),
+            // Teredo (2001::/32), site-local (fec0::/10), discard (100::/64),
+            // benchmark (2001:2::/48).
+            if (segs[0] == 0x0064 && segs[1] == 0xff9b)
+                || segs[0] == 0x2002
+                || (segs[0] == 0x2001 && (segs[1] == 0x0000 || segs[1] == 0x0002))
+                || (segs[0] & 0xffc0) == 0xfec0
+                || (segs[0] == 0x0100 && segs[1..4] == [0; 3])
+            {
+                return EgressDecision::Block("IPv6 transition/special-use range blocked");
             }
             // Link-local (fe80::/10): same metadata/neighbor role as IPv4
             // link-local; `to_ipv4_mapped` does not cover it.
@@ -165,9 +190,9 @@ fn parse_alt_ipv4(host: &str) -> Option<Ipv4Addr> {
 
 /// Evaluates whether a destination host (hostname or IP string) and port are permitted.
 pub fn evaluate_egress_target(host: &str, port: u16) -> EgressDecision {
-    // Only HTTPS (443) and DNS (53) are valid ports for OSV database queries
-    if port != 443 && port != 53 {
-        return EgressDecision::Block("non-standard port blocked; only 443 and 53 permitted");
+    // Only HTTPS (443) is permitted; the proxy itself handles DNS resolution.
+    if port != 443 {
+        return EgressDecision::Block("non-443 port blocked; only HTTPS (443) permitted");
     }
 
     let host_trimmed = host.trim().to_lowercase();
@@ -209,10 +234,8 @@ pub fn evaluate_egress_target(host: &str, port: u16) -> EgressDecision {
         return EgressDecision::Block("malformed host: authority smuggling blocked");
     }
 
-    // Hostname check against allowlist
-    let is_approved = OSV_APPROVED_DOMAINS
-        .iter()
-        .any(|&domain| host_trimmed == domain || host_trimmed.ends_with(&format!(".{domain}")));
+    // Exact hostname match against approved OSV allowlist (no wildcard subdomains).
+    let is_approved = OSV_APPROVED_DOMAINS.contains(&host_trimmed);
 
     if is_approved {
         EgressDecision::Allow
@@ -366,11 +389,15 @@ mod tests {
     fn test_unauthorized_ports_blocked() {
         assert_eq!(
             evaluate_egress_target("api.osv.dev", 80),
-            EgressDecision::Block("non-standard port blocked; only 443 and 53 permitted")
+            EgressDecision::Block("non-443 port blocked; only HTTPS (443) permitted")
         );
         assert_eq!(
             evaluate_egress_target("api.osv.dev", 22),
-            EgressDecision::Block("non-standard port blocked; only 443 and 53 permitted")
+            EgressDecision::Block("non-443 port blocked; only HTTPS (443) permitted")
+        );
+        assert_eq!(
+            evaluate_egress_target("api.osv.dev", 53),
+            EgressDecision::Block("non-443 port blocked; only HTTPS (443) permitted")
         );
     }
 }

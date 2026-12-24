@@ -3,7 +3,7 @@
 //! Auth-cookie `SameSite` is configuration, not a constant: the backend
 //! default is `Strict` (same-origin topology), but cross-origin deployments —
 //! Vercel frontend + Render backend, see `render.yaml` and
-//! `documentation/API_TOPOLOGY.md` — run with `AUTH_COOKIE_SAMESITE=none`
+//! `docs/api/topology.md` — run with `AUTH_COOKIE_SAMESITE=none`
 //! (+ `Secure`), which makes browsers send the session cookies on cross-site
 //! requests. **SameSite must therefore never be treated as the CSRF control.**
 //! This middleware is the actual control for cookie-authenticated

@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { readAppCorpus } from './source-corpus.js';
+
 const SRC = join(process.cwd(), 'src');
 const loginPage = readFileSync(join(SRC, 'LoginPage.tsx'), 'utf8');
-const app = readFileSync(join(SRC, 'App.tsx'), 'utf8');
+const app = readAppCorpus();
 const loginCss = readFileSync(join(SRC, 'login-site.css'), 'utf8');
 
 describe('LoginPage structural & a11y standards', () => {
@@ -57,7 +59,10 @@ describe('App.tsx integration with credentials & session routing', () => {
   });
 
   it('redirects already-authenticated users away from /login', () => {
-    assert.ok(app.includes('if (isLogin && user && authState === \'authenticated\')'), 'authenticated user redirect check missing');
+    assert.ok(
+      app.includes('if (isLogin)') && app.includes('if (sessionChecked && user) return <Navigate to="/console" replace />;'),
+      'authenticated user redirect check missing',
+    );
   });
 });
 

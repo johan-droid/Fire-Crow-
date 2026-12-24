@@ -30,7 +30,6 @@ describe('audit paths', () => {
       '/audit/job/j1/execution/e2/narrative',
     );
     assert.equal(auditPaths.email('j1', 'e2'), '/audit/job/j1/execution/e2/email');
-    assert.equal(auditPaths.telegram('j1', 'e2'), '/audit/job/j1/execution/e2/telegram');
     assert.equal(auditPaths.latestReport('j1', 'markdown'), '/audit/job/j1/report?format=markdown');
   });
   it('percent-encodes ids (no path injection via crafted ids)', () => {

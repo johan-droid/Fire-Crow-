@@ -251,38 +251,73 @@ fn contains_any<'a>(haystack: &str, needles: &'a [&'a str]) -> Option<&'a str> {
 /// numbers, and dotted words, because those legitimately appear in ordinary
 /// security prose and refusing them would reject honest explanations.
 fn invented_location(text: &str) -> Option<String> {
-    // A slash with something on both sides: `/etc/shadow`, `config/aws.env`.
-    if let Some((index, _)) = text.match_indices('/').find(|(index, _)| *index > 0) {
-        return Some(
-            text[index..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("/")
-                .to_string(),
-        );
-    }
-    let lowered = text.to_lowercase();
-    if let Some(position) = lowered.find("line ") {
-        let rest = &text[position + "line ".len()..];
-        let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        if !number.is_empty() {
-            return Some(format!("line {number}"));
+    // Path-like slash tokens: `/etc/shadow` (including at index 0) or
+    // `config/aws.env`. Keep skipping harmless prose slashes only when there is
+    // no path segment after `/`? Match any leading `/` before an identifier or
+    // path with non-whitespace on both sides.
+    for (index, _) in text.match_indices('/') {
+        let prev = text[..index].chars().next_back();
+        let next = text[index + 1..].chars().next();
+        let is_leading_path =
+            index == 0 && next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+        let is_mid_path = prev.is_some_and(|c| !c.is_whitespace())
+            && next.is_some_and(|c| !c.is_whitespace() && c != '/');
+        if is_leading_path || is_mid_path {
+            return Some(
+                text[index..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("/")
+                    .to_string(),
+            );
         }
     }
-    // `lodash@1.2.3`, `requests@2.31.0` — a package coordinate with a version.
-    if let Some((index, _)) = text.match_indices('@').find(|(index, _)| *index > 0) {
-        let before = text[..index]
-            .chars()
-            .rev()
-            .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
-            .count();
-        let after = text[index + 1..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .count();
-        if before > 0 && after >= 3 {
-            let start = index - before;
-            let end = (index + 1 + after).min(text.len());
+    // Check ALL word-bounded `line <digits>` occurrences (skips `baseline `).
+    let lowered = text.to_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lowered[search_from..].find("line ") {
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0
+            || lowered[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+        let after_idx = pos + "line ".len();
+        if boundary_ok {
+            let number: String = text[after_idx..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if !number.is_empty() {
+                return Some(format!("line {number}"));
+            }
+        }
+        search_from = after_idx;
+    }
+    // `lodash@1.2.3`, `requests@2.31.0` — check ALL `@` occurrences using
+    // UTF-8 byte offsets (`char_indices`) so multi-byte text never panics.
+    for (index, _) in text.match_indices('@') {
+        if index == 0 {
+            continue;
+        }
+        let mut start = index;
+        for (byte_pos, c) in text[..index].char_indices().rev() {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                start = byte_pos;
+            } else {
+                break;
+            }
+        }
+        let mut end = index + 1;
+        for (rel_pos, c) in text[index + 1..].char_indices() {
+            if c.is_ascii_digit() || c == '.' {
+                end = index + 1 + rel_pos + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let after_len = end - (index + 1);
+        if start < index && after_len >= 3 {
             return Some(text[start..end].to_string());
         }
     }
@@ -303,7 +338,15 @@ fn canonical_identifiers(report: &CanonicalAuditReport) -> BTreeSet<String> {
             identifiers.insert(cwe.trim().to_uppercase());
         }
         if let Some(owasp) = finding.owasp_category.as_deref() {
-            identifiers.insert(owasp.trim().to_uppercase());
+            let norm = owasp.trim().to_uppercase();
+            // Also index the short `A07` prefix so citations matching
+            // `prose_identifiers` (`A07:2021` split on `:`) stay consistent.
+            if let Some((short, _)) = norm.split_once(':') {
+                if !short.is_empty() {
+                    identifiers.insert(short.to_string());
+                }
+            }
+            identifiers.insert(norm);
         }
         for reference in &finding.references {
             identifiers.insert(reference.url.trim().to_uppercase());
@@ -445,8 +488,14 @@ pub fn validate_narrative(
     // Inventing a limitation is less dangerous than inventing a finding, but it
     // erodes the same trust: a reader who sees limitations they cannot trace
     // stops trusting the ones they can.
+    let mut seen_limitations = BTreeSet::new();
     for limitation in &narrative.limitations {
         if !report.limitations.contains(limitation) {
+            return Err(NarrativeViolation::InventedLimitation {
+                limitation: limitation.clone(),
+            });
+        }
+        if !seen_limitations.insert(limitation.as_str()) {
             return Err(NarrativeViolation::InventedLimitation {
                 limitation: limitation.clone(),
             });
@@ -499,11 +548,12 @@ fn validate_prose(
         }
 
         // A clean bill of health is unsupportable whenever the audit found
-        // anything. An all-clear on a scan with findings is the single most
-        // dangerous sentence a security product can publish.
-        let audit_found_something =
-            report.summary.finding_count > 0 || report.summary.invalid_finding_count > 0;
-        if audit_found_something && contains_any(text, &ALL_CLEAR_PHRASES).is_some() {
+        // anything OR whenever scan coverage is incomplete (partial 0-finding
+        // scans must NEVER be described as "completely secure").
+        let forbid_all_clear = report.summary.finding_count > 0
+            || report.summary.invalid_finding_count > 0
+            || !report.coverage.complete;
+        if forbid_all_clear && contains_any(text, &ALL_CLEAR_PHRASES).is_some() {
             return Err(NarrativeViolation::FalseAllClear {
                 count: report.summary.finding_count,
             });

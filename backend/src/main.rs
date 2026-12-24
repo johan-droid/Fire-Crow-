@@ -13,10 +13,10 @@ mod api;
 mod app;
 mod config;
 mod error;
-mod graph;
 mod middleware;
 mod models;
 mod orchestrator;
+mod scanners;
 mod schemas;
 mod services;
 mod state;
@@ -27,7 +27,6 @@ pub use state::AppState;
 
 use config::Settings;
 use error::AppError;
-use graph::GraphStore;
 use middleware::cors::cors_layer;
 use services::auth;
 use services::csrf::CsrfStore;
@@ -126,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
     // runs `SELECT 1` so it reported the database as connected regardless.
 
     // 1. Database must actually be reachable before anything depends on it.
-    GraphStore::verify_connectivity(&pool).await.map_err(|e| {
+    sqlx::query("SELECT 1").execute(&pool).await.map_err(|e| {
         error!("Database unreachable at startup: {}", e);
         anyhow::anyhow!("cannot reach PostgreSQL using DATABASE_URL: {}", e)
     })?;

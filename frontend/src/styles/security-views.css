@@ -1,0 +1,264 @@
+/* ==========================================================================
+   Fire Crow — High-Signal Security Engineering Views
+   Scoped to .shell; uses unified Obsidian Sentinel tokens from tokens.css.
+   ========================================================================== */
+
+/* ── Audit Execution Timeline & Scanner Coverage ───────────────────────── */
+.shell .sv-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.shell .sv-scanner-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.shell .sv-scanner-card {
+  border: 1px solid var(--dash-border);
+  border-radius: var(--dash-radius);
+  background: var(--dash-elev);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell .sv-scanner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shell .sv-scanner-name {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--dash-text);
+}
+
+.shell .sv-scanner-meta {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--dash-text-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.shell .sv-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  border: 1px solid var(--dash-border);
+  color: var(--dash-text-2);
+  background: var(--dash-bg);
+  white-space: nowrap;
+}
+
+.shell .sv-status-chip.is-completed,
+.shell .sv-status-chip.is-success_clean,
+.shell .sv-status-chip.is-success_findings {
+  color: var(--dash-health);
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.shell .sv-status-chip.is-running,
+.shell .sv-status-chip.is-queued {
+  color: var(--dash-info);
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.shell .sv-status-chip.is-partial,
+.shell .sv-status-chip.is-timeout {
+  color: var(--dash-warn);
+  border-color: rgba(234, 179, 8, 0.35);
+  background: rgba(234, 179, 8, 0.1);
+}
+
+.shell .sv-status-chip.is-failed,
+.shell .sv-status-chip.is-cancelled,
+.shell .sv-status-chip.is-error {
+  color: var(--dash-crit);
+  border-color: rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.shell .sv-phase-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell .sv-phase-row {
+  display: grid;
+  grid-template-columns: 140px auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--dash-border-soft);
+  border-radius: var(--radius-xs);
+  background: var(--dash-bg);
+  font-size: 0.8125rem;
+}
+
+/* ── Deterministic Findings Inspector ──────────────────────────────────── */
+.shell .sv-filter-bar {
+  display: grid;
+  grid-template-columns: 1.5fr repeat(4, minmax(120px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+@media (max-width: 900px) {
+  .shell .sv-filter-bar {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .shell .sv-filter-bar {
+    grid-template-columns: 1fr;
+  }
+  .shell .sv-phase-row {
+    grid-template-columns: 1fr auto;
+  }
+}
+
+.shell .sv-fingerprint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--dash-text-3);
+  background: var(--dash-bg);
+  border: 1px solid var(--dash-border-soft);
+  border-radius: var(--radius-xs);
+  padding: 2px 6px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shell .sv-remediation-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-left: 2px solid var(--dash-health);
+  background: rgba(16, 185, 129, 0.06);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  font-size: 0.8125rem;
+  color: var(--dash-text);
+}
+
+/* ── Attack Graph / Cross-Scanner Correlation View ─────────────────────── */
+.shell .sv-graph-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.shell .sv-graph-stat {
+  border: 1px solid var(--dash-border);
+  border-radius: var(--radius-xs);
+  background: var(--dash-bg);
+  padding: 8px 12px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--dash-text-2);
+}
+
+.shell .sv-graph-stat strong {
+  color: var(--dash-text);
+  margin-right: 4px;
+}
+
+.shell .sv-chain-list,
+.shell .sv-edge-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shell .sv-chain-card {
+  border: 1px solid var(--dash-border);
+  border-radius: var(--dash-radius);
+  background: var(--dash-elev);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell .sv-edge-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--dash-border-soft);
+  border-radius: var(--radius-xs);
+  background: var(--dash-bg);
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+}
+
+.shell .sv-node-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  background: var(--dash-surface);
+  border: 1px solid var(--dash-border);
+  color: var(--dash-text-2);
+}
+
+/* ── Export Bar ────────────────────────────────────────────────────────── */
+.shell .sv-export-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* ── Optional AI Summary Panel (explicitly separated) ──────────────────── */
+.shell .sv-ai-panel {
+  border: 1px dashed var(--dash-border);
+  border-radius: var(--dash-radius);
+  background: rgba(10, 14, 20, 0.55);
+  padding: 12px 14px;
+}
+
+.shell .sv-ai-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.shell .sv-ai-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--dash-text-2);
+  border: 1px solid var(--dash-border);
+  background: var(--dash-bg);
+}

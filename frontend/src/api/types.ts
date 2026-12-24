@@ -60,7 +60,8 @@ export interface JobResponse {
 }
 
 export interface CanonicalReference {
-  reference_type: string;
+  type?: string;
+  reference_type?: string;
   url: string;
 }
 
@@ -88,6 +89,10 @@ export interface FindingResponse {
   owasp_category: string | null;
   confidence: string | null;
   references: CanonicalReference[];
+  reachability?: string | null;
+  reachability_evidence?: string[];
+  effective_risk?: number | null;
+  raw_cvss?: number | null;
 }
 
 export interface JobDetailResponse {
@@ -149,6 +154,66 @@ export interface DeliveryResponse {
   delivery_status?: unknown;
 }
 
+export interface CanonicalProvenance {
+  scanner: string;
+  scanner_version?: string;
+  parser?: string;
+  mode?: string;
+  rule_id: string;
+}
+
+export interface CanonicalScannerRun {
+  scanner: string;
+  version: string;
+  parser: string;
+  mode: string;
+  image: string;
+  status: string | Record<string, unknown>;
+  finding_count: number | null;
+  coverage_known: boolean;
+  detail: string | null;
+  limitations: string[];
+}
+
+export type GraphNodeKind =
+  | 'entry_point'
+  | 'file'
+  | 'package'
+  | 'secret'
+  | 'finding'
+  | 'cwe_class';
+
+export interface GraphNode {
+  id: string;
+  kind: GraphNodeKind;
+  label: string;
+  severity?: string | null;
+  file_path?: string | null;
+  line_number?: number | null;
+}
+
+export interface GraphEdge {
+  from: string;
+  to: string;
+  kind: string;
+  evidence: string;
+}
+
+export interface AttackChain {
+  id: string;
+  kind: string;
+  severity: string;
+  node_ids: string[];
+  summary: string;
+  evidence_refs: string[];
+}
+
+export interface AttackGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  chains: AttackChain[];
+}
+
 // Canonical finding as presented in a deterministic report (report.rs).
 export interface ReportFinding {
   id: string;
@@ -162,8 +227,11 @@ export interface ReportFinding {
   remediation?: string | null;
   evidence?: string | null;
   evidence_truncated?: boolean;
+  native_id?: string | null;
+  provenance?: CanonicalProvenance | null;
   location?: { file: string; line: number } | null;
   references?: CanonicalReference[];
+  scanner_metadata?: Record<string, unknown> | null;
 }
 
 // Live SSE job payload: {job, phases} on update/done; {error} on error.
@@ -209,7 +277,7 @@ export interface CanonicalAuditReport {
     limitations: string[];
     successful_scanners: string[];
     unsuccessful_scanners: Record<string, string>;
-    scanner_runs: unknown[];
+    scanner_runs: CanonicalScannerRun[];
   };
   summary: ReportSummary;
   findings: ReportFinding[];

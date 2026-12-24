@@ -96,6 +96,9 @@ async fn a_live_worker_is_never_reaped(pool: PgPool) {
 fn the_audit_pipeline_has_no_redis_dependency() {
     for file in [
         "orchestrator/mod.rs",
+        "orchestrator/pipeline.rs",
+        "orchestrator/scoring.rs",
+        "orchestrator/state_machine.rs",
         "orchestrator/execution.rs",
         "orchestrator/canonical_audit.rs",
         "orchestrator/delivery.rs",
@@ -104,7 +107,6 @@ fn the_audit_pipeline_has_no_redis_dependency() {
         "agents/scanner.rs",
         "services/sandbox.rs",
         "services/reporter.rs",
-        "services/telegram.rs",
         "services/email.rs",
     ] {
         let path = format!("src/{file}");

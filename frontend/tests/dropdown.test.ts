@@ -6,10 +6,12 @@ import { join } from 'node:path';
 // Static guards for the console dropdown primitive and its wiring. They assert
 // the accessible contract exists in source (the repo has no DOM test runner);
 // a screen-reader pass still needs a manual check.
+import { readAppCorpus } from './source-corpus.js';
+
 const cwd = process.cwd();
 const dropdown = readFileSync(join(cwd, 'src', 'dashboard', 'Dropdown.tsx'), 'utf8');
 const dropdownCss = readFileSync(join(cwd, 'src', 'dashboard', 'dropdown.css'), 'utf8');
-const app = readFileSync(join(cwd, 'src', 'App.tsx'), 'utf8');
+const app = readAppCorpus();
 const auditTable = readFileSync(join(cwd, 'src', 'dashboard', 'AuditTable.tsx'), 'utf8');
 
 describe('dropdown primitive exposes the menu-button contract', () => {
@@ -44,9 +46,9 @@ describe('dropdown primitive exposes the menu-button contract', () => {
 
 describe('the console uses the shared dropdown, not ad-hoc popups', () => {
   it('mounts the account menu in the workspace rail', () => {
-    assert.ok(app.includes('label="Account"'), 'account menu missing');
-    assert.ok(app.includes('<DropdownItem icon={<LogOut'), 'sign-out menu item missing');
-    assert.ok(app.includes("onSelect={() => navigate('/console/settings')}"), 'settings menu item missing');
+    assert.ok(app.includes('label="Account menu"') || app.includes('label="Account"'), 'account menu missing');
+    assert.ok(app.includes('icon={<LogOut'), 'sign-out menu item missing');
+    assert.ok(app.includes("onSelect={() => onSelectWindow('settings')}"), 'settings menu item missing');
     assert.ok(!app.includes('dyn-logout'), 'the bare logout button must be replaced by the menu');
   });
 
@@ -56,7 +58,7 @@ describe('the console uses the shared dropdown, not ad-hoc popups', () => {
       !app.includes('aria-label="Filter by severity"'),
       'the bare severity <select> must be replaced by the dropdown',
     );
-    assert.ok(app.includes('SEVERITY_FILTERS.map'), 'severity options must come from one definition');
+    assert.ok(app.includes('SEVERITIES.map') || app.includes('SEVERITY_FILTERS.map'), 'severity options must come from one definition');
   });
 
   it('offers audit sorting through the dropdown', () => {

@@ -1,13 +1,11 @@
 name: CI
 
-# CI workflow for Fire Crow. Runs the mandatory release checks:
-#   * backend: format, compile, unit tests, security suites
-#   * docker-authz-plugin: format, compile, unit tests
-#   * frontend: type check, unit tests, production build
-#
-# Database-backed integration suites require a running PostgreSQL and Redis;
-# they are run separately via backend/scripts/test.sh against an isolated
-# fixture and are intentionally not part of CI.
+# Mandatory v1 release gate for Fire Crow:
+#   * backend: fmt, clippy (-D warnings), unit + security + E2E + PostgreSQL 16 integration suites
+#   * docker-authz-plugin: fmt, clippy (-D warnings), unit + integration tests
+#   * frontend: type check, oxlint, unit tests, production build
+#   * security-audit: cargo audit + npm audit (high/critical)
+#   * compose-config: docker-compose.yml validation
 
 on:
   push:
@@ -17,6 +15,22 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: firecrow
+          POSTGRES_PASSWORD: firecrow_ci_password
+          POSTGRES_DB: firecrow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U firecrow -d firecrow"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgres://firecrow:firecrow_ci_password@127.0.0.1:5432/firecrow
     defaults:
       run:
         working-directory: backend
@@ -24,30 +38,47 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
       - name: Format check
         run: cargo fmt --check
-      - name: Compile (locked)
-        run: cargo check --locked
-      - name: Compile tests (locked)
-        run: cargo check --locked --tests
-      - name: Unit tests (no database)
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --lib --bins -- -D warnings
+      - name: Unit & binary tests
         run: cargo test --lib --bins --locked
-      - name: Docker host boundary suite (no database)
-        run: cargo test --test docker_host_boundary --locked
-      - name: Sandbox hardening suite (no database)
-        run: cargo test --test sandbox_hardening --locked
-      - name: OSV egress enforcement suite (no database)
-        run: cargo test --test osv_egress_enforcement --locked
-      - name: Config security suite (no database)
-        run: cargo test --test config_security --locked
-      - name: Security regression suite (no database)
-        run: cargo test --test security_regressions --locked
-      - name: Egress proxy binary suite (no database)
-        run: cargo test --bin egress_proxy --locked
+      - name: Phase 2-7 security, E2E & DB lifecycle suites
+        run: |
+          cargo test --locked -- --test-threads=1 \
+            --test docker_host_boundary \
+            --test sandbox_hardening \
+            --test osv_egress_enforcement \
+            --test osv_egress_policy \
+            --test repo_fetch \
+            --test repo_fetch_bounds \
+            --test config_security \
+            --test security_regressions \
+            --test leftover_remedies \
+            --test phase3_engine \
+            --test phase7_e2e_matrix \
+            --test ai_narrative \
+            --test ai_narrative_generation \
+            --test ai_narrative_persistence \
+            --test llm_provider \
+            --test audit_authorization_idor \
+            --test audit_lifecycle \
+            --test atomic_audit_commit \
+            --test db_lifecycle_guard \
+            --test session_revocation \
+            --test startup_and_migrations \
+            --test schema_reconciliation \
+            --test kill_recovery \
+            --test platform_authorization \
+            --test scan_pipeline \
+            --test canonical_audit \
+            --test report \
+            --test scan_contract
 
   docker-authz-plugin:
     runs-on: ubuntu-latest
@@ -58,16 +89,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: docker-authz-plugin
       - name: Format check
         run: cargo fmt --check
-      - name: Compile (locked)
-        run: cargo check --locked
-      - name: Compile tests (locked)
-        run: cargo check --locked --tests
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Unit + integration tests
         run: cargo test --locked
 
@@ -85,12 +114,35 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install
         run: npm ci
-      - name: Type check + unit tests
-        run: npm test
-      - name: Production build
+      - name: Lint (oxlint)
+        run: npm run lint
+      - name: Type check + production build
         run: npm run build
+      - name: Unit tests
+        run: npm test
 
-  # Compose configuration validation (no secrets required for -q check)
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Rust dependency audit (backend)
+        working-directory: backend
+        run: cargo audit
+      - name: Rust dependency audit (docker-authz-plugin)
+        working-directory: docker-authz-plugin
+        run: cargo audit
+      - name: Node dependency audit (frontend)
+        working-directory: frontend
+        run: npm audit --audit-level=high
+
   compose-config:
     runs-on: ubuntu-latest
     steps:

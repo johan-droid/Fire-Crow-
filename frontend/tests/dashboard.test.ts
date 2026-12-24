@@ -4,8 +4,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JobResponse } from '../src/api/types.js';
 
+import { readAppCorpus } from './source-corpus.js';
+
 const cwd = process.cwd();
-const app = readFileSync(join(cwd, 'src', 'App.tsx'), 'utf8');
+const app = readAppCorpus();
 const dashboardCss = readFileSync(join(cwd, 'src', 'dashboard.css'), 'utf8');
 const landingCss = readFileSync(join(cwd, 'src', 'landing', 'site', 'landing-site.css'), 'utf8');
 const metricCardSrc = readFileSync(join(cwd, 'src', 'dashboard', 'MetricCard.tsx'), 'utf8');
@@ -218,7 +220,7 @@ describe('Empty, loading, and error states', () => {
 
   it('keeps skeleton loading and retryable error paths', () => {
     assert.ok(app.includes('state-skeleton'), 'loading skeletons missing');
-    assert.ok(app.includes('onRetry={() => fetchDashboardData(true, { force: true })}'), 'error retry path missing');
+    assert.ok(app.includes('onRetry={() => void fetchDashboardData(true)}'), 'error retry path missing');
   });
 });
 

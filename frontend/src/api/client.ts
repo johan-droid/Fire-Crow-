@@ -11,6 +11,7 @@ import {
   userPaths,
 } from './routes.js';
 import type {
+  AttackGraph,
   AuthMeResponse,
   CanonicalAuditReport,
   DeliveryResponse,
@@ -28,7 +29,7 @@ import type {
   SubmitJobRequest,
 } from './types.js';
 
-export type ReportFormat = 'markdown' | 'json' | 'html';
+export type ReportFormat = 'markdown' | 'json' | 'html' | 'sarif' | 'sbom';
 
 export function getApiBase(): string {
   return resolveApiBase(import.meta.env.VITE_API_URL as string | undefined);
@@ -154,13 +155,35 @@ export const api = {
     ),
   executionReportText: (jobId: string, executionId: string, format: ReportFormat) =>
     requestText(
-      auditPaths.executionReport(jobId, executionId, format),
-      format === 'html' ? 'text/html' : 'text/markdown',
+      format === 'sbom'
+        ? auditPaths.executionSbom(jobId, executionId)
+        : auditPaths.executionReport(jobId, executionId, format),
+      format === 'sbom'
+        ? 'application/vnd.cyclonedx+json'
+        : format === 'html'
+          ? 'text/html'
+          : format === 'sarif'
+            ? 'application/sarif+json'
+            : format === 'json'
+              ? 'application/json'
+              : 'text/markdown',
     ),
+  latestSbomText: (jobId: string) =>
+    requestText(auditPaths.sbom(jobId), 'application/vnd.cyclonedx+json'),
+  executionGraph: (jobId: string, executionId: string) =>
+    requestJson<AttackGraph>(auditPaths.executionGraph(jobId, executionId)),
   latestReportText: (jobId: string, format: ReportFormat) =>
     requestText(
-      auditPaths.latestReport(jobId, format),
-      format === 'json' ? 'application/json' : format === 'html' ? 'text/html' : 'text/markdown',
+      format === 'sbom' ? auditPaths.sbom(jobId) : auditPaths.latestReport(jobId, format),
+      format === 'sbom'
+        ? 'application/vnd.cyclonedx+json'
+        : format === 'json'
+          ? 'application/json'
+          : format === 'sarif'
+            ? 'application/sarif+json'
+            : format === 'html'
+              ? 'text/html'
+              : 'text/markdown',
     ),
   getNarrative: (jobId: string, executionId: string) =>
     requestJson<NarrativeResponse>(
@@ -186,17 +209,6 @@ export const api = {
       timeoutMs,
       'Email delivery',
       deliveryTimeoutNote('email'),
-    ),
-  telegramReport: (jobId: string, executionId: string, timeoutMs = DELIVERY_TIMEOUT_MS) =>
-    withTimeout(
-      (signal) =>
-        requestJson<DeliveryResponse>(
-          auditPaths.telegram(jobId, executionId),
-          { method: 'POST', signal },
-        ),
-      timeoutMs,
-      'Telegram delivery',
-      deliveryTimeoutNote('telegram'),
     ),
 
   // --- account lifecycle ---

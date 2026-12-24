@@ -312,8 +312,10 @@ async fn migration_chain_produces_the_expected_schema(pool: PgPool) {
         "phase_ledger",
         "users",
         "roles",
-        "iam_policies",
         "tenants",
+        "github_installations",
+        "github_webhook_deliveries",
+        "audit_deliveries",
     ] {
         assert!(
             present.iter().any(|table| table == required),
@@ -321,15 +323,30 @@ async fn migration_chain_produces_the_expected_schema(pool: PgPool) {
         );
     }
 
-    // Spot-check the three historically non-idempotent migrations' objects.
+    // Dead tables removed in the Phase 5 v1 squash must stay absent.
+    for removed in [
+        "iam_policies",
+        "pam_requests",
+        "pam_grants",
+        "pam_audit",
+        "payment_records",
+        "push_subscriptions",
+        "sso_providers",
+        "account_audit_logs",
+        "security_events",
+        "tenant_memberships",
+    ] {
+        assert!(
+            !present.iter().any(|table| table == removed),
+            "deleted Phase 1 table {removed} must not reappear in v1 baseline"
+        );
+    }
+
+    // Canonical single foreign keys (C-1 duplicate/conflicting FKs eliminated).
     for (table, constraint) in [
-        (
-            "payment_records",
-            "payment_records_transaction_reference_key",
-        ),
         ("role_permissions", "fk_role_permissions_role_id"),
         ("audit_jobs", "fk_audit_jobs_user_id"),
-        ("pam_requests", "fk_pam_requests_user_id"),
+        ("findings", "findings_execution_fk"),
     ] {
         let present: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_constraint
@@ -343,7 +360,19 @@ async fn migration_chain_produces_the_expected_schema(pool: PgPool) {
         assert_eq!(present, 1, "{table}.{constraint} must exist exactly once");
     }
 
-    // The repaired FK must reference roles, not iam_policies.
+    let dup_fks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_constraint
+         WHERE conname IN ('fk_audit_jobs_user', 'fk_findings_execution')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dup_fks, 0,
+        "duplicate/conflicting C-1 foreign keys must stay absent"
+    );
+
+    // The role_permissions FK must reference roles.
     let fk: String = sqlx::query_scalar(
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint
          WHERE conrelid='role_permissions'::regclass AND conname='fk_role_permissions_role_id'",
@@ -352,45 +381,13 @@ async fn migration_chain_produces_the_expected_schema(pool: PgPool) {
     .await
     .unwrap();
     assert!(fk.contains("REFERENCES roles"), "{fk}");
-    assert!(!fk.contains("iam_policies"), "{fk}");
 }
 
-/// Guards the Phase 6 conclusion that historical migrations must NOT be made
-/// re-runnable.
-///
-/// sqlx validates the checksum of every already-applied migration
-/// (sqlx-core migrator.rs:175) and returns `MigrateError::VersionMismatch` on a
-/// mismatch. Editing a historical migration file therefore makes **every existing
-/// deployment fail to start**. The three non-idempotent migrations are therefore
-/// left exactly as written, and this test records that decision so a future
-/// contributor does not "helpfully" add IF NOT EXISTS to them.
+/// Guards that every v1 baseline migration runs inside a transaction so a
+/// mid-migration failure stays atomic.
 #[test]
-fn historical_migrations_must_not_be_edited_for_idempotency() {
+fn migrations_run_atomically_in_transactions() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    // The three proven non-idempotent files.
-    let historical = [
-        "20260814000000_add_unique_transaction_reference.sql",
-        "20260814000001_fix_retention_and_utc.sql",
-        "20260814000003_add_missing_cascades.sql",
-    ];
-
-    for name in historical {
-        let text = std::fs::read_to_string(dir.join(name)).expect(name);
-        for scaffold in [
-            "pg_constraint",
-            "to_regclass",
-            "information_schema.constraint",
-        ] {
-            assert!(
-                !text.contains(scaffold),
-                "{name} contains `{scaffold}`. Editing an applied migration changes \
-                 its checksum, and sqlx then refuses to start with VersionMismatch. \
-                 Add a new migration instead."
-            );
-        }
-    }
-
-    // And no migration may opt out of the transaction that makes a failure atomic.
     for entry in std::fs::read_dir(&dir).expect("migrations dir") {
         let path = entry.expect("entry").path();
         if path.extension().is_none_or(|e| e != "sql") {

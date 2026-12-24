@@ -117,6 +117,15 @@ pub struct FindingResponse {
     pub owasp_category: Option<String>,
     pub confidence: Option<String>,
     pub references: Vec<super::canonical_audit::CanonicalReference>,
+    /// Deterministic dependency reachability class (`REACHABLE_PROD`,
+    /// `IMPORTED_UNVERIFIED`, `TRANSITIVE_ONLY`, `DEV_OR_TEST_ONLY`).
+    pub reachability: Option<String>,
+    /// Import/call-site locations proving the reachability classification.
+    pub reachability_evidence: Vec<String>,
+    /// Reachability-weighted risk score, preserved alongside raw CVSS/severity.
+    pub effective_risk: Option<f64>,
+    /// Raw CVSS value recorded before reachability weighting (when known).
+    pub raw_cvss: Option<f64>,
 }
 
 impl From<FindingModel> for FindingResponse {
@@ -132,6 +141,23 @@ impl From<FindingModel> for FindingResponse {
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
         };
+        let number = |key: &str| {
+            metadata
+                .as_ref()
+                .and_then(|value| value.get(key))
+                .and_then(|value| value.as_f64())
+        };
+        let reachability_evidence = metadata
+            .as_ref()
+            .and_then(|value| value.get("reachability_evidence"))
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let references = metadata
             .as_ref()
             .and_then(|value| value.get("references"))
@@ -210,6 +236,11 @@ impl From<FindingModel> for FindingResponse {
             owasp_category: f.owasp_category,
             confidence: f.confidence,
             references,
+            reachability: string("reachability"),
+            reachability_evidence,
+            effective_risk: number("effective_risk")
+                .or_else(|| number("effective_risk_score")),
+            raw_cvss: number("raw_cvss"),
         }
     }
 }

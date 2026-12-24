@@ -106,9 +106,10 @@ async fn infra_migrations_are_idempotent_on_reapplication(pool: sqlx::PgPool) {
         .fetch_all(&pool)
         .await
         .expect("read applied migrations");
-    assert!(
-        applied.len() >= 15,
-        "expected the full migration chain, found {}",
+    assert_eq!(
+        applied.len(),
+        4,
+        "expected the 4-file consolidated v1 baseline migration chain, found {}",
         applied.len()
     );
 }
@@ -176,16 +177,15 @@ async fn infra_internal_database_errors_are_not_leaked(pool: sqlx::PgPool) {
     // leak under test is about the sanitizer, not the authorization gate.
     support::grant_admin(&pool, &user).await;
 
-    // Force the handler's query to fail at runtime. CASCADE is required because
-    // role_permissions currently holds a foreign key onto iam_policies; this is a
-    // throwaway per-test database, so dropping dependents is harmless.
-    sqlx::query("DROP TABLE iam_policies CASCADE")
+    // Force the handler's query to fail at runtime inside this throwaway per-test
+    // database, so dropping dependents is harmless.
+    sqlx::query("DROP TABLE domain_verifications CASCADE")
         .execute(&pool)
         .await
         .expect("drop the table to force a database error");
 
     let res = app
-        .get("/api/v1/iam/policies")
+        .get("/api/v1/verify/domains")
         .add_header("authorization", user.auth_header())
         .await;
 
@@ -206,7 +206,7 @@ async fn infra_internal_database_errors_are_not_leaked(pool: sqlx::PgPool) {
         "no column found",
         "relation \"",
         "does not exist",
-        "iam_policies",
+        "domain_verifications",
         "sqlx",
         "postgres",
         "SELECT",

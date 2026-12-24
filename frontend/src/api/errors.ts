@@ -172,8 +172,8 @@ export async function fetchWithRetry(
  * persisted delivery status — never success, never conclusive failure, never
  * a claim the server did not process the request.
  */
-export function deliveryTimeoutNote(channel: 'email' | 'telegram'): string {
-  const dest = channel === 'email' ? 'account email' : 'configured Telegram chat';
+export function deliveryTimeoutNote(channel: 'email'): string {
+  const dest = channel === 'email' ? 'account email' : channel;
   return `delivery outcome to the ${dest} is unknown — check the attempt history before trying again.`;
 }
 

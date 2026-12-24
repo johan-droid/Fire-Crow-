@@ -143,7 +143,7 @@ describe('extractApiUpstream', () => {
 // deep link 404s. That reached production once; this is the check that fails if
 // it comes back.
 describe('shipped vercel.json honours cleanUrls', () => {
-  for (const file of ['vercel.json', join('..', 'vercel.json')]) {
+  for (const file of [join('..', 'vercel.json')]) {
     it(`${file}: keeps the SPA fallback and no .html destination under cleanUrls`, () => {
       const cfg = JSON.parse(readFileSync(join(process.cwd(), file), 'utf8'));
       const rewrites: Array<{ source?: string; destination?: unknown }> = cfg.rewrites ?? [];

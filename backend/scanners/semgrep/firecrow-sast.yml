@@ -107,7 +107,7 @@ rules:
     pattern-either:
       - pattern: open($BASE + $X, ...)
       - pattern: open(f"...{$X}...", ...)
-      - pattern: os.path.join($BASE, $X, ...)
+      - pattern: open(os.path.join($BASE, $X, ...), ...)
       - pattern: shutil.$F(..., $BASE + $X, ...)
     metadata:
       category: security
@@ -158,12 +158,22 @@ rules:
       An outbound request is made to a URL that is not a literal. If the URL
       derives from user input this enables server-side request forgery; allowlist
       the reachable hosts.
-    pattern-either:
-      - pattern: requests.get($URL, ...)
-      - pattern: requests.post($URL, ...)
-      - pattern: urllib.request.urlopen($URL)
-      - pattern: urlopen($URL)
-      - pattern: http.client.HTTPConnection($HOST, ...)
+    patterns:
+      - pattern-either:
+          - pattern: requests.get($URL, ...)
+          - pattern: requests.post($URL, ...)
+          - pattern: requests.put($URL, ...)
+          - pattern: requests.delete($URL, ...)
+          - pattern: urllib.request.urlopen($URL)
+          - pattern: urlopen($URL)
+          - pattern: http.client.HTTPConnection($HOST, ...)
+      - pattern-not: requests.get("...", ...)
+      - pattern-not: requests.post("...", ...)
+      - pattern-not: requests.put("...", ...)
+      - pattern-not: requests.delete("...", ...)
+      - pattern-not: urllib.request.urlopen("...")
+      - pattern-not: urlopen("...")
+      - pattern-not: http.client.HTTPConnection("...", ...)
     metadata:
       category: security
       subcategory: [vuln]
@@ -233,10 +243,10 @@ rules:
 
   - id: firecrow.python.insecure-random-for-secret
     languages: [python]
-    severity: WARNING
+    severity: INFO
     message: >-
-      A predictable random source is used where a secret is produced. Use
-      `secrets` or `os.urandom`.
+      Predictable PRNG call detected. Verify this value is never used for tokens,
+      session IDs, CSRF nonces, or passwords; use `secrets` or `os.urandom`.
     pattern-either:
       - pattern: random.random(...)
       - pattern: random.randint(...)
@@ -291,3 +301,175 @@ rules:
       impact: HIGH
       references:
         - https://cwe.mitre.org/data/definitions/798.html
+
+  # === JavaScript / TypeScript ===============================================
+
+  - id: firecrow.jsts.dangerous-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Dynamic code execution via eval/Function risks arbitrary code injection.
+    pattern-either:
+      - pattern: eval($X)
+      - pattern: new Function(...)
+    metadata:
+      category: security
+      cwe: ["CWE-94: Improper Control of Generation of Code"]
+      owasp: ["A03:2021 - Injection"]
+      confidence: HIGH
+      impact: HIGH
+
+  - id: firecrow.jsts.child-process-exec
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Shell command execution via exec/execSync risks command injection; use execFile/spawn with argv array.
+    pattern-either:
+      - pattern: child_process.exec($CMD, ...)
+      - pattern: child_process.execSync($CMD, ...)
+      - pattern: exec($CMD, ...)
+      - pattern: execSync($CMD, ...)
+    pattern-not: child_process.exec("...", ...)
+    pattern-not: child_process.execSync("...", ...)
+    metadata:
+      category: security
+      cwe: ["CWE-78: OS Command Injection"]
+      owasp: ["A03:2021 - Injection"]
+      confidence: MEDIUM
+      impact: HIGH
+
+  - id: firecrow.jsts.dangerously-set-inner-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Raw HTML injection via dangerouslySetInnerHTML/innerHTML risks XSS.
+    pattern-either:
+      - pattern: $EL.innerHTML = $X
+      - pattern: "{ __html: $X }"
+    metadata:
+      category: security
+      cwe: ["CWE-79: Cross-site Scripting"]
+      owasp: ["A03:2021 - Injection"]
+      confidence: MEDIUM
+      impact: MEDIUM
+
+  - id: firecrow.jsts.tls-reject-unauthorized-false
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: TLS certificate verification is disabled; attackers can intercept/MITM traffic.
+    pattern: "{ rejectUnauthorized: false }"
+    metadata:
+      category: security
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+      confidence: HIGH
+      impact: HIGH
+
+  # === Rust ==================================================================
+
+  - id: firecrow.rust.shell-command-invocation
+    languages: [rust]
+    severity: WARNING
+    message: Invoking sh -c risks command injection when dynamic input is interpolated. Pass explicit argv instead.
+    pattern-either:
+      - pattern: Command::new("sh").arg("-c").arg($CMD)
+      - pattern: tokio::process::Command::new("sh").arg("-c").arg($CMD)
+    metadata:
+      category: security
+      cwe: ["CWE-78: OS Command Injection"]
+      owasp: ["A03:2021 - Injection"]
+      confidence: MEDIUM
+      impact: HIGH
+
+  - id: firecrow.rust.sql-format-query
+    languages: [rust]
+    severity: ERROR
+    message: Building SQL queries with format! risks SQL injection; use bound parameters (.bind()).
+    pattern-either:
+      - pattern: sqlx::query(&format!(...))
+      - pattern: sqlx::query_as(&format!(...))
+      - pattern: sqlx::query_scalar(&format!(...))
+    metadata:
+      category: security
+      cwe: ["CWE-89: SQL Injection"]
+      owasp: ["A03:2021 - Injection"]
+      confidence: HIGH
+      impact: HIGH
+
+  - id: firecrow.rust.tls-accept-invalid-certs
+    languages: [rust]
+    severity: ERROR
+    message: TLS certificate validation disabled via danger_accept_invalid_certs(true).
+    pattern: $B.danger_accept_invalid_certs(true)
+    metadata:
+      category: security
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+      confidence: HIGH
+      impact: HIGH
+
+  # === Go ====================================================================
+
+  - id: firecrow.go.sql-sprintf-injection
+    languages: [go]
+    severity: ERROR
+    message: SQL query constructed with fmt.Sprintf risks SQL injection; use placeholder parameters.
+    pattern-either:
+      - pattern: $DB.Query(fmt.Sprintf(...), ...)
+      - pattern: $DB.Exec(fmt.Sprintf(...), ...)
+      - pattern: $DB.QueryRow(fmt.Sprintf(...), ...)
+    metadata:
+      category: security
+      cwe: ["CWE-89: SQL Injection"]
+      owasp: ["A03:2021 - Injection"]
+      confidence: HIGH
+      impact: HIGH
+
+  - id: firecrow.go.insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: InsecureSkipVerify disables TLS certificate verification.
+    pattern: "InsecureSkipVerify: true"
+    metadata:
+      category: security
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+      confidence: HIGH
+      impact: HIGH
+
+  - id: firecrow.go.exec-shell-string
+    languages: [go]
+    severity: WARNING
+    message: Shell execution via exec.Command("sh", "-c", ...) risks command injection.
+    pattern: exec.Command("sh", "-c", $CMD)
+    metadata:
+      category: security
+      cwe: ["CWE-78: OS Command Injection"]
+      owasp: ["A03:2021 - Injection"]
+      confidence: MEDIUM
+      impact: HIGH
+
+  # === Dockerfile / IaC (YAML) ===============================================
+
+  - id: firecrow.dockerfile.user-root
+    languages: [dockerfile]
+    severity: WARNING
+    message: Container runs explicitly as root; pin a dedicated non-root numeric UID.
+    pattern-either:
+      - pattern: USER root
+      - pattern: USER 0
+    metadata:
+      category: security
+      cwe: ["CWE-250: Execution with Unnecessary Privileges"]
+      owasp: ["A05:2021 - Security Misconfiguration"]
+      confidence: HIGH
+      impact: MEDIUM
+
+  - id: firecrow.yaml.privileged-container
+    languages: [yaml]
+    severity: ERROR
+    message: Privileged container grants near-host root access; drop privileges and add minimal caps if needed.
+    pattern: "privileged: true"
+    metadata:
+      category: security
+      cwe: ["CWE-250: Execution with Unnecessary Privileges"]
+      owasp: ["A05:2021 - Security Misconfiguration"]
+      confidence: HIGH
+      impact: HIGH

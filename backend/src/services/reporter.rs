@@ -508,4 +508,145 @@ impl ReportGenerator {
         html.push_str("</body>\n</html>\n");
         Ok(html)
     }
+
+    /// Render a valid **SARIF 2.1.0** document for native GitHub Code Scanning
+    /// and CI/CD integration. Pure function of [`CanonicalAuditReport`] — zero
+    /// network, filesystem, or LLM calls.
+    pub fn render_sarif(report: &CanonicalAuditReport) -> Result<String> {
+        use std::collections::BTreeMap;
+
+        let mut rules_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut results: Vec<serde_json::Value> = Vec::with_capacity(report.findings.len());
+
+        for f in &report.findings {
+            let rule_id = &f.provenance.rule_id;
+            let level = match f.severity.as_str() {
+                "critical" | "high" => "error",
+                "medium" => "warning",
+                "low" => "note",
+                _ => "warning",
+            };
+
+            rules_map.entry(rule_id.clone()).or_insert_with(|| {
+                let mut tags = vec!["security".to_string(), f.provenance.scanner.clone()];
+                if let Some(cwe) = f.cwe_id.as_deref() {
+                    tags.push(cwe.to_string());
+                }
+                if let Some(owasp) = f.owasp_category.as_deref() {
+                    tags.push(owasp.to_string());
+                }
+                serde_json::json!({
+                    "id": rule_id,
+                    "shortDescription": { "text": f.title },
+                    "fullDescription": { "text": f.description },
+                    "defaultConfiguration": { "level": level },
+                    "properties": {
+                        "tags": tags,
+                        "security-severity": match f.severity.as_str() {
+                            "critical" => "9.5",
+                            "high" => "7.5",
+                            "medium" => "5.0",
+                            "low" => "2.5",
+                            _ => "5.0",
+                        },
+                        "cwe": f.cwe_id,
+                        "scanner": f.provenance.scanner,
+                    }
+                })
+            });
+
+            let stable_fp = crate::services::evidence_normalizer::stable_fingerprint(
+                &f.location.file,
+                rule_id,
+                f.cwe_id.as_deref(),
+                &f.evidence,
+            );
+            let mut region = serde_json::json!({
+                "startLine": f.location.line.max(1),
+                "snippet": { "text": f.evidence },
+            });
+            if let Some(col) = f.location.start_column {
+                if col >= 1 {
+                    region["startColumn"] = serde_json::json!(col);
+                }
+            }
+            if let Some(end_line) = f.location.end_line {
+                if end_line >= f.location.line.max(1) as i64 {
+                    region["endLine"] = serde_json::json!(end_line);
+                }
+            }
+            if let Some(end_col) = f.location.end_column {
+                if end_col >= 1 {
+                    region["endColumn"] = serde_json::json!(end_col);
+                }
+            }
+
+            let remediation = crate::services::remediation_planner::remediation_for_finding(f);
+            results.push(serde_json::json!({
+                "ruleId": rule_id,
+                "level": level,
+                "message": {
+                    "text": format!("{}: {}", f.title, f.description),
+                },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {
+                            "uri": f.location.file,
+                            "uriBaseId": "%SRCROOT%",
+                        },
+                        "region": region,
+                    }
+                }],
+                "partialFingerprints": {
+                    "firecrow/v1": stable_fp,
+                    "canonical/v1": f.id,
+                },
+                "fixes": [{
+                    "description": { "text": remediation.summary },
+                }],
+                "properties": {
+                    "severity": f.severity.as_str(),
+                    "cwe": f.cwe_id,
+                    "owasp": f.owasp_category,
+                    "confidence": f.confidence,
+                    "confidenceSource": confidence_source_str(f.confidence_source),
+                    "scanner": f.provenance.scanner,
+                    "scannerVersion": f.provenance.scanner_version,
+                    "category": evidence_kind_str(f.evidence_kind),
+                    "coverageState": report.coverage.state.as_str(),
+                }
+            }));
+        }
+
+        let rules: Vec<serde_json::Value> = rules_map.into_values().collect();
+        let sarif = serde_json::json!({
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "Firecrow",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "informationUri": "https://github.com/johan-droid/Fire-Crow-",
+                        "rules": rules,
+                    }
+                },
+                "automationDetails": {
+                    "id": format!("firecrow/{}/{}", report.identity.repo_name, report.identity.execution_id),
+                },
+                "results": results,
+                "properties": {
+                    "auditId": report.identity.audit_id,
+                    "executionId": report.identity.execution_id,
+                    "repository": report.identity.repository_url,
+                    "commit": report.identity.snapshot_commit,
+                    "coverageState": report.coverage.state.as_str(),
+                    "coverageComplete": report.coverage.complete,
+                    "securityScore": report.summary.security_score,
+                }
+            }]
+        });
+
+        serde_json::to_string_pretty(&sarif).map_err(serialization_error)
+    }
 }

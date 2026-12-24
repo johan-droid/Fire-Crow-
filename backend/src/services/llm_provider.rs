@@ -2,17 +2,15 @@
 //!
 //! This module is the *only* place in Fire Crow that speaks HTTP to a model
 //! provider. Everything upstream of it — [`crate::services::narrative`] and
-//! everything downstream — is provider-agnostic, so switching providers must
-//! require changing this file, configuration, and `documentation/LLM_PROVIDER.md`,
-//! and nothing else.
+//! everything downstream — is provider-agnostic, so switching providers only
+//! requires changing this file and configuration.
 //!
 //! What it does: build the request, authenticate, send, bound the response,
 //! extract model text.
 //!
 //! What it deliberately does not do: parse a narrative, validate a finding,
 //! touch a database, read a repository file, or decide what is true. It returns
-//! untrusted text and nothing else. The verified provider contract this
-//! implements is recorded in `documentation/LLM_PROVIDER.md`.
+//! untrusted text and nothing else.
 
 use crate::error::GenerationError;
 use serde_json::Value;
@@ -82,6 +80,7 @@ impl ProviderClient {
         let http = reqwest::Client::builder()
             .timeout(total_timeout)
             .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| GenerationError::Transport)?;
         Ok(Self {

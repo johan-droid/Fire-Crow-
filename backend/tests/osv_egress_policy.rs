@@ -272,3 +272,40 @@ fn osv_scanner_injects_egress_proxy_env() {
     );
     std::env::remove_var("OSV_EGRESS_PROXY");
 }
+
+#[test]
+fn phase2_wildcard_subdomains_port53_and_special_ips_are_blocked() {
+    // Exact hostname allowlist: arbitrary subdomains must not pass.
+    for host in ["evil.api.osv.dev", "sub.osv.dev", "a.b.api.osv.dev"] {
+        assert!(
+            matches!(evaluate_egress_target(host, 443), EgressDecision::Block(_)),
+            "wildcard subdomain {host} must be blocked"
+        );
+    }
+    // Port 53 CONNECT is no longer permitted (proxy resolves DNS itself).
+    assert!(matches!(
+        evaluate_egress_target("api.osv.dev", 53),
+        EgressDecision::Block(_)
+    ));
+    // Special-use / transition IPv4 & IPv6 ranges.
+    for ip_str in [
+        "198.18.0.1",
+        "198.19.255.254",
+        "192.0.0.1",
+        "192.88.99.1",
+        "::127.0.0.1",
+        "::169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "2002:7f00:1::",
+        "2001::1",
+        "fec0::1",
+        "100::1",
+        "2001:2::1",
+    ] {
+        let ip: IpAddr = ip_str.parse().unwrap();
+        assert!(
+            matches!(evaluate_ip(ip), EgressDecision::Block(_)),
+            "special-use IP {ip_str} must be blocked"
+        );
+    }
+}

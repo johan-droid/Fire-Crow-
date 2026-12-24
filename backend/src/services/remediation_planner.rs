@@ -1,128 +1,264 @@
-use crate::schemas::audit_state::Finding;
+//! Deterministic, prioritized remediation planner.
+//!
+//! Zero LLM calls. Generates concrete upgrade targets from OSV fixed ranges,
+//! provider-specific secret revocation/rotation checklists, and CWE-specific
+//! remediation patterns derived strictly from [`CanonicalAuditReport`].
 
-pub fn remediation_planner_body(findings: &[Finding]) -> Vec<serde_json::Value> {
-    findings
-        .iter()
-        .map(|f| {
-            let priority = match f.severity {
-                crate::models::Severity::Critical => 1,
-                crate::models::Severity::High => 2,
-                crate::models::Severity::Medium => 3,
-                crate::models::Severity::Low => 4,
-                crate::models::Severity::Info => 5,
-                // Unknown severity sorts last: it must never outrank a known
-                // signal in remediation order.
-                crate::models::Severity::Unknown => 6,
-            };
+use crate::models::Severity;
+use crate::schemas::canonical_audit::CanonicalAuditFinding;
+use crate::schemas::report::CanonicalAuditReport;
+use serde::{Deserialize, Serialize};
 
-            let detailed_remediation = match f.cwe_id.as_deref() {
-                Some("CWE-1336") => {
-                    "SSTI Remediation: Enforce context-aware auto-escaping. Do not render strings containing user input directly; pass data context variables into pre-compiled template files."
-                }
-                Some("CWE-1333") => {
-                    "ReDoS Remediation: Replace backtracking regex engines with linear-time matchers (Rust regex crate). Apply strict parameter length limits and timeout wrappers."
-                }
-                Some("CWE-400") => {
-                    "LPDos Remediation: Enforce request body size limits via middleware, set socket read/write timeouts, and apply rate-limiting policies on all public endpoints."
-                }
-                Some("CWE-798") => {
-                    "Secret Leakage Remediation: Revoke compromised keys immediately, migrate credentials to secure environment vaults, and scrub secrets from logs."
-                }
-                Some("CWE-89") | Some("CWE-943") => {
-                    "SQL/NoSQL Injection Remediation: Enforce parameterized query bindings (sqlx::query! with $1, $2 placeholders) and avoid dynamic string concatenation in database queries."
-                }
-                Some("CWE-116") => {
-                    "Improper Encoding or Escaping of Output Remediation: encode data for the context it is written into (HTML, attribute, URL, JS, SQL), and never pass untrusted input to an interpreter without context-correct escaping."
-                }
-                Some("CWE-294") => {
-                    "Replay Attack Remediation: Attach unique nonces (jti claim in JWT), enforce strict request timestamp windows, and validate single-use anti-CSRF exchange tokens."
-                }
-                _ => f.remediation.as_deref().unwrap_or("Apply security best practices and input validation."),
-            };
-
-            serde_json::json!({
-                "title": f.title,
-                "severity": f.severity.as_str(),
-                "priority": priority,
-                "remediation": detailed_remediation,
-                "cwe_id": f.cwe_id,
-                "file_path": f.file_path,
-                "line_number": f.line_number,
-                "route": f.route
-            })
-        })
-        .collect()
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemediationAction {
+    pub priority: u32,
+    pub canonical_id: String,
+    pub severity: String,
+    pub category: String,
+    pub title: String,
+    pub file_path: String,
+    pub line_number: i32,
+    pub summary: String,
+    pub steps: Vec<String>,
+    pub fixed_version: Option<String>,
 }
 
-use crate::error::AppError;
-use std::collections::{HashMap, HashSet, VecDeque};
-
-pub const MAX_PLAN_DEPTH: usize = 50;
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct RemediationDependency {
-    pub task_id: String,
-    pub depends_on: String,
+fn severity_priority_base(sev: &Severity) -> u32 {
+    match sev {
+        Severity::Critical => 10,
+        Severity::High => 20,
+        Severity::Medium => 30,
+        Severity::Low => 40,
+        Severity::Info => 45,
+        Severity::Unknown => 50,
+    }
 }
 
-/// Validates that remediation task dependencies form an acyclic graph within MAX_PLAN_DEPTH,
-/// returning tasks in topologically sorted execution order.
-pub fn validate_remediation_dependencies(
-    tasks: &[String],
-    dependencies: &[RemediationDependency],
-) -> Result<Vec<String>, AppError> {
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut in_degree: HashMap<&str, usize> = HashMap::new();
-
-    for task in tasks {
-        adj.entry(task.as_str()).or_default();
-        in_degree.entry(task.as_str()).or_insert(0);
-    }
-
-    for dep in dependencies {
-        adj.entry(dep.depends_on.as_str())
-            .or_default()
-            .push(dep.task_id.as_str());
-        *in_degree.entry(dep.task_id.as_str()).or_insert(0) += 1;
-    }
-
-    let mut queue: VecDeque<(&str, usize)> = in_degree
+/// Build a deterministically sorted list of remediation actions for a report.
+pub fn build_remediation_plan(report: &CanonicalAuditReport) -> Vec<RemediationAction> {
+    let mut actions: Vec<RemediationAction> = report
+        .findings
         .iter()
-        .filter(|(_, &deg)| deg == 0)
-        .map(|(&node, _)| (node, 1))
+        .map(remediation_for_finding)
         .collect();
+    actions.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.line_number.cmp(&b.line_number))
+            .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+    });
+    actions
+}
 
-    let mut order = Vec::new();
-    let mut visited = HashSet::new();
+/// Produce one concrete remediation action for a single canonical finding.
+pub fn remediation_for_finding(f: &CanonicalAuditFinding) -> RemediationAction {
+    let base = severity_priority_base(&f.severity);
+    let scanner = f.provenance.scanner.as_str();
 
-    while let Some((node, depth)) = queue.pop_front() {
-        if depth > MAX_PLAN_DEPTH {
-            return Err(AppError::Internal(
-                "Remediation plan depth limit exceeded".into(),
-            ));
-        }
-        if !visited.insert(node) {
-            continue;
-        }
-        order.push(node.to_string());
+    if scanner == "osv" {
+        let pkg = f
+            .scanner_metadata
+            .get("package")
+            .and_then(|v| v.as_str())
+            .unwrap_or("package");
+        let installed = f
+            .scanner_metadata
+            .get("installed_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let fixed = f
+            .scanner_metadata
+            .get("fixed_versions")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.iter().find_map(|v| v.as_str().map(String::from)))
+            .or_else(|| {
+                f.scanner_metadata
+                    .get("fixed_version")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            });
 
-        if let Some(neighbors) = adj.get(node) {
-            for &next in neighbors {
-                if let Some(deg) = in_degree.get_mut(next) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        queue.push_back((next, depth + 1));
-                    }
-                }
-            }
-        }
+        let (summary, steps) = if let Some(ref target) = fixed {
+            (
+                format!("Upgrade `{pkg}` from `{installed}` to `{target}` or newer."),
+                vec![
+                    format!(
+                        "Update `{pkg}` in `{}` to version `{target}` (or latest patched release).",
+                        f.location.file
+                    ),
+                    "Regenerate the lockfile and verify transitive resolution.".into(),
+                    "Re-run the Firecrow scan to confirm the advisory no longer matches.".into(),
+                ],
+            )
+        } else {
+            (
+                format!("No fixed version published for `{pkg}@{installed}` yet."),
+                vec![
+                    format!("Audit whether `{pkg}` is reachable in production code paths."),
+                    "Apply upstream workaround, pin alternative maintained package, or isolate execution.".into(),
+                    "Track the advisory URL for a patched release.".into(),
+                ],
+            )
+        };
+
+        return RemediationAction {
+            priority: base,
+            canonical_id: f.id.clone(),
+            severity: f.severity.as_str().to_string(),
+            category: "dependency".into(),
+            title: f.title.clone(),
+            file_path: f.location.file.clone(),
+            line_number: f.location.line,
+            summary,
+            steps,
+            fixed_version: fixed,
+        };
     }
 
-    if order.len() < tasks.len() {
-        return Err(AppError::Internal(
-            "Cyclic dependency detected in remediation plan".into(),
-        ));
+    if scanner == "gitleaks" {
+        let rule = f.provenance.rule_id.to_lowercase();
+        let (provider, revoke_step) = if rule.contains("aws") {
+            ("AWS IAM", "Deactivate and delete the exposed IAM access key in AWS IAM Console / CLI immediately; review CloudTrail for unauthorized use.")
+        } else if rule.contains("github") {
+            ("GitHub", "Revoke the personal/OAuth/App token in GitHub Settings → Developer settings; review audit log and security events.")
+        } else if rule.contains("gcp") || rule.contains("google") {
+            ("Google Cloud", "Disable/delete the exposed API key or service-account key in GCP Console; check Cloud Audit Logs.")
+        } else if rule.contains("stripe") {
+            (
+                "Stripe",
+                "Roll the exposed secret key in the Stripe Dashboard → Developers → API keys.",
+            )
+        } else if rule.contains("slack") {
+            (
+                "Slack",
+                "Revoke and regenerate the Slack app/bot token in api.slack.com/apps.",
+            )
+        } else if rule.contains("openai") {
+            (
+                "OpenAI",
+                "Revoke the API key in platform.openai.com/api-keys and inspect usage logs.",
+            )
+        } else if rule.contains("private-key") {
+            ("PKI / SSH", "Revoke the exposed private key/certificate, rotate authorized_keys/trust stores, and issue a fresh key pair.")
+        } else {
+            ("Credential Provider", "Revoke and rotate the exposed credential at the issuing provider immediately; inspect access logs.")
+        };
+
+        return RemediationAction {
+            priority: base,
+            canonical_id: f.id.clone(),
+            severity: f.severity.as_str().to_string(),
+            category: "secret".into(),
+            title: f.title.clone(),
+            file_path: f.location.file.clone(),
+            line_number: f.location.line,
+            summary: format!("Rotate exposed {provider} secret detected in `{}:{}`.", f.location.file, f.location.line),
+            steps: vec![
+                revoke_step.into(),
+                format!("Remove the secret from `{}` and move it to a secret manager / environment variable.", f.location.file),
+                "Rewrite git history (e.g. git-filter-repo) if committed to a shared branch, and enable pre-commit secret scanning.".into(),
+            ],
+            fixed_version: None,
+        };
     }
 
-    Ok(order)
+    // SAST / CWE-specific deterministic patterns.
+    let (summary, steps) = cwe_fix_pattern(f.cwe_id.as_deref());
+    RemediationAction {
+        priority: base,
+        canonical_id: f.id.clone(),
+        severity: f.severity.as_str().to_string(),
+        category: "sast".into(),
+        title: f.title.clone(),
+        file_path: f.location.file.clone(),
+        line_number: f.location.line,
+        summary,
+        steps,
+        fixed_version: None,
+    }
+}
+
+fn cwe_fix_pattern(cwe: Option<&str>) -> (String, Vec<String>) {
+    match cwe.unwrap_or("") {
+        "CWE-89" | "CWE-943" => (
+            "Replace string-interpolated SQL/query construction with parameterized bindings.".into(),
+            vec![
+                "Pass user-controlled values strictly via prepared statement placeholders ($1, ?).".into(),
+                "Allowlist dynamic column/table names or sort directions.".into(),
+            ],
+        ),
+        "CWE-78" => (
+            "Eliminate shell invocation; pass command arguments as an explicit argv array.".into(),
+            vec![
+                "Avoid `shell=True`, `sh -c`, or `os.system` on any dynamic input.".into(),
+                "Validate allowed binary names and reject leading `-` flag injection.".into(),
+            ],
+        ),
+        "CWE-22" => (
+            "Enforce canonical path containment inside the intended base directory.".into(),
+            vec![
+                "Reject `..`, absolute paths, NUL bytes, and symlinks (`O_NOFOLLOW`).".into(),
+                "Canonicalize both root and resolved path and assert `target.starts_with(root)`.".into(),
+            ],
+        ),
+        "CWE-79" => (
+            "Escape untrusted output for its exact HTML/JS/attribute context.".into(),
+            vec![
+                "Use auto-escaping templates or framework JSX bindings instead of raw HTML concatenation.".into(),
+                "Apply a strict Content-Security-Policy without `'unsafe-inline'`.".into(),
+            ],
+        ),
+        "CWE-918" => (
+            "Restrict outbound URLs to an explicit host allowlist and block private/metadata IPs.".into(),
+            vec![
+                "Resolve DNS once, reject loopback/RFC1918/link-local/169.254.169.254/IPv6 transition ranges, and pin the validated IP.".into(),
+                "Disable automatic HTTP redirects on sensitive outbound clients.".into(),
+            ],
+        ),
+        "CWE-502" => (
+            "Replace unsafe deserialization with safe data-only parsing.".into(),
+            vec![
+                "Use `yaml.safe_load` / JSON with strict schemas instead of `pickle`/`marshal`/`yaml.load`.".into(),
+            ],
+        ),
+        "CWE-327" => (
+            "Replace broken hash/cipher algorithms (MD5, SHA-1) with modern primitives.".into(),
+            vec![
+                "Use SHA-256/SHA-3 for integrity, Argon2id for passwords, and AES-GCM/ChaCha20-Poly1305 for encryption.".into(),
+            ],
+        ),
+        "CWE-330" => (
+            "Use a cryptographically secure RNG (`secrets`, `crypto.randomBytes`, `getrandom`) for security tokens.".into(),
+            vec![
+                "Reserve `random`/`Math.random`/`math/rand` strictly for non-security logic.".into(),
+            ],
+        ),
+        "CWE-798" => (
+            "Remove hardcoded credentials from source code and load from runtime secrets.".into(),
+            vec![
+                "Rotate the credential if it is valid.".into(),
+                "Inject via environment variable or secret manager; fail closed if absent.".into(),
+            ],
+        ),
+        "CWE-94" => (
+            "Eliminate dynamic code execution (`eval`, `exec`, `new Function`).".into(),
+            vec![
+                "Replace with explicit dispatch tables or safe structured parsers (`ast.literal_eval`, JSON).".into(),
+            ],
+        ),
+        "CWE-295" => (
+            "Enable strict TLS certificate verification on outbound connections.".into(),
+            vec![
+                "Remove `danger_accept_invalid_certs(true)` / `InsecureSkipVerify: true` / `rejectUnauthorized: false`.".into(),
+            ],
+        ),
+        _ => (
+            "Review the flagged code location and apply the least-privilege defensive fix.".into(),
+            vec![
+                "Validate untrusted inputs against strict schemas/allowlists at the trust boundary.".into(),
+                "Add a regression test reproducing the finding before closing.".into(),
+            ],
+        ),
+    }
 }

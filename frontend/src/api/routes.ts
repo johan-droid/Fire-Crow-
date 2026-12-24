@@ -4,7 +4,7 @@
 // Unit-tested in tests/routes.test.ts — no fetch, no staging needed.
 const enc = encodeURIComponent;
 
-export type ReportFormatParam = 'markdown' | 'json' | 'html';
+export type ReportFormatParam = 'markdown' | 'json' | 'html' | 'sarif' | 'sbom';
 
 export const auditPaths = {
   submit: () => '/audit/submit',
@@ -17,12 +17,15 @@ export const auditPaths = {
     `/audit/job/${enc(jobId)}/report?format=${format}`,
   executionReport: (jobId: string, executionId: string, format: ReportFormatParam) =>
     `/audit/job/${enc(jobId)}/execution/${enc(executionId)}/report?format=${format}`,
+  sbom: (jobId: string) => `/audit/job/${enc(jobId)}/sbom`,
+  executionSbom: (jobId: string, executionId: string) =>
+    `/audit/job/${enc(jobId)}/execution/${enc(executionId)}/sbom`,
+  executionGraph: (jobId: string, executionId: string) =>
+    `/audit/job/${enc(jobId)}/execution/${enc(executionId)}/graph`,
   narrative: (jobId: string, executionId: string) =>
     `/audit/job/${enc(jobId)}/execution/${enc(executionId)}/narrative`,
   email: (jobId: string, executionId: string) =>
     `/audit/job/${enc(jobId)}/execution/${enc(executionId)}/email`,
-  telegram: (jobId: string, executionId: string) =>
-    `/audit/job/${enc(jobId)}/execution/${enc(executionId)}/telegram`,
 };
 
 export const authPaths = {

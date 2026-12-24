@@ -53,14 +53,18 @@ pub fn build_prompt(report: &CanonicalAuditReport) -> String {
     prompt.push_str("AUDIT FACTS (the only permitted source of claims):\n");
     prompt.push_str(&format!(
         "  audit_id: {}\n  execution_id: {}\n  attempt_number: {}\n  repository: {}\n  snapshot_commit: {}\n",
-        report.identity.audit_id,
-        report.identity.execution_id,
+        crate::services::redaction::redact_text(&report.identity.audit_id, 128),
+        crate::services::redaction::redact_text(&report.identity.execution_id, 128),
         report.identity.attempt_number,
-        report.identity.repository_url,
-        report.identity
-            .snapshot_commit
-            .as_deref()
-            .unwrap_or("(none recorded)"),
+        crate::services::redaction::redact_text(&report.identity.repository_url, 256),
+        crate::services::redaction::redact_text(
+            report
+                .identity
+                .snapshot_commit
+                .as_deref()
+                .unwrap_or("(none recorded)"),
+            64,
+        ),
     ));
     prompt.push_str(&format!(
         "  coverage_state: {}\n  coverage_complete: {}\n",
@@ -81,7 +85,11 @@ pub fn build_prompt(report: &CanonicalAuditReport) -> String {
     if !report.coverage.unsuccessful_scanners.is_empty() {
         prompt.push_str("  scanners_that_did_not_succeed:\n");
         for (scanner, status) in &report.coverage.unsuccessful_scanners {
-            prompt.push_str(&format!("    - {scanner}: {status}\n"));
+            prompt.push_str(&format!(
+                "    - {}: {}\n",
+                crate::services::redaction::redact_text(scanner, 64),
+                crate::services::redaction::redact_text(status, 200),
+            ));
         }
     }
 
@@ -89,16 +97,28 @@ pub fn build_prompt(report: &CanonicalAuditReport) -> String {
         prompt.push_str("\nFINDINGS:\n");
         for finding in &report.findings {
             prompt.push_str(&format!("  - id: {}\n", finding.id));
-            prompt.push_str(&format!("    title: {}\n", finding.title));
+            prompt.push_str(&format!(
+                "    title: {}\n",
+                crate::services::redaction::redact_text(&finding.title, 240)
+            ));
             prompt.push_str(&format!("    severity: {}\n", finding.severity.as_str()));
-            prompt.push_str(&format!("    scanner: {}\n", finding.provenance.scanner));
+            prompt.push_str(&format!(
+                "    scanner: {}\n",
+                crate::services::redaction::redact_text(&finding.provenance.scanner, 64)
+            ));
             // Unknown stays unknown. A missing CWE is omitted rather than
             // defaulted, so the model cannot learn that every finding has one.
             if let Some(cwe) = finding.cwe_id.as_deref() {
-                prompt.push_str(&format!("    cwe: {cwe}\n"));
+                prompt.push_str(&format!(
+                    "    cwe: {}\n",
+                    crate::services::redaction::redact_text(cwe, 64)
+                ));
             }
             if let Some(owasp) = finding.owasp_category.as_deref() {
-                prompt.push_str(&format!("    owasp: {owasp}\n"));
+                prompt.push_str(&format!(
+                    "    owasp: {}\n",
+                    crate::services::redaction::redact_text(owasp, 64)
+                ));
             }
         }
     }
@@ -106,7 +126,10 @@ pub fn build_prompt(report: &CanonicalAuditReport) -> String {
     if !report.limitations.is_empty() {
         prompt.push_str("\nLIMITATIONS (reproduce exactly; do not add):\n");
         for limitation in &report.limitations {
-            prompt.push_str(&format!("  - {limitation}\n"));
+            prompt.push_str(&format!(
+                "  - {}\n",
+                crate::services::redaction::redact_text(limitation, 300)
+            ));
         }
     }
 
@@ -114,7 +137,8 @@ pub fn build_prompt(report: &CanonicalAuditReport) -> String {
         "\nRespond with JSON only, no prose outside it:\n\
          {\n  \"narrative_schema_version\": 1,\n  \"executive_summary\": \"...\",\n  \
          \"finding_explanations\": [{\"finding_id\": \"...\", \"severity\": null, \"explanation\": \"...\"}],\n  \
-         \"remediation_guidance\": [{\"finding_id\": \"...\", \"guidance\": \"...\", \"verified\": false}]\n}\n",
+         \"remediation_guidance\": [{\"finding_id\": \"...\", \"guidance\": \"...\", \"verified\": false}],\n  \
+         \"limitations\": []\n}\n",
     );
     prompt
 }

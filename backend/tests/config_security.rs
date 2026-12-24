@@ -665,8 +665,30 @@ fn scanner_execution_mode_must_be_container_or_native() {
         "unset SCANNER_EXECUTION_MODE must default to container"
     );
 
+    // Native mode without debug or explicit local-dev opt-in must refuse startup.
     env.set("SCANNER_EXECUTION_MODE", "native");
+    assert!(
+        Settings::new().is_err(),
+        "native mode must refuse startup without DEBUG=true or FIRECROW_LOCAL_DEV_NATIVE=true"
+    );
+
+    // Explicit local-dev opt-in works outside production.
+    env.set("FIRECROW_LOCAL_DEV_NATIVE", "true");
     assert_eq!(Settings::new().unwrap().scanner_execution_mode, "native");
+
+    // Production ALWAYS refuses native mode even with FIRECROW_LOCAL_DEV_NATIVE=true.
+    env.set("APP_ENV", "production");
+    assert!(
+        Settings::new().is_err(),
+        "APP_ENV=production must always refuse SCANNER_EXECUTION_MODE=native"
+    );
+    std::env::remove_var("APP_ENV");
+    std::env::remove_var("FIRECROW_LOCAL_DEV_NATIVE");
+
+    // DEBUG=true permits native mode in local development.
+    env.set("DEBUG", "true");
+    assert_eq!(Settings::new().unwrap().scanner_execution_mode, "native");
+    std::env::remove_var("DEBUG");
 
     env.set("SCANNER_EXECUTION_MODE", "container");
     assert_eq!(Settings::new().unwrap().scanner_execution_mode, "container");

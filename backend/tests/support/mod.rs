@@ -257,7 +257,7 @@ pub async fn seed_job(pool: &PgPool, user_id: &str, status: &str) -> String {
 
 /// Make `user` satisfy the `AdminUser` predicate.
 ///
-/// Follows the approved one-shot bootstrap in `documentation/IAM_BOOTSTRAP.md`:
+/// Follows the approved one-shot bootstrap in `docs/security/bootstrap-admin.md`:
 /// create a role, grant it a permission from `ADMIN_PERMISSIONS`, then point the
 /// user at that role.
 ///

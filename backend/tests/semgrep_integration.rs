@@ -142,8 +142,17 @@ fn descriptor_uses_a_local_pinned_ruleset_and_bounds_everything() {
     // both a scratch /tmp and a writable HOME.
     assert!(!shell.contains("p/python"), "{shell}");
     assert!(!shell.contains("--config=http"), "{shell}");
-    assert_eq!(s.extra_tmpfs, vec!["/tmp".to_string()]);
-    assert_eq!(s.env, vec![("HOME".to_string(), "/work".to_string())]);
+    assert!(
+        s.extra_tmpfs.is_empty(),
+        "Phase 2 (C-2): scratch lives under /work/tmp"
+    );
+    assert_eq!(
+        s.env,
+        vec![
+            ("HOME".to_string(), "/work".to_string()),
+            ("TMPDIR".to_string(), "/work/tmp".to_string()),
+        ]
+    );
     // Explicit, bounded resources: larger than the other scanners because it
     // parses whole files, still capped.
     assert_eq!(s.timeout_secs, 600);
@@ -166,10 +175,9 @@ fn semgrep_inherits_every_hardening_flag_except_egress() {
     ] {
         assert!(argv.contains(&flag.to_string()), "missing {flag}: {argv:?}");
     }
-    // Writable scratch stays in memory: the report area plus a `/tmp` for the
-    // tool's runtime. The ruleset arrives read-only.
+    // Writable scratch stays in memory under /work (TMPDIR=/work/tmp). The ruleset arrives read-only.
     assert!(argv.iter().any(|a| a.starts_with("/work:rw")));
-    assert!(argv.iter().any(|a| a.starts_with("/tmp:rw")));
+    assert!(!argv.iter().any(|a| a.starts_with("/tmp:rw")));
     // Neither is a host bind: only the snapshot and the ruleset are.
     for writable in ["/work:rw", "/tmp:rw"] {
         assert!(

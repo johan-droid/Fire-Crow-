@@ -116,7 +116,7 @@ pub struct AdminUser(pub AuthenticatedUser);
 /// `admin` and `superadmin` are retained as legacy platform strings so
 /// provisioned platform roles keep working through the migration. Removal
 /// condition: once a `platform:admin` role is provisioned through the
-/// bootstrap procedure in `documentation/BOOTSTRAP_ADMIN.md`, the legacy
+/// bootstrap procedure in `docs/security/bootstrap-admin.md`, the legacy
 /// strings drop to a deprecation window and then out of this list.
 const PLATFORM_ADMIN_PERMISSIONS: &[&str] = &[
     "admin",

@@ -7,10 +7,10 @@ pub mod api;
 pub mod app;
 pub mod config;
 pub mod error;
-pub mod graph;
 pub mod middleware;
 pub mod models;
 pub mod orchestrator;
+pub mod scanners;
 pub mod schemas;
 pub mod services;
 pub mod state;
@@ -19,4 +19,5 @@ pub mod workers;
 
 pub use config::Settings;
 pub use error::{AppError, Result};
+pub use firecrow_core;
 pub use state::AppState;

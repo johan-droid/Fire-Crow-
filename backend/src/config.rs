@@ -122,26 +122,6 @@ pub struct Settings {
     pub smtp_user: String,
     #[serde(default)]
     pub smtp_password: String,
-    // Telegram delivery (Phase 17.3). Both are operator configuration and both are
-    // optional: an absent token or chat leaves the channel unconfigured, which
-    // fails a delivery request cleanly instead of breaking startup. Neither is
-    // ever derived from request input.
-    #[serde(default)]
-    pub telegram_bot_token: String,
-    #[serde(default)]
-    pub telegram_chat_id: String,
-    #[serde(default = "default_telegram_timeout")]
-    pub telegram_timeout_seconds: i64,
-    #[serde(default = "default_telegram_max_attempts")]
-    pub telegram_max_attempts: i32,
-    #[serde(default = "default_telegram_max_response_bytes")]
-    pub telegram_max_response_bytes: usize,
-    /// Ceiling on a Telegram message before it becomes a summary instead of the
-    /// full report. Defaults to the provider's own message ceiling; lowering it is
-    /// an operator choice, raising it above the ceiling would only produce
-    /// rejections.
-    #[serde(default = "default_telegram_message_limit")]
-    pub telegram_message_limit_chars: usize,
     #[serde(default)]
     pub r2_access_key_id: String,
     #[serde(default)]
@@ -156,12 +136,11 @@ pub struct Settings {
     pub cf_turnstile_site_key: String,
     #[serde(default)]
     pub cf_turnstile_enabled: bool,
+    /// Phase 4: AI enrichment is strictly optional and disabled by default in
+    /// core/CI mode. Deterministic audits, reports, graphs, remediation plans,
+    /// and SARIF exports execute with zero LLM calls regardless of this flag.
     #[serde(default)]
-    pub dodo_payments_api_key: String,
-    #[serde(default)]
-    pub dodo_payments_webhook_secret: String,
-    #[serde(default = "default_dodo_env")]
-    pub dodo_payments_environment: String,
+    pub ai_enrichment_enabled: bool,
     #[serde(default)]
     pub gemini_api_key: String,
     /// The model used for a generation. Recorded for observability only: it
@@ -265,18 +244,6 @@ impl std::fmt::Debug for Settings {
             .field("smtp_port", &self.smtp_port)
             .field("smtp_user", &self.smtp_user)
             .field("smtp_password", &HIDDEN)
-            .field("telegram_bot_token", &HIDDEN)
-            .field("telegram_chat_id", &self.telegram_chat_id)
-            .field("telegram_timeout_seconds", &self.telegram_timeout_seconds)
-            .field("telegram_max_attempts", &self.telegram_max_attempts)
-            .field(
-                "telegram_max_response_bytes",
-                &self.telegram_max_response_bytes,
-            )
-            .field(
-                "telegram_message_limit_chars",
-                &self.telegram_message_limit_chars,
-            )
             .field("r2_access_key_id", &HIDDEN)
             .field("r2_secret_access_key", &HIDDEN)
             .field("r2_endpoint_url", &self.r2_endpoint_url)
@@ -284,9 +251,7 @@ impl std::fmt::Debug for Settings {
             .field("cf_turnstile_secret_key", &HIDDEN)
             .field("cf_turnstile_site_key", &self.cf_turnstile_site_key)
             .field("cf_turnstile_enabled", &self.cf_turnstile_enabled)
-            .field("dodo_payments_api_key", &HIDDEN)
-            .field("dodo_payments_webhook_secret", &HIDDEN)
-            .field("dodo_payments_environment", &self.dodo_payments_environment)
+            .field("ai_enrichment_enabled", &self.ai_enrichment_enabled)
             .field("gemini_api_key", &HIDDEN)
             .field("gemini_model", &self.gemini_model)
             .field("gemini_max_attempts", &self.gemini_max_attempts)
@@ -304,6 +269,126 @@ impl std::fmt::Debug for Settings {
             .field("terms_version", &self.terms_version)
             .field("scanner_execution_mode", &self.scanner_execution_mode)
             .finish()
+    }
+}
+
+/// Grouped server/HTTP transport settings derived from [`Settings`].
+#[derive(Debug, Clone)]
+pub struct ServerConfig<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub debug: bool,
+    pub rate_limit_enabled: bool,
+    pub frontend_url: &'a str,
+    pub backend_base_url: &'a str,
+    pub cors_origins: &'a str,
+    pub trusted_proxy_cidrs: &'a str,
+    pub max_request_body_bytes: i64,
+    pub max_json_body_bytes: i64,
+    pub housekeeping_interval_seconds: i64,
+}
+
+/// Grouped database and cache settings derived from [`Settings`].
+#[derive(Clone)]
+pub struct DatabaseConfig<'a> {
+    pub database_url: &'a str,
+    pub database_pool_size: u32,
+    pub redis_url: &'a str,
+}
+
+/// Grouped authentication, cookie, and MFA settings derived from [`Settings`].
+#[derive(Clone)]
+pub struct AuthConfig<'a> {
+    pub secret_key: &'a str,
+    pub encryption_key: &'a str,
+    pub login_failure_window_minutes: i64,
+    pub login_failure_limit: i32,
+    pub jwt_access_token_expire_minutes: i64,
+    pub auth_cookie_name: &'a str,
+    pub auth_cookie_secure: bool,
+    pub auth_cookie_samesite: &'a str,
+    pub csrf_enabled: bool,
+    pub mfa_totp_issuer: &'a str,
+    pub mfa_recovery_code_count: i32,
+}
+
+/// Grouped scanner execution and isolation settings derived from [`Settings`].
+#[derive(Debug, Clone)]
+pub struct ScannerConfig<'a> {
+    pub execution_mode: &'a str,
+    pub osv_egress_proxy: Option<&'a str>,
+    pub max_active_jobs_per_user: i32,
+}
+
+/// Grouped optional AI enrichment settings derived from [`Settings`].
+#[derive(Clone)]
+pub struct AiConfig<'a> {
+    pub enrichment_enabled: bool,
+    pub gemini_api_key: &'a str,
+    pub gemini_model: &'a str,
+    pub gemini_max_attempts: i32,
+    pub gemini_timeout_seconds: i64,
+    pub gemini_max_prompt_chars: i32,
+}
+
+impl Settings {
+    pub fn server(&self) -> ServerConfig<'_> {
+        ServerConfig {
+            host: &self.host,
+            port: self.port,
+            debug: self.debug,
+            rate_limit_enabled: self.rate_limit_enabled,
+            frontend_url: &self.frontend_url,
+            backend_base_url: &self.backend_base_url,
+            cors_origins: &self.cors_origins,
+            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
+            max_request_body_bytes: self.max_request_body_bytes,
+            max_json_body_bytes: self.max_json_body_bytes,
+            housekeeping_interval_seconds: self.housekeeping_interval_seconds,
+        }
+    }
+
+    pub fn database(&self) -> DatabaseConfig<'_> {
+        DatabaseConfig {
+            database_url: &self.database_url,
+            database_pool_size: self.database_pool_size,
+            redis_url: &self.redis_url,
+        }
+    }
+
+    pub fn auth(&self) -> AuthConfig<'_> {
+        AuthConfig {
+            secret_key: &self.secret_key,
+            encryption_key: &self.encryption_key,
+            login_failure_window_minutes: self.login_failure_window_minutes,
+            login_failure_limit: self.login_failure_limit,
+            jwt_access_token_expire_minutes: self.jwt_access_token_expire_minutes,
+            auth_cookie_name: &self.auth_cookie_name,
+            auth_cookie_secure: self.auth_cookie_secure,
+            auth_cookie_samesite: &self.auth_cookie_samesite,
+            csrf_enabled: self.csrf_enabled,
+            mfa_totp_issuer: &self.mfa_totp_issuer,
+            mfa_recovery_code_count: self.mfa_recovery_code_count,
+        }
+    }
+
+    pub fn scanner(&self) -> ScannerConfig<'_> {
+        ScannerConfig {
+            execution_mode: &self.scanner_execution_mode,
+            osv_egress_proxy: self.osv_egress_proxy.as_deref(),
+            max_active_jobs_per_user: self.max_active_jobs_per_user,
+        }
+    }
+
+    pub fn ai(&self) -> AiConfig<'_> {
+        AiConfig {
+            enrichment_enabled: self.ai_enrichment_enabled,
+            gemini_api_key: &self.gemini_api_key,
+            gemini_model: &self.gemini_model,
+            gemini_max_attempts: self.gemini_max_attempts,
+            gemini_timeout_seconds: self.gemini_timeout_seconds,
+            gemini_max_prompt_chars: self.gemini_max_prompt_chars,
+        }
     }
 }
 
@@ -349,20 +434,6 @@ fn default_mfa_recovery_codes() -> i32 {
 }
 fn default_smtp_port() -> u16 {
     587
-}
-fn default_telegram_timeout() -> i64 {
-    20
-}
-fn default_telegram_max_attempts() -> i32 {
-    2
-}
-fn default_telegram_max_response_bytes() -> usize {
-    64 * 1024
-}
-fn default_telegram_message_limit() -> usize {
-    // Telegram's documented ceiling for a text message. Reused rather than
-    // duplicated so the default can never drift from the transport's contract.
-    crate::services::telegram_artifact::TELEGRAM_MAX_MESSAGE_CHARS
 }
 fn default_gemini_max_attempts() -> i32 {
     3
@@ -488,6 +559,29 @@ impl Settings {
                     "SCANNER_EXECUTION_MODE must be \"container\" or \"native\", got {:?}",
                     settings.scanner_execution_mode
                 )));
+            }
+            // Phase 2: native mode runs scanners directly as same-UID host
+            // subprocesses without namespace/mount/network isolation. It is
+            // strictly restricted to local development unless explicitly
+            // unlocked via the local-dev-only flag; production always refuses
+            // to start with native execution enabled.
+            if mode == "native" {
+                let is_prod = std::env::var("APP_ENV")
+                    .map(|e| e.eq_ignore_ascii_case("production"))
+                    .unwrap_or(false)
+                    || std::env::var("RENDER").is_ok();
+                let dev_opt_in = std::env::var("FIRECROW_LOCAL_DEV_NATIVE")
+                    .map(|v| v.trim() == "true")
+                    .unwrap_or(false);
+                if is_prod || (!settings.debug && !dev_opt_in) {
+                    return Err(ConfigError::Message(
+                        "SCANNER_EXECUTION_MODE=native is restricted to local development \
+                         (requires DEBUG=true or FIRECROW_LOCAL_DEV_NATIVE=true, and is \
+                         forbidden when APP_ENV=production or RENDER is set). Use \
+                         SCANNER_EXECUTION_MODE=container for untrusted repositories."
+                            .into(),
+                    ));
+                }
             }
         }
 
@@ -691,10 +785,6 @@ fn normalize_pem(value: &str) -> Option<String> {
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &body)
         .ok()
         .map(|_| text)
-}
-
-fn default_dodo_env() -> String {
-    "test_mode".to_string()
 }
 
 // Phase 24: platform-port contract. Render injects PORT at runtime; the

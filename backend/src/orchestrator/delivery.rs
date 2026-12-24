@@ -51,7 +51,6 @@ pub const CHANNEL_EMAIL: &str = "email";
 /// execution. This constant is bumped when the content of a delivery changes
 /// shape, so a stored message can be interpreted the way it was meant to be.
 pub const DELIVERY_SCHEMA_VERSION: i32 = 1;
-pub const CHANNEL_TELEGRAM: &str = "telegram";
 
 /// What happened to a delivery request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,20 +1,19 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Dry run of the shipped frontend deployment config.
 //
 // Two traps motivate this file, both of the same shape — configuration that is
 // *present* but silently ineffective:
-//   1. There are two `vercel.json` files (repo root and `frontend/`) and only
-//      one is live, depending on the project's configured root directory. A fix
-//      applied to the wrong one changes nothing, so the two must not drift.
+//   1. Only one canonical `vercel.json` lives at the repo root (Phase 1 removed
+//      the duplicate `frontend/vercel.json` so edits cannot drift).
 //   2. The CSP is applied to every response, including the platform's. A CSP
 //      that blocks the app's own assets, or that was loosened to silence an
 //      unrelated error page, fails silently in production.
 //
-// These read the real config files, not fixtures: fixture-based tests cannot
+// These read the real config file, not fixtures: fixture-based tests cannot
 // catch an edit to what actually ships.
 
 const cwd = process.cwd();
@@ -26,12 +25,10 @@ interface VercelConfig {
   headers?: Array<{ source?: string; headers?: Array<{ key: string; value: string }> }>;
 }
 
-const CONFIGS = [
-  { file: 'vercel.json', cfg: JSON.parse(read('vercel.json')) as VercelConfig },
-  { file: join('..', 'vercel.json'), cfg: JSON.parse(read(join('..', 'vercel.json'))) as VercelConfig },
-];
+const CANONICAL_PATH = join('..', 'vercel.json');
+const CANONICAL_CFG = JSON.parse(read(CANONICAL_PATH)) as VercelConfig;
 
-/** Header values keyed by name, order-insensitive (the files legitimately differ in order). */
+/** Header values keyed by name, order-insensitive. */
 const securityHeaders = (cfg: VercelConfig): Record<string, string> => {
   const block = cfg.headers?.find((h) => h.source === '/(.*)');
   const out: Record<string, string> = {};
@@ -72,26 +69,23 @@ function permitted(directive: string[] | undefined, url: string, selfOrigin: str
 
 const SELF_ORIGIN = 'https://example.test';
 
-describe('the two shipped vercel.json files never drift', () => {
-  it('declares the same rewrite set, including the SPA fallback', () => {
-    const [a, b] = CONFIGS.map((c) => JSON.stringify(c.cfg.rewrites ?? []));
-    assert.equal(a, b, 'vercel.json and frontend/vercel.json disagree on rewrites — only one of them is live');
+describe('canonical root vercel.json', () => {
+  it('has no duplicate frontend/vercel.json and keeps the SPA fallback', () => {
     assert.equal(
-      (CONFIGS[0].cfg.rewrites ?? []).some((r) => r.source === '/(.*)'),
+      existsSync(join(cwd, 'vercel.json')),
+      false,
+      'duplicate frontend/vercel.json must not exist; edit root vercel.json instead',
+    );
+    assert.equal(
+      (CANONICAL_CFG.rewrites ?? []).some((r) => r.source === '/(.*)'),
       true,
       'SPA fallback missing: deep links will 404',
     );
   });
-
-  it('declares the same security headers, so a fix to one is not silently ignored', () => {
-    const a = securityHeaders(CONFIGS[0].cfg);
-    const b = securityHeaders(CONFIGS[1].cfg);
-    assert.deepEqual(a, b, 'security headers differ between the two vercel.json files');
-  });
 });
 
 describe('the shipped CSP stays strict and does not break our own page', () => {
-  const csp = cspOf(CONFIGS[0].cfg);
+  const csp = cspOf(CANONICAL_CFG);
   const directives = parseCsp(csp);
   const html = read(join('index.html'));
 
