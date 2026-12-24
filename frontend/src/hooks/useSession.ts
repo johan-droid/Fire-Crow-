@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ApiError } from '../api/errors';
 import type { ToastTone } from '../api/toast';
@@ -34,17 +34,30 @@ export function useSession(
   const [user, setUser] = useState<UserProfile | null>(null);
   const [sessionChecked, setSessionChecked] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const bootstrappedRef = useRef(false);
+  const callbacksRef = useRef({ onMfaChallenge, onSignedIn, onNotify });
+  callbacksRef.current = { onMfaChallenge, onSignedIn, onNotify };
 
   const refreshSession = useCallback(async () => {
     try {
       const me = await api.me();
-      setUser({
+      const nextUser: UserProfile = {
         user_id: me.user_id,
         username: me.username,
         email: me.email ?? '',
         is_active: me.is_active ?? true,
         credit_balance: me.credit_balance ?? 0,
-      });
+      };
+      setUser((prev) =>
+        prev &&
+        prev.user_id === nextUser.user_id &&
+        prev.username === nextUser.username &&
+        prev.email === nextUser.email &&
+        prev.is_active === nextUser.is_active &&
+        prev.credit_balance === nextUser.credit_balance
+          ? prev
+          : nextUser,
+      );
       setSessionError(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -61,12 +74,17 @@ export function useSession(
   }, []);
 
   useEffect(() => {
+    // Run mount/OAuth bootstrap once even if parent callbacks change identity
+    // or React StrictMode double-invokes effects in development.
+    if (bootstrappedRef.current) return;
+    bootstrappedRef.current = true;
+
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
     const authError = params.get('error');
 
     if (authError) {
-      onNotify?.('error', `Sign-in failed: ${authError}`);
+      callbacksRef.current.onNotify?.('error', `Sign-in failed: ${authError}`);
       params.delete('error');
       const next = params.toString();
       window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
@@ -83,14 +101,14 @@ export function useSession(
         try {
           const res = await api.exchangeCode(code);
           if (res.status === 'mfa_required' && res.mfa_token) {
-            onMfaChallenge?.(res.mfa_token, res.username ?? '');
+            callbacksRef.current.onMfaChallenge?.(res.mfa_token, res.username ?? '');
             setSessionChecked(true);
             return;
           }
           await refreshSession();
-          onSignedIn?.();
+          callbacksRef.current.onSignedIn?.();
         } catch (err) {
-          onNotify?.('error', err instanceof Error ? err.message : 'GitHub sign-in failed.');
+          callbacksRef.current.onNotify?.('error', err instanceof Error ? err.message : 'GitHub sign-in failed.');
           setSessionChecked(true);
         }
       })();
@@ -98,7 +116,7 @@ export function useSession(
     }
 
     void refreshSession();
-  }, [refreshSession, onMfaChallenge, onSignedIn, onNotify]);
+  }, [refreshSession]);
 
   const logout = useCallback(async () => {
     try {

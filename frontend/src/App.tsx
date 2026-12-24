@@ -59,8 +59,10 @@ export default function App() {
   const isLogin = location.pathname === '/login';
   const activeWindow = resolveWindow(location.pathname);
 
+  const userId = user?.user_id ?? null;
+
   const fetchDashboardData = useCallback(async (isRefresh = false) => {
-    if (!user) return;
+    if (!userId) return;
     if (isRefresh) setRefreshing(true);
     else setLoadState('loading');
     try {
@@ -75,11 +77,11 @@ export default function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [user]);
+  }, [userId]);
 
   useEffect(() => {
-    if (user && location.pathname.startsWith('/console')) void fetchDashboardData(false);
-  }, [user, location.pathname, fetchDashboardData]);
+    if (userId && location.pathname.startsWith('/console')) void fetchDashboardData(false);
+  }, [userId, location.pathname, fetchDashboardData]);
 
   const onSignedIn = async () => {
     await refreshSession();
