@@ -39,7 +39,7 @@ test_firecrow.db
 backend/firecrow.db
 backend/test_firecrow.db
 
-# Ignore local configuration and secrets
+# Ignore local configuration and secrets (defense-in-depth for root-context builds)
 .env
 .env.local
 .env.*
@@ -48,6 +48,16 @@ backend/.env
 backend/.env.local
 backend/.env.*
 !backend/.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+certs/
+.render/
+opencode.json
+.claude/
+.opencode/
 .vscode/
 .idea/
 
