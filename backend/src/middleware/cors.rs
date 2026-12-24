@@ -1,11 +1,12 @@
 use crate::config::Settings;
-use axum::http::HeaderValue;
+use axum::http::{HeaderName, HeaderValue};
 use tower_http::cors::CorsLayer as TowerCorsLayer;
 
 pub fn cors_layer(settings: &Settings) -> TowerCorsLayer {
     let origins: Vec<HeaderValue> = settings
         .cors_origins()
         .into_iter()
+        .filter(|o| !o.contains('*'))
         .filter_map(|o| HeaderValue::from_str(&o).ok())
         .collect();
     if origins.is_empty() {
@@ -22,7 +23,8 @@ pub fn cors_layer(settings: &Settings) -> TowerCorsLayer {
         .max_age(std::time::Duration::from_secs(600))
         .expose_headers([
             axum::http::header::RETRY_AFTER,
-            "X-Request-ID".parse().unwrap(),
+            HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("x-csrf-token"),
         ])
         .allow_methods([
             axum::http::Method::GET,
@@ -35,10 +37,10 @@ pub fn cors_layer(settings: &Settings) -> TowerCorsLayer {
         .allow_headers([
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
-            axum::http::header::COOKIE,
             axum::http::header::ACCEPT,
             axum::http::header::ORIGIN,
-            "X-Request-ID".parse().unwrap(),
-            "X-CSRF-Token".parse().unwrap(),
+            HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("x-csrf-token"),
+            HeaderName::from_static("x-requested-with"),
         ])
 }

@@ -165,6 +165,15 @@ pub struct Settings {
     pub gemini_max_prompt_chars: i32,
     #[serde(default = "default_max_active_jobs")]
     pub max_active_jobs_per_user: i32,
+    /// Global concurrent scan worker limit (default 1 for 512 MB free-tier containers).
+    #[serde(default = "default_max_concurrent_scans")]
+    pub max_concurrent_scans: usize,
+    /// Persistent per-user hourly scan submission ceiling (Postgres-backed).
+    #[serde(default = "default_max_scans_per_hour_per_user")]
+    pub max_scans_per_hour_per_user: i64,
+    /// Per-scanner wall-clock timeout ceiling in seconds (default 60s for free tier).
+    #[serde(default = "default_scanner_timeout_secs")]
+    pub scanner_timeout_secs: u64,
     /// Filtering proxy the OSV scanner must egress through (same operator
     /// knob as `OSV_EGRESS_PROXY`; the prefix-less environment source maps
     /// that variable here). Since V3 the dependency scan refuses to run
@@ -258,6 +267,9 @@ impl std::fmt::Debug for Settings {
             .field("gemini_timeout_seconds", &self.gemini_timeout_seconds)
             .field("gemini_max_prompt_chars", &self.gemini_max_prompt_chars)
             .field("max_active_jobs_per_user", &self.max_active_jobs_per_user)
+            .field("max_concurrent_scans", &self.max_concurrent_scans)
+            .field("max_scans_per_hour_per_user", &self.max_scans_per_hour_per_user)
+            .field("scanner_timeout_secs", &self.scanner_timeout_secs)
             .field("osv_egress_proxy", &self.osv_egress_proxy)
             .field(
                 "housekeeping_interval_seconds",
@@ -399,7 +411,7 @@ fn default_host() -> String {
     "0.0.0.0".into()
 }
 fn default_pool_size() -> u32 {
-    25
+    10
 }
 fn default_true() -> bool {
     true
@@ -447,6 +459,15 @@ fn default_gemini_max_prompt_chars() -> i32 {
 fn default_max_active_jobs() -> i32 {
     2
 }
+fn default_max_concurrent_scans() -> usize {
+    1
+}
+fn default_max_scans_per_hour_per_user() -> i64 {
+    5
+}
+fn default_scanner_timeout_secs() -> u64 {
+    60
+}
 fn default_scanner_execution_mode() -> String {
     // Safe default: the container boundary. `native` requires an explicit,
     // validated opt-in — it is never the implicit choice.
@@ -456,7 +477,7 @@ fn default_housekeeping_interval() -> i64 {
     3600
 }
 fn default_max_request_body() -> i64 {
-    10 * 1024 * 1024
+    2 * 1024 * 1024
 }
 fn default_max_json_body() -> i64 {
     2 * 1024 * 1024
@@ -711,20 +732,107 @@ impl Settings {
             );
         }
 
+        // CHECK 01: never allow wildcard CORS origins when credentials are enabled.
+        for origin in Self::raw_configured_origins(&settings.frontend_url, &settings.cors_origins) {
+            Self::validate_exact_origin(&origin)?;
+        }
+
+        // CHECK 10: fail fast in cloud production when required transport
+        // controls are missing or Postgres TLS is disabled for external hosts.
+        let is_cloud_prod = std::env::var("RENDER").is_ok()
+            || std::env::var("APP_ENV")
+                .map(|e| e.eq_ignore_ascii_case("production"))
+                .unwrap_or(false);
+        if is_cloud_prod {
+            if settings.cors_origins().is_empty() {
+                return Err(ConfigError::Message(
+                    "Production startup requires FRONTEND_URL or CORS_ORIGINS (exact https:// origins, no wildcards)."
+                        .into(),
+                ));
+            }
+            if !Self::database_url_has_required_tls(&settings.database_url) {
+                return Err(ConfigError::Message(
+                    "External DATABASE_URL must require TLS (sslmode=require, verify-ca, or verify-full) in production."
+                        .into(),
+                ));
+            }
+        }
+
         Ok(())
+    }
+
+    fn raw_configured_origins(frontend_url: &str, cors_origins: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if !frontend_url.trim().is_empty() {
+            out.push(frontend_url.trim().trim_end_matches('/').to_string());
+        }
+        for origin in cors_origins.split(',') {
+            let trimmed = origin.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn validate_exact_origin(origin: &str) -> Result<(), ConfigError> {
+        if origin.contains('*') {
+            return Err(ConfigError::Message(format!(
+                "Wildcard CORS origin '{origin}' is forbidden when credentials are enabled. Specify exact origins."
+            )));
+        }
+        let parsed = url::Url::parse(origin).map_err(|_| {
+            ConfigError::Message(format!(
+                "Invalid CORS origin '{origin}': expected exact http(s)://host[:port]"
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(ConfigError::Message(format!(
+                "Invalid CORS origin '{origin}': must use http or https with a host"
+            )));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ConfigError::Message(format!(
+                "Invalid CORS origin '{origin}': embedded credentials are forbidden"
+            )));
+        }
+        if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(ConfigError::Message(format!(
+                "Invalid CORS origin '{origin}': must not contain path, query, or fragment"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn database_url_has_required_tls(database_url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(database_url) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let lower_host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        // Localhost and Render internal single-label database hostnames (e.g. `dpg-xxxx-a`)
+        // travel over loopback or Render's private network; external hosts carry a dot.
+        if matches!(lower_host.as_str(), "localhost" | "127.0.0.1" | "::1")
+            || !lower_host.contains('.')
+        {
+            return true;
+        }
+        parsed.query_pairs().any(|(k, v)| {
+            k.eq_ignore_ascii_case("sslmode")
+                && matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "require" | "verify-ca" | "verify-full"
+                )
+        })
     }
 
     pub fn cors_origins(&self) -> Vec<String> {
         let mut origins: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if !self.frontend_url.is_empty() {
-            origins.insert(self.frontend_url.trim_end_matches('/').into());
-        }
-        if !self.cors_origins.is_empty() {
-            for origin in self.cors_origins.split(',') {
-                let o = origin.trim().trim_end_matches('/');
-                if !o.is_empty() && o != "*" {
-                    origins.insert(o.into());
-                }
+        for o in Self::raw_configured_origins(&self.frontend_url, &self.cors_origins) {
+            if !o.contains('*') {
+                origins.insert(o);
             }
         }
         if self.debug {
@@ -957,5 +1065,49 @@ mod port_contract_tests {
             !probe.contains("localhost:8000/health"),
             "healthcheck must not hardcode :8000: {probe}"
         );
+    }
+}
+
+#[cfg(test)]
+mod free_tier_security_config_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_wildcard_and_malformed_cors_origins() {
+        assert!(Settings::validate_exact_origin("*").is_err());
+        assert!(Settings::validate_exact_origin("https://*.vercel.app").is_err());
+        assert!(Settings::validate_exact_origin("https://app.vercel.app/path").is_err());
+        assert!(Settings::validate_exact_origin("https://user:pass@app.vercel.app").is_err());
+        assert!(Settings::validate_exact_origin("ftp://app.vercel.app").is_err());
+        assert!(Settings::validate_exact_origin("https://app.vercel.app").is_ok());
+        assert!(Settings::validate_exact_origin("http://localhost:5173").is_ok());
+    }
+
+    #[test]
+    fn requires_tls_for_external_postgres_urls() {
+        assert!(Settings::database_url_has_required_tls("postgres://u:p@localhost:5432/db"));
+        assert!(Settings::database_url_has_required_tls("postgres://u:p@127.0.0.1:5432/db"));
+        assert!(Settings::database_url_has_required_tls("postgres://u:p@dpg-abc123-a/firecrow"));
+        assert!(!Settings::database_url_has_required_tls(
+            "postgres://u:p@ep-example.neon.tech/neondb"
+        ));
+        assert!(!Settings::database_url_has_required_tls(
+            "postgres://u:p@ep-example.neon.tech/neondb?sslmode=disable"
+        ));
+        assert!(Settings::database_url_has_required_tls(
+            "postgres://u:p@ep-example.neon.tech/neondb?sslmode=require"
+        ));
+        assert!(Settings::database_url_has_required_tls(
+            "postgres://u:p@db.example.supabase.co:5432/postgres?sslmode=verify-full"
+        ));
+    }
+
+    #[test]
+    fn free_tier_resource_defaults_are_bounded() {
+        assert_eq!(default_pool_size(), 10);
+        assert_eq!(default_max_concurrent_scans(), 1);
+        assert_eq!(default_max_scans_per_hour_per_user(), 5);
+        assert_eq!(default_scanner_timeout_secs(), 60);
+        assert_eq!(default_max_request_body(), 2 * 1024 * 1024);
     }
 }

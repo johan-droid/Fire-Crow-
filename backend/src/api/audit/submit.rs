@@ -11,14 +11,16 @@ pub async fn submit_audit(
 ) -> Result<Json<JobResponse>> {
     // One door: URL validation, SHA shape, and the backpressure gate all live
     // in `create_audit_job`, shared with webhook-created jobs.
-    let job_id = create_audit_job(
+    let job_id = create_audit_job_with_quota(
         state.pool(),
         state.settings().max_active_jobs_per_user.max(1) as i64,
+        state.settings().max_scans_per_hour_per_user.max(1),
         &user.user_id,
         (!user.tenant_id.is_empty()).then_some(user.tenant_id.as_str()),
         &req.repo_url,
         req.repo_branch.as_deref().unwrap_or("main"),
         req.commit_sha.as_deref(),
+        None,
     )
     .await?;
     let job: crate::models::AuditJob =
@@ -102,6 +104,32 @@ pub async fn create_audit_job(
 pub async fn create_audit_job_attributed(
     pool: &sqlx::PgPool,
     max_active_jobs: i64,
+    user_id: &str,
+    tenant_id: Option<&str>,
+    repo_url: &str,
+    repo_branch: &str,
+    requested_sha: Option<&str>,
+    webhook: Option<WebhookJob>,
+) -> Result<String> {
+    create_audit_job_with_quota(
+        pool,
+        max_active_jobs,
+        5,
+        user_id,
+        tenant_id,
+        repo_url,
+        repo_branch,
+        requested_sha,
+        webhook,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_audit_job_with_quota(
+    pool: &sqlx::PgPool,
+    max_active_jobs: i64,
+    max_scans_per_hour: i64,
     user_id: &str,
     tenant_id: Option<&str>,
     repo_url: &str,
@@ -197,6 +225,20 @@ pub async fn create_audit_job_attributed(
             "too many active audits ({live_0}/{max_active}); wait for one to finish or cancel it",
             live_0 = live.0,
         )));
+    }
+
+    // Persistent Postgres-backed per-user hourly scan quota (survives Render 15m sleep).
+    let window_start = (chrono::Utc::now() - chrono::Duration::hours(1)).naive_utc();
+    let hourly: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_jobs WHERE user_id=$1 AND status != 'cancelled' AND created_at > $2",
+    )
+    .bind(user_id)
+    .bind(window_start)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(AppError::Database)?;
+    if hourly.0 >= max_scans_per_hour.max(1) {
+        return Err(AppError::RateLimited);
     }
 
     let job_id = uuid::Uuid::new_v4().to_string();

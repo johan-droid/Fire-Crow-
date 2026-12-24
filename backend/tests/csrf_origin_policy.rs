@@ -199,4 +199,61 @@ async fn security_f4_preflight_carries_free_tier_cors_contract(pool: PgPool) {
         exposed.contains("retry-after"),
         "Retry-After must be readable by browser JS for backoff: {exposed}"
     );
+    assert!(
+        exposed.contains("x-csrf-token"),
+        "X-CSRF-Token must be readable by cross-origin SPAs: {exposed}"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn security_check02_samesite_none_requires_valid_csrf_token(pool: PgPool) {
+    let settings = Settings {
+        csrf_enabled: true,
+        auth_cookie_samesite: "none".into(),
+        auth_cookie_secure: true,
+        ..support::test_settings()
+    };
+    let state = build_state(settings, pool, None)
+        .await
+        .expect("state must build");
+    let app = TestServer::new(build_app(state.clone(), false)).expect("test server");
+    let name = state.settings().auth_cookie_name.clone();
+    let cookie_val = "session-cookie-value-123";
+    let valid_token = firecrow_backend::services::csrf::derive_csrf_token(
+        &state.settings().secret_key,
+        cookie_val,
+    );
+
+    // Missing X-CSRF-Token -> 403 even with allowed Origin.
+    let res = app
+        .post("/api/v1/auth/exchange")
+        .add_header("origin", ALLOWED_ORIGIN)
+        .add_header("cookie", format!("{name}={cookie_val}"))
+        .json(&serde_json::json!({}))
+        .await;
+    assert_eq!(res.status_code(), 403, "missing X-CSRF-Token must be 403");
+
+    // Wrong X-CSRF-Token -> 403.
+    let res = app
+        .post("/api/v1/auth/exchange")
+        .add_header("origin", ALLOWED_ORIGIN)
+        .add_header("cookie", format!("{name}={cookie_val}"))
+        .add_header("x-csrf-token", "forged-token")
+        .json(&serde_json::json!({}))
+        .await;
+    assert_eq!(res.status_code(), 403, "wrong X-CSRF-Token must be 403");
+
+    // Valid X-CSRF-Token + allowed Referer fallback -> reaches handler (400 empty body).
+    let res = app
+        .post("/api/v1/auth/exchange")
+        .add_header("referer", format!("{ALLOWED_ORIGIN}/dashboard"))
+        .add_header("cookie", format!("{name}={cookie_val}"))
+        .add_header("x-csrf-token", valid_token)
+        .json(&serde_json::json!({}))
+        .await;
+    assert_eq!(
+        res.status_code(),
+        400,
+        "valid X-CSRF-Token with allowed Referer must reach handler"
+    );
 }

@@ -37,8 +37,23 @@ export function getApiBase(): string {
 
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+// In-memory CSRF token (never stored in localStorage/sessionStorage).
+// Captured from backend `X-CSRF-Token` response headers / JSON body and
+// attached to mutating cross-origin requests.
+let csrfToken: string | null = null;
+
+function captureCsrfHeader(res: Response): void {
+  const tok = res.headers?.get?.('x-csrf-token');
+  if (tok && tok.trim()) {
+    csrfToken = tok.trim();
+  }
+}
+
 async function requestJson<T>(path: string, init: RequestInit = {}, opts: { timeoutMs?: number } = {}): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase();
+  const isMutation = !IDEMPOTENT_METHODS.has(method);
+  const csrfHeaders: Record<string, string> =
+    isMutation && csrfToken ? { 'X-CSRF-Token': csrfToken } : {};
   // Retries only for idempotent methods: a timed-out POST may already have
   // executed server-side, and retrying it could double-submit (see
   // fetchWithRetry). Every attempt is bounded; a cold backend surfaces fast.
@@ -47,11 +62,12 @@ async function requestJson<T>(path: string, init: RequestInit = {}, opts: { time
     {
       credentials: 'include',
       ...init,
-      headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+      headers: { 'Content-Type': 'application/json', ...csrfHeaders, ...(init.headers ?? {}) },
     },
     fetch,
-    { retry: IDEMPOTENT_METHODS.has(method), timeoutMs: opts.timeoutMs },
+    { retry: !isMutation, timeoutMs: opts.timeoutMs },
   );
+  captureCsrfHeader(res);
   if (!res.ok) throw await toApiError(res);
   const text = await res.text();
   if (!text.trim()) {
@@ -64,7 +80,17 @@ async function requestJson<T>(path: string, init: RequestInit = {}, opts: { time
     throw new ApiError(res.status, 'misconfigured', SPA_FALLBACK_MESSAGE, false);
   }
   try {
-    return JSON.parse(text) as T;
+    const parsed = JSON.parse(text) as T;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      'csrf_token' in parsed &&
+      typeof (parsed as { csrf_token?: unknown }).csrf_token === 'string' &&
+      (parsed as { csrf_token: string }).csrf_token.trim()
+    ) {
+      csrfToken = (parsed as { csrf_token: string }).csrf_token.trim();
+    }
+    return parsed;
   } catch {
     throw new ApiError(res.status, 'malformed', 'Server returned malformed JSON.', false);
   }
@@ -108,7 +134,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ username, email, password }),
     }),
-  logout: () => requestJson<unknown>(authPaths.logout(), { method: 'POST' }),
+  logout: async () => {
+    const out = await requestJson<unknown>(authPaths.logout(), { method: 'POST' });
+    csrfToken = null;
+    return out;
+  },
   me: () =>
     withTimeout(
       (signal) => requestJson<AuthMeResponse>(authPaths.me(), { signal }),

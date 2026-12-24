@@ -37,7 +37,7 @@ pub async fn download_artifact(
         .unwrap_or("artifact.bin")
         .replace(['"', '\r', '\n', ';'], "");
 
-    Ok(axum::response::Response::builder()
+    axum::response::Response::builder()
         .status(200)
         .header(
             "Content-Type",
@@ -52,7 +52,7 @@ pub async fn download_artifact(
         .header("Content-Security-Policy", "sandbox; default-src 'none'")
         .header("X-Content-Type-Options", "nosniff")
         .body(axum::body::Body::from(data))
-        .unwrap())
+        .map_err(|e| AppError::Internal(format!("failed building artifact response: {e}")))
 }
 
 pub async fn set_legal_hold(

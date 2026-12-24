@@ -128,7 +128,6 @@ pub async fn health_deep(State(state): State<Arc<crate::AppState>>) -> impl Into
             // anyone starts a scan.
             "docker": docker,
             "scanner": scanner_block,
-            "version": env!("CARGO_PKG_VERSION")
         })),
     )
 }
@@ -166,10 +165,15 @@ pub async fn health_live() -> &'static str {
     "live"
 }
 
+pub async fn healthz() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
 pub fn router() -> axum::Router<Arc<crate::AppState>> {
     use axum::routing::get;
     axum::Router::new()
         .route("/health", get(health_check))
+        .route("/healthz", get(healthz))
         .route("/api/v1/health", get(health_check))
         .route("/api/v1/health/deep", get(health_deep))
         .route("/api/v1/health/ready", get(health_ready))

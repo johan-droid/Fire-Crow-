@@ -160,12 +160,31 @@ fn cmd_fix(args: &[String]) -> ExitCode {
 
 fn git_changed_files(root: &Path, diff_base: &str) -> Result<BTreeSet<String>, String> {
     let range = format!("{diff_base}...HEAD");
+    let scratch = std::env::temp_dir().join(format!("firecrow-git-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&scratch);
     let out = Command::new("git")
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", &scratch)
+        .env("TMPDIR", &scratch)
+        .env("LC_ALL", "C.UTF-8")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "submodule.recurse=false",
+        ])
         .arg("-C")
         .arg(root)
         .args(["diff", "--name-only", &range])
-        .output()
-        .map_err(|e| format!("failed invoking git diff: {e}"))?;
+        .output();
+    let _ = std::fs::remove_dir_all(&scratch);
+    let out = out.map_err(|e| format!("failed invoking git diff: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "git diff --name-only {range} failed: {}",

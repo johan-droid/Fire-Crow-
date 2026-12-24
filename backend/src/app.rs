@@ -85,7 +85,11 @@ pub fn api_router() -> Router<Arc<AppState>> {
         // normalisation layer, which is a global routing behaviour change and so
         // does not belong in the schema-reconciliation phase.
         .nest("/tenant", crate::api::routes_tenant::router())
-        .nest("/verify", crate::api::routes_verify::router())
+        .nest(
+            "/verify",
+            crate::api::routes_verify::router()
+                .layer(crate::middleware::rate_limit::rate_limiter("10/minute")),
+        )
         .nest("/dashboard", crate::api::routes_dashboard::router())
         .nest("/sse", crate::api::routes_sse::router())
         // GitHub App webhooks: HMAC-verified, so no user session is required

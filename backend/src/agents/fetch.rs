@@ -17,6 +17,8 @@ use std::path::{Component, Path, PathBuf};
 
 /// Ceiling on the compressed download.
 pub const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+/// Free-tier default ceiling on a single repository tarball download (50 MB).
+pub const FREE_TIER_MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
 /// Ceiling on total uncompressed bytes extracted.
 pub const MAX_TOTAL_BYTES: u64 = 150 * 1024 * 1024;
 /// Ceiling on a single file's size.
@@ -78,8 +80,9 @@ pub fn github_api_base() -> String {
             let scheme = parsed.scheme();
             let host = parsed.host_str().unwrap_or_default();
             let is_prod = std::env::var("APP_ENV")
-                .map(|e| e == "production")
-                .unwrap_or(false);
+                .map(|e| e.eq_ignore_ascii_case("production"))
+                .unwrap_or(false)
+                || std::env::var("RENDER").is_ok();
             if is_prod && scheme != "https" && host != "localhost" && host != "127.0.0.1" {
                 tracing::warn!(url = %val, "GITHUB_API_BASE_URL must use https:// in production; falling back to https://api.github.com");
                 return "https://api.github.com".to_string();
@@ -257,7 +260,7 @@ pub async fn fetch_repo_with_cancel(
         ));
     }
 
-    let bytes = read_bounded(resp, MAX_DOWNLOAD_BYTES, cancel).await?;
+    let bytes = read_bounded(resp, FREE_TIER_MAX_DOWNLOAD_BYTES, cancel).await?;
     if cancel() {
         return Err(AppError::Cancelled("fetch cancelled before extract".into()));
     }

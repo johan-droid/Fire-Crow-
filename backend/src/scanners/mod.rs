@@ -87,6 +87,23 @@ pub fn semgrep_ruleset_host_dir() -> std::path::PathBuf {
     // CARGO_MANIFEST_DIR is `<backend>/`, and the ruleset sits beside `src/`.
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scanners/semgrep")
 }
+/// Effective per-scanner wall-clock timeout: honors `SCANNER_TIMEOUT_SECS` if set,
+/// and caps at 60s on Render Free unless explicitly overridden.
+pub fn effective_scanner_timeout(default_secs: u64) -> u64 {
+    if let Ok(raw) = std::env::var("SCANNER_TIMEOUT_SECS") {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            if parsed > 0 {
+                return parsed.min(default_secs);
+            }
+        }
+    }
+    if std::env::var("RENDER").is_ok() {
+        default_secs.min(60)
+    } else {
+        default_secs
+    }
+}
+
 /// Wall-clock ceiling for a scan.
 pub const SCAN_TIMEOUT_SECS: u64 = 300;
 /// Scanner name recorded on every finding.
@@ -260,7 +277,7 @@ impl Scanner {
             ],
             parser: GITLEAKS_PARSER,
             network: NetworkMode::None,
-            timeout_secs: SCAN_TIMEOUT_SECS,
+            timeout_secs: effective_scanner_timeout(SCAN_TIMEOUT_SECS),
             resource_limits: ResourceLimits::default(),
             extra_tmpfs: Vec::new(),
             env: Vec::new(),
@@ -326,7 +343,7 @@ impl Scanner {
             // the filtering-proxy sidecar is the sole path out. The proxy env
             // below is then addressing, not the boundary.
             network: NetworkMode::Filtered,
-            timeout_secs: OSV_TIMEOUT_SECS,
+            timeout_secs: effective_scanner_timeout(OSV_TIMEOUT_SECS),
             resource_limits: ResourceLimits::default(),
             extra_tmpfs: Vec::new(),
             env: match proxy {
@@ -381,7 +398,7 @@ impl Scanner {
             // SAST reads the whole source tree, so it must not be able to send
             // any of it anywhere.
             network: NetworkMode::None,
-            timeout_secs: SEMGREP_TIMEOUT_SECS,
+            timeout_secs: effective_scanner_timeout(SEMGREP_TIMEOUT_SECS),
             // Semgrep parses whole files and is the heaviest of the three
             // scanners, so it gets more room than the others — still bounded.
             resource_limits: ResourceLimits {

@@ -13,8 +13,45 @@ use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use walkdir::WalkDir;
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary scratch directory removed on every exit path (including panic).
+struct ScopedScratchDir(PathBuf);
+
+impl ScopedScratchDir {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Apply a strict cleared-environment allowlist to any scanner subprocess so
+/// parent credentials (`DATABASE_URL`, API keys, signing keys) never leak.
+fn apply_safe_subprocess_env(cmd: &mut Command, scratch: &Path) {
+    let safe_path = "/usr/local/bin:/usr/bin:/bin";
+    cmd.env_clear()
+        .env("PATH", safe_path)
+        .env("HOME", scratch)
+        .env("TMPDIR", scratch)
+        .env("LC_ALL", "C.UTF-8")
+        .env("GIT_TERMINAL_PROMPT", "0");
+}
 
 pub struct ScannerOutput {
     pub summary: ScannerRunSummary,
@@ -327,10 +364,21 @@ impl ScannerAdapter for GitleaksScanner {
                 findings: Vec::new(),
             };
         };
-        let report_path =
-            std::env::temp_dir().join(format!("firecrow-gl-{}.json", std::process::id()));
-        let out = Command::new(bin)
-            .env_clear()
+        let Ok(scratch) = ScopedScratchDir::new("firecrow-gl") else {
+            return ScannerOutput {
+                summary: ScannerRunSummary {
+                    scanner: "gitleaks".into(),
+                    status: ScannerStatus::Failed,
+                    finding_count: 0,
+                    detail: Some("failed creating isolated gitleaks scratch dir".into()),
+                },
+                findings: Vec::new(),
+            };
+        };
+        let report_path = scratch.path().join("gitleaks.json");
+        let mut cmd = Command::new(bin);
+        apply_safe_subprocess_env(&mut cmd, scratch.path());
+        let out = cmd
             .args([
                 "detect",
                 "--no-git",
@@ -346,7 +394,6 @@ impl ScannerAdapter for GitleaksScanner {
             ])
             .output();
         let raw = std::fs::read_to_string(&report_path).unwrap_or_default();
-        let _ = std::fs::remove_file(&report_path);
 
         let Ok(out) = out else {
             return ScannerOutput {
@@ -472,7 +519,20 @@ impl ScannerAdapter for OsvScanner {
             };
         };
 
-        let out = Command::new(bin)
+        let Ok(scratch) = ScopedScratchDir::new("firecrow-osv") else {
+            return ScannerOutput {
+                summary: ScannerRunSummary {
+                    scanner: "osv".into(),
+                    status: ScannerStatus::Failed,
+                    finding_count: 0,
+                    detail: Some("failed creating isolated osv scratch dir".into()),
+                },
+                findings: Vec::new(),
+            };
+        };
+        let mut cmd = Command::new(bin);
+        apply_safe_subprocess_env(&mut cmd, scratch.path());
+        let out = cmd
             .args([
                 "scan",
                 "source",
@@ -619,18 +679,33 @@ impl ScannerAdapter for SemgrepScanner {
 
         let rules_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../backend/scanners/semgrep/firecrow-sast.yml");
-        let config_arg = if rules_path.is_file() {
-            rules_path.to_string_lossy().into_owned()
-        } else {
-            "auto".to_string()
-        };
+        if !rules_path.is_file() {
+            return ScannerOutput {
+                summary: ScannerRunSummary {
+                    scanner: "semgrep".into(),
+                    status: ScannerStatus::Unavailable,
+                    finding_count: 0,
+                    detail: Some("pinned local semgrep ruleset not found (refusing remote auto config)".into()),
+                },
+                findings: Vec::new(),
+            };
+        }
+        let config_arg = rules_path.to_string_lossy().into_owned();
 
-        let scratch = std::env::temp_dir().join(format!("firecrow-sg-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&scratch);
-        let out = Command::new(bin)
-            .env_clear()
-            .env("HOME", &scratch)
-            .env("TMPDIR", &scratch)
+        let Ok(scratch) = ScopedScratchDir::new("firecrow-sg") else {
+            return ScannerOutput {
+                summary: ScannerRunSummary {
+                    scanner: "semgrep".into(),
+                    status: ScannerStatus::Failed,
+                    finding_count: 0,
+                    detail: Some("failed creating isolated semgrep scratch dir".into()),
+                },
+                findings: Vec::new(),
+            };
+        };
+        let mut cmd = Command::new(bin);
+        apply_safe_subprocess_env(&mut cmd, scratch.path());
+        let out = cmd
             .args([
                 "scan",
                 "--config",
@@ -638,10 +713,11 @@ impl ScannerAdapter for SemgrepScanner {
                 "--json",
                 "--quiet",
                 "--no-git-ignore",
+                "--disable-version-check",
+                "--metrics=off",
                 &root.to_string_lossy(),
             ])
             .output();
-        let _ = std::fs::remove_dir_all(&scratch);
 
         let Ok(out) = out else {
             return ScannerOutput {
@@ -762,5 +838,31 @@ impl ScannerAdapter for SemgrepScanner {
             },
             findings,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_subprocess_env_clears_secrets_and_sets_allowlist() {
+        let scratch = ScopedScratchDir::new("firecrow-env-test").expect("scratch");
+        let scratch_path = scratch.path().to_path_buf();
+        let mut cmd = Command::new("sh");
+        apply_safe_subprocess_env(&mut cmd, &scratch_path);
+        let envs: BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LC_ALL").and_then(|v| v.as_deref()), Some("C.UTF-8"));
+        assert_eq!(envs.get("GIT_TERMINAL_PROMPT").and_then(|v| v.as_deref()), Some("0"));
+        assert!(envs.contains_key("PATH"));
+        assert!(envs.contains_key("HOME"));
+        assert!(envs.contains_key("TMPDIR"));
+        assert!(!envs.contains_key("DATABASE_URL"));
+        assert!(!envs.contains_key("SECRET_KEY"));
+        drop(scratch);
+        assert!(!scratch_path.exists(), "RAII scratch dir must be deleted on drop");
     }
 }

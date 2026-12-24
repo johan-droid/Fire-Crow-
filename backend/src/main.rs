@@ -151,7 +151,9 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
 
     let worker_pool = WorkerPool::new(state.pool().clone(), settings.clone());
-    worker_pool.start(2).await;
+    worker_pool
+        .start(settings.max_concurrent_scans.max(1))
+        .await;
 
     axum::serve(
         listener,

@@ -137,13 +137,15 @@ pub async fn github_callback(
             .build(),
     );
 
-    let frontend_base = redirect_origin.unwrap_or_else(|| {
-        state
-            .settings()
-            .frontend_url
-            .trim_end_matches('/')
-            .to_string()
-    });
+    let frontend_base = redirect_origin
+        .filter(|o| is_allowed_origin(o, &state))
+        .unwrap_or_else(|| {
+            state
+                .settings()
+                .frontend_url
+                .trim_end_matches('/')
+                .to_string()
+        });
     let error_redirect = |msg: &str| {
         error!("GitHub OAuth error: {}", msg);
         let url = format!("{}/?oauth_error={}", frontend_base, urlencoding(msg));
@@ -154,7 +156,7 @@ pub async fn github_callback(
         Some(s) => s,
         None => return (jar, error_redirect("Missing OAuth state cookie")),
     };
-    if query.state != stored_state {
+    if !crate::services::csrf::constant_time_eq(query.state.as_bytes(), stored_state.as_bytes()) {
         return (jar, error_redirect("Invalid OAuth state"));
     }
     let jar = jar.remove(Cookie::build(("oauth_state", "")).path("/").build());
@@ -265,7 +267,10 @@ pub async fn github_callback(
         Ok(u) => u,
         Err(e) => {
             error!("DB error looking up github_id: {}", e);
-            return (jar, error_redirect(&format!("Database error: {e}")));
+            return (
+                jar,
+                error_redirect("Authentication service error. Please try again."),
+            );
         }
     };
 
@@ -283,10 +288,11 @@ pub async fn github_callback(
         let encrypted = match state.crypto().encrypt_secret(&token_data.access_token) {
             Ok(e) => e,
             Err(e) => {
+                error!("OAuth token encryption failed: {}", e);
                 return (
                     jar,
-                    error_redirect(&format!("Token encryption failed: {e}")),
-                )
+                    error_redirect("Authentication failed while securing session."),
+                );
             }
         };
         if let Err(e) =
@@ -323,10 +329,11 @@ pub async fn github_callback(
         let encrypted = match state.crypto().encrypt_secret(&token_data.access_token) {
             Ok(e) => e,
             Err(e) => {
+                error!("OAuth token encryption failed: {}", e);
                 return (
                     jar,
-                    error_redirect(&format!("Token encryption failed: {e}")),
-                )
+                    error_redirect("Authentication failed while securing session."),
+                );
             }
         };
         match sqlx::query(

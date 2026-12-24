@@ -241,6 +241,15 @@ impl EmailService {
         if settings.smtp_host.trim().is_empty() || sender.is_empty() {
             return None;
         }
+        // Render Free blocks outbound SMTP ports (25, 465, 587). Refuse direct
+        // SMTP there so deliveries fail cleanly instead of hanging to timeout.
+        if !Self::smtp_allowed_on_host(std::env::var("RENDER").is_ok()) {
+            tracing::warn!(
+                "Direct SMTP delivery is disabled on Render (outbound ports 25/465/587 are blocked). \
+                 Configure RESEND_API_KEY + RESEND_FROM_EMAIL for HTTPS email delivery."
+            );
+            return None;
+        }
         Some(Self {
             from_address: settings.sender_email.clone(),
             timeout: Duration::from_secs(30),
@@ -253,6 +262,10 @@ impl EmailService {
                 plaintext: false,
             },
         })
+    }
+
+    pub(crate) fn smtp_allowed_on_host(on_render: bool) -> bool {
+        !on_render
     }
 
     fn smtp_transport(
@@ -501,5 +514,16 @@ impl EmailService {
             Some(&idempotency_key),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EmailService;
+
+    #[test]
+    fn smtp_is_disabled_on_render() {
+        assert!(!EmailService::smtp_allowed_on_host(true));
+        assert!(EmailService::smtp_allowed_on_host(false));
     }
 }

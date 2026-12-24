@@ -66,6 +66,7 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "access_token",
     "refresh_token",
     "code",
+    "state",
     "password",
     "secret",
     // Exact match, so "secret" does not cover this: an OAuth client secret in
@@ -289,6 +290,17 @@ mod tests {
 
     /// P2-D (ZT-13-19): a non-JSON body must not be able to forge log lines
     /// by carrying CR/LF (or other control characters) into the audit log.
+    #[test]
+    fn redact_uri_for_log_redacts_oauth_state_and_code() {
+        let uri = "/api/v1/auth/github/callback?code=secret123&state=nonce456&ok=1";
+        let redacted = super::redact_uri_for_log(uri);
+        assert!(!redacted.contains("secret123"), "{redacted}");
+        assert!(!redacted.contains("nonce456"), "{redacted}");
+        assert!(redacted.contains("code=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("state=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("ok=1"), "{redacted}");
+    }
+
     #[test]
     fn safe_payload_snippet_strips_control_chars_from_text() {
         let out = safe_payload_snippet(b"a\r\nFAKE [HTTP REQ] injected", 800);

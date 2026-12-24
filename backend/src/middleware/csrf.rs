@@ -29,36 +29,56 @@
 //! check to hold.
 
 use axum::extract::{Request, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use std::sync::Arc;
 
-/// Whether the request carries the auth session cookies (access or refresh).
-///
-/// Matches on `name=` boundaries so the access cookie name is never confused
-/// with the `{access}_refresh` cookie or an unrelated cookie that merely
-/// shares a prefix.
-fn carries_auth_cookies(headers: &HeaderMap, cookie_name: &str) -> bool {
+/// Explicit non-cookie webhook endpoints authenticated by HMAC-SHA256 over the
+/// raw body (never by session cookies).
+const HMAC_WEBHOOK_PATHS: &[&str] = &[
+    "/api/v1/github/webhook",
+    "/api/v1/auth/webhooks/resend",
+];
+
+/// Extract values of auth session cookies (access, `{access}_refresh`, legacy `refresh_token`).
+fn extract_auth_cookie_values<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Vec<&'a str> {
     let Some(cookie_header) = headers
         .get(axum::http::header::COOKIE)
         .and_then(|v| v.to_str().ok())
     else {
-        return false;
+        return Vec::new();
     };
     let access = format!("{cookie_name}=");
     let refresh = format!("{cookie_name}_refresh=");
-    // P2-A (ZT-03-15): the refresh endpoint also accepts a legacy cookie
-    // literally named `refresh_token` (routes_auth::refresh_token reads
-    // `jar.get("refresh_token")`), so it must count as an auth cookie here
-    // too — otherwise a mutation carrying only the legacy cookie passes the
-    // no-Origin gate. The trailing `=` gives the same boundary safety as the
-    // derived names: `refresh_token=` cannot match a cookie that merely
-    // shares the prefix.
     let legacy_refresh = "refresh_token=";
-    cookie_header.split(';').any(|pair| {
+    let mut values = Vec::new();
+    for pair in cookie_header.split(';') {
         let pair = pair.trim();
-        pair.starts_with(&access) || pair.starts_with(&refresh) || pair.starts_with(legacy_refresh)
+        if let Some(val) = pair
+            .strip_prefix(&access)
+            .or_else(|| pair.strip_prefix(&refresh))
+            .or_else(|| pair.strip_prefix(legacy_refresh))
+        {
+            if !val.is_empty() {
+                values.push(val);
+            }
+        }
+    }
+    values
+}
+
+/// Parse the origin (`scheme://host[:port]`) from a `Referer` header URL.
+fn referer_origin(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(axum::http::header::REFERER)
+        .and_then(|v| v.to_str().ok())?;
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?;
+    let base = format!("{}://{}", parsed.scheme(), host);
+    Some(match parsed.port() {
+        Some(port) => format!("{base}:{port}"),
+        None => base,
     })
 }
 
@@ -68,28 +88,69 @@ pub async fn csrf_middleware(
     next: Next,
 ) -> Result<Response, axum::http::StatusCode> {
     let method = req.method().clone();
+    let settings = state.settings();
+    let auth_cookies: Vec<String> =
+        extract_auth_cookie_values(req.headers(), &settings.auth_cookie_name)
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+
     if method == axum::http::Method::GET
         || method == axum::http::Method::HEAD
         || method == axum::http::Method::OPTIONS
     {
+        let mut resp = next.run(req).await;
+        // Emit the session-bound CSRF token header so cross-origin SPAs can
+        // keep it in memory without reading third-party cookies.
+        if let Some(first) = auth_cookies.first() {
+            let token = crate::services::csrf::derive_csrf_token(&settings.secret_key, first);
+            if let Ok(val) = HeaderValue::from_str(&token) {
+                resp.headers_mut().insert("x-csrf-token", val);
+            }
+        }
+        return Ok(resp);
+    }
+
+    let path = req.uri().path();
+    if auth_cookies.is_empty() && HMAC_WEBHOOK_PATHS.contains(&path) {
         return Ok(next.run(req).await);
     }
 
-    if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
-        let origin = origin.trim_end_matches('/').to_string();
-        let allowed = state.settings().cors_origins();
+    // (a) Strict exact-allowlist check on Origin, or Referer origin fallback.
+    let origin_candidate = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .or_else(|| referer_origin(req.headers()));
+
+    if let Some(origin) = origin_candidate {
+        let allowed = settings.cors_origins();
         if !allowed.contains(&origin) {
             return Err(axum::http::StatusCode::FORBIDDEN);
         }
-        return Ok(next.run(req).await);
+    } else if !auth_cookies.is_empty() {
+        // No Origin/Referer header on a cookie-authenticated mutation.
+        return Err(axum::http::StatusCode::FORBIDDEN);
     }
 
-    // No Origin header. Browsers always send Origin on cross-site requests
-    // and on same-origin state-changing methods, so a cookie-authenticated
-    // mutation without one is not a browser — refuse it. Cookie-less callers
-    // (bearer tokens, health probes, server-to-server) are unaffected.
-    if carries_auth_cookies(req.headers(), &state.settings().auth_cookie_name) {
-        return Err(axum::http::StatusCode::FORBIDDEN);
+    // (b) When running with SameSite=None cookies, ALSO enforce a constant-time
+    // session-bound X-CSRF-Token header on every cookie-authenticated mutation.
+    let samesite_none = settings.auth_cookie_samesite.eq_ignore_ascii_case("none");
+    if samesite_none && !auth_cookies.is_empty() {
+        let candidate = req
+            .headers()
+            .get("x-csrf-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let refs: Vec<&str> = auth_cookies.iter().map(String::as_str).collect();
+        if !crate::services::csrf::verify_csrf_token_against_cookies(
+            &settings.secret_key,
+            &refs,
+            candidate,
+        ) {
+            return Err(axum::http::StatusCode::FORBIDDEN);
+        }
     }
 
     Ok(next.run(req).await)

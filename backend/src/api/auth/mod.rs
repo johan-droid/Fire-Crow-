@@ -1,5 +1,6 @@
 use crate::error::{AppError, Result};
 use axum::{
+    extract::State,
     routing::{get, post},
     Json, Router,
 };
@@ -51,6 +52,7 @@ pub fn router() -> Router<Arc<crate::AppState>> {
         .route("/me", get(get_me))
         .route("/session", get(get_session))
         .route("/activities", get(get_activities))
+        .route("/csrf", get(get_csrf_token))
         .layer(crate::middleware::rate_limit::rate_limiter("30/minute"));
 
     credential_routes.merge(session_read_routes)
@@ -69,6 +71,18 @@ pub(crate) fn resolve_lockout_keys(
         None
     };
     (account_key, ip_key)
+}
+
+pub async fn get_csrf_token(
+    State(state): State<Arc<crate::AppState>>,
+    jar: CookieJar,
+) -> Json<serde_json::Value> {
+    let cookie_name = &state.settings().auth_cookie_name;
+    let token = jar
+        .get(cookie_name)
+        .or_else(|| jar.get(&format!("{cookie_name}_refresh")))
+        .map(|c| crate::services::csrf::derive_csrf_token(&state.settings().secret_key, c.value()));
+    Json(serde_json::json!({ "csrf_token": token }))
 }
 
 pub(crate) fn session_response(
@@ -102,6 +116,8 @@ pub(crate) fn session_response(
     let cookie_name = state.settings().auth_cookie_name.clone();
     let samesite = get_cookie_samesite(state);
     let is_secure = is_cookie_secure(state, samesite);
+    let csrf_token =
+        crate::services::csrf::derive_csrf_token(&state.settings().secret_key, &access_token_str);
     let access_cookie = Cookie::build((cookie_name.clone(), access_token_str))
         .path("/")
         .http_only(true)
@@ -121,7 +137,8 @@ pub(crate) fn session_response(
             "token_type": "bearer",
             "username": username,
             "user_id": user_id,
-            "email": email
+            "email": email,
+            "csrf_token": csrf_token
         })),
     ))
 }

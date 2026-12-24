@@ -278,9 +278,10 @@ async fn handle_revision_event(
         None => (None, None),
     };
 
-    let job_id = crate::api::routes_audit::create_audit_job_attributed(
+    let job_id = crate::api::routes_audit::create_audit_job_with_quota(
         state.pool(),
         state.settings().max_active_jobs_per_user.max(1) as i64,
+        state.settings().max_scans_per_hour_per_user.max(1),
         &installer,
         None,
         &format!(

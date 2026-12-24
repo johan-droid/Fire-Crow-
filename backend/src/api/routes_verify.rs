@@ -96,6 +96,7 @@ pub async fn check_turnstile(
 
 pub async fn cloudflare_status(
     State(state): State<Arc<crate::AppState>>,
+    _user: crate::middleware::auth::AuthenticatedUser,
     Extension(cf_info): Extension<CloudflareInfo>,
 ) -> Result<Json<serde_json::Value>> {
     Ok(Json(serde_json::json!({

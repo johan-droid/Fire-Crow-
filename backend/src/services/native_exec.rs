@@ -200,21 +200,22 @@ fn native_argv(
 /// The ambient environment is cleared by the caller; only these declared values
 /// are set. `bin` is unused but kept for symmetry/future absolute-path needs.
 fn native_env(scanner: &Scanner, scratch: &Path) -> Vec<(String, String)> {
-    match scanner.parser {
+    let s = scratch.to_string_lossy().to_string();
+    let mut env = vec![
+        ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+        ("HOME".into(), s.clone()),
+        ("TMPDIR".into(), s),
+        ("LC_ALL".into(), "C.UTF-8".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+    ];
+    if scanner.parser == OSV_PARSER {
         // osv-scanner: pass through the operator-validated filtering-proxy
         // variables already attached to the descriptor (never repository-
         // controlled). `NO_PROXY` is deliberately absent, matching the
         // container path so every destination goes through the proxy.
-        OSV_PARSER => scanner.env.clone(),
-        // semgrep: a writable HOME/TMPDIR inside the scratch dir (it wants
-        // somewhere to write caches); the scratch dir dies with the run.
-        SEMGREP_PARSER => {
-            let s = scratch.to_string_lossy().to_string();
-            vec![("HOME".into(), s.clone()), ("TMPDIR".into(), s)]
-        }
-        // gitleaks: offline, needs no environment.
-        _ => Vec::new(),
+        env.extend(scanner.env.clone());
     }
+    env
 }
 
 /// Per-process resource ceilings applied between fork and exec.
@@ -582,5 +583,18 @@ mod tests {
         std::env::set_var("GITLEAKS_BIN", "/nonexistent/gitleaks-binary");
         assert!(!scanner_available("gitleaks"));
         std::env::remove_var("GITLEAKS_BIN");
+    }
+
+    #[test]
+    fn native_env_sets_strict_safe_allowlist() {
+        let scanner = Scanner::gitleaks();
+        let scratch = PathBuf::from("/tmp/firecrow-test-scratch");
+        let env = native_env(&scanner, &scratch);
+        assert!(env.iter().any(|(k, v)| k == "PATH" && !v.is_empty()));
+        assert!(env.iter().any(|(k, v)| k == "HOME" && v == "/tmp/firecrow-test-scratch"));
+        assert!(env.iter().any(|(k, v)| k == "TMPDIR" && v == "/tmp/firecrow-test-scratch"));
+        assert!(env.iter().any(|(k, v)| k == "LC_ALL" && v == "C.UTF-8"));
+        assert!(env.iter().any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v == "0"));
+        assert!(!env.iter().any(|(k, _)| k == "DATABASE_URL" || k == "SECRET_KEY"));
     }
 }
