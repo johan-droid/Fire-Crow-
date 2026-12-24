@@ -1,7 +1,7 @@
 services:
   - type: web
     name: firecrow-backend
-    env: docker
+    runtime: docker
     dockerfilePath: backend/Dockerfile
     dockerContext: .
     region: oregon
@@ -20,66 +20,38 @@ services:
         fromDatabase:
           name: firecrow-db
           property: connectionString
+      # Keep the SQLx pool modest for Render's free Postgres plan.
+      - key: DATABASE_POOL_SIZE
+        value: "10"
+      # Render generates a distinct base64 256-bit value for each of these.
       - key: SECRET_KEY
         generateValue: true
       - key: ENCRYPTION_KEY
         generateValue: true
+      # Exact frontend origins (scheme + host, no wildcard). Set both to the
+      # Vercel production origin; add comma-separated preview origins to
+      # CORS_ORIGINS if needed.
       - key: FRONTEND_URL
         sync: false
       - key: CORS_ORIGINS
         sync: false
-      # F1: Render's ingress proxy addresses are not confirmed here (that
-      # would require probing the live deployment, which is out of scope).
-      # Leave unset/empty: requests are then keyed by TCP peer — coarse (one
-      # shared bucket) but never spoofable. Once Render's proxy CIDRs are
-      # confirmed from authoritative docs, set them here to restore
-      # per-client rate limiting. Malformed values refuse to start.
-      - key: TRUSTED_PROXY_CIDRS
-        sync: false
-      # Cross-origin authentication (FC-DEP-01): when frontend is on Vercel (*.vercel.app)
-      # and backend is on Render (*.onrender.com), browsers require SameSite=none with Secure=true
-      # for credentials: 'include' session cookies to be transmitted across origins.
+      # Cross-origin authentication between *.vercel.app and *.onrender.com.
       - key: AUTH_COOKIE_SAMESITE
         value: "none"
       - key: AUTH_COOKIE_SECURE
         value: "true"
-      # GitHub OAuth login (`/api/v1/auth/github`). The OAuth App callback URL
-      # must be https://<render-service-host>/api/v1/auth/github/callback.
+      # GitHub OAuth login (`/api/v1/auth/github`). Register this callback URL
+      # in the GitHub OAuth App:
+      # https://<render-service-host>/api/v1/auth/github/callback
       - key: GITHUB_CLIENT_ID
         sync: false
       - key: GITHUB_CLIENT_SECRET
         sync: false
-      # Scanner execution backend. "container" (default) runs pinned scanner
-      # images through a Docker daemon; "native" runs the pinned scanner
-      # binaries directly as hardened subprocesses and needs NO daemon — this is
-      # the path for Render free tier, which has no Docker-in-Docker. Native
-      # mode is opt-in and reports reduced (process-level) isolation; see
-      # docs/deployment/native-scanning.md. Leave unset for container mode.
+      # Render Free has no Docker daemon. Keep the fail-closed container mode;
+      # native mode is refused when RENDER is set. API and auth routes work,
+      # but real scanner execution is unavailable on this plan.
       - key: SCANNER_EXECUTION_MODE
-        sync: false
-      # Scanner execution, CONTAINER MODE ONLY (FC-DEP-04): points the Axum
-      # backend to a Docker daemon / proxy, e.g. tcp://<host>:2375 (remote
-      # Docker engine, cloud VPS, or tunnel). Ignored in native mode.
-      - key: DOCKER_HOST
-        sync: false
-      # Native-mode scanner binary locations (optional). When unset, each
-      # scanner is looked up on PATH. Set these only if the binaries live
-      # somewhere non-standard; a configured-but-missing path fails that
-      # scanner closed (reported unavailable), never silently substituted.
-      - key: GITLEAKS_BIN
-        sync: false
-      - key: OSV_SCANNER_BIN
-        sync: false
-      - key: SEMGREP_BIN
-        sync: false
-      # AI Executive narrative generation
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: GEMINI_MODEL
-        value: "gemini-1.5-flash"
-      # Optional Redis cache & rate limiting
-      - key: REDIS_URL
-        sync: false
+        value: "container"
 
 databases:
   - name: firecrow-db
@@ -87,3 +59,4 @@ databases:
     user: firecrow
     plan: free
     region: oregon
+    postgresMajorVersion: "16"

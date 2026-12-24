@@ -68,22 +68,45 @@ Deploying via Render Blueprint (`render.yaml`) automatically provisions both the
    - **firecrow-backend**: Docker Web Service running on Render Free Tier.
 
 ### Step 2: Configure Environment Variables in Render Dashboard
-Review and complete the environment variables in the Render Dashboard under **firecrow-backend ➔ Environment**:
+During Blueprint creation, Render prompts for every `sync: false` variable below
+and generates the two encryption secrets automatically. Everything in `render.yaml`
+is already wired; the only values you must provide are the Vercel origin and the
+GitHub OAuth credentials.
 
 | Variable | Value | Purpose |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | *(Auto-wired from `firecrow-db`)* | Connection to PostgreSQL |
-| `SECRET_KEY` | *(Auto-generated 48 bytes)* | HMAC signing key for JWTs and session cookies |
-| `ENCRYPTION_KEY` | *(Auto-generated 48 bytes)* | AES-256-GCM encryption key for stored secrets |
-| `FRONTEND_URL` | `https://your-firecrow-app.vercel.app` | URL of your deployed Vercel frontend |
-| `CORS_ORIGINS` | `https://your-firecrow-app.vercel.app` | Whitelisted cross-origin origin |
-| `AUTH_COOKIE_SAMESITE` | `none` | **Critical for Cross-Origin Auth**: Allows browsers to send session cookies between Vercel and Render |
-| `AUTH_COOKIE_SECURE` | `true` | Mandated by modern browsers when `SameSite=none` is used |
-| `GITHUB_CLIENT_ID` | `Iv1...` | GitHub OAuth App client ID used by `/api/v1/auth/github` |
-| `GITHUB_CLIENT_SECRET` | `...` | GitHub OAuth App client secret; callback URL is `https://<render-service-host>/api/v1/auth/github/callback` |
-| `DOCKER_HOST` | `tcp://<proxy-mesh-hostname>:2375` | Endpoint of the least-privilege Docker socket proxy, reachable **only** over an authenticated private network (Tailscale/WireGuard mesh) — never a public IP |
-| `GEMINI_API_KEY` | `AIzaSy...` | Google Gemini API key for automated executive narrative reports |
-| `GEMINI_MODEL` | `gemini-1.5-flash` | Optimized model for fast, deterministic security summaries |
+| `HOST` | `0.0.0.0` | Bind all interfaces so Render can reach the app |
+| `DATABASE_URL` | *(Auto-wired from `firecrow-db`)* | PostgreSQL connection string |
+| `DATABASE_POOL_SIZE` | `10` | Small SQLx pool suitable for Render Free Postgres |
+| `SECRET_KEY` | *(Auto-generated 256-bit base64)* | HMAC signing key for JWTs and session cookies |
+| `ENCRYPTION_KEY` | *(Auto-generated 256-bit base64)* | AES-256-GCM key for stored secrets; must differ from `SECRET_KEY` |
+| `FRONTEND_URL` | `https://your-project.vercel.app` | Exact Vercel production origin for CORS and links |
+| `CORS_ORIGINS` | `https://your-project.vercel.app` | Same origin; add comma-separated Vercel preview origins if needed |
+| `AUTH_COOKIE_SAMESITE` | `none` | Required for cross-origin cookies between Vercel and Render |
+| `AUTH_COOKIE_SECURE` | `true` | Required by browsers when `SameSite=none` |
+| `GITHUB_CLIENT_ID` | `Ov23...` / `Iv1...` | GitHub OAuth App client ID for `/api/v1/auth/github` |
+| `GITHUB_CLIENT_SECRET` | *(GitHub OAuth App secret)* | GitHub OAuth App client secret |
+| `SCANNER_EXECUTION_MODE` | `container` | Fail-closed default; Render Free has no Docker daemon |
+
+Do **not** set `PORT`: Render injects it and the backend reads it automatically.
+`RENDER_EXTERNAL_URL` is also injected by Render and automatically used for the
+OAuth callback base URL (`BACKEND_BASE_URL` is not required unless you attach a
+custom domain).
+
+### Step 3: Create the GitHub OAuth App
+In GitHub **Settings → Developer settings → OAuth Apps**, create an OAuth App with:
+
+- **Homepage URL**: `https://your-project.vercel.app`
+- **Authorization callback URL**:
+  `https://firecrow-backend.onrender.com/api/v1/auth/github/callback`
+
+Use the service's actual `onrender.com` hostname shown in the Render Dashboard if
+Render assigned a different one (the Blueprint service name is `firecrow-backend`).
+
+Optional variables can be added later in the Render Dashboard without changing
+the Blueprint: `REDIS_URL` (Render Key Value), `GEMINI_API_KEY` / `GEMINI_MODEL`
+(AI narrative), `R2_*` (durable artifact storage), and GitHub App / email
+credentials if you enable those features.
 
 ---
 
@@ -132,17 +155,29 @@ The Docker API has no meaningful authentication of its own. A plain `tcp://` por
 
 Once both services are deployed, verify capability readiness:
 
-1. **Readiness Probe**:
+1. **Basic health**:
+   ```bash
+   curl -s https://firecrow-backend.onrender.com/health
+   # Output: {"database":"connected","status":"up"}
+   ```
+2. **Readiness Probe**:
    ```bash
    curl -s https://firecrow-backend.onrender.com/api/v1/health/ready
    # Output: {"status":"ready","database":"connected"}
    ```
-2. **Capability Check**:
+3. **GitHub OAuth entry point**:
    ```bash
-   curl -s https://firecrow-backend.onrender.com/api/v1/health/deep
-   # Output: {"status":"healthy","database":"ok","local_storage":"ok","docker":"configured","version":"1.0.0"}
+   curl -sI https://firecrow-backend.onrender.com/api/v1/auth/github
+   # Expect HTTP 307 redirect to github.com/login/oauth/authorize with a non-empty client_id
    ```
-3. **Frontend Connection**:
-   - Open your Vercel URL `https://your-firecrow-app.vercel.app` in your browser.
+4. **Frontend Connection**:
+   - Open your Vercel URL `https://your-project.vercel.app` in your browser.
    - Verify the top navigation bar displays the green **Online** status indicator.
-   - Submit a test repository audit to verify secret, dependency, and SAST scanner passes.
+   - Click **Sign in with GitHub** and complete the OAuth flow.
+
+> **Free-tier behavior:** a Render Free web service spins down after 15 minutes
+> without traffic and takes about a minute to wake on the next request. Render
+> Free Postgres expires 30 days after creation (upgrade it before expiry to keep
+> data). The container filesystem is ephemeral, so local artifacts are lost on
+> redeploy/spin-down unless `R2_*` object storage is configured. Real scanner
+> execution remains unavailable on Render Free as described above.
