@@ -1,5 +1,5 @@
 use super::{get_cookie_samesite, is_allowed_origin, is_cookie_secure, urlencoding};
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use axum::extract::{Query, State};
 use axum::response::Redirect;
 use axum_extra::extract::cookie::{Cookie, CookieJar};
@@ -58,6 +58,15 @@ pub async fn github_login(
     headers: axum::http::HeaderMap,
     jar: CookieJar,
 ) -> Result<(CookieJar, Redirect)> {
+    let settings = state.settings();
+    if settings.github_client_id.trim().is_empty()
+        || settings.github_client_secret.trim().is_empty()
+    {
+        return Err(AppError::Unavailable(
+            "GitHub OAuth is not configured on this server (missing GITHUB_CLIENT_ID or GITHUB_CLIENT_SECRET)"
+                .into(),
+        ));
+    }
     let oauth_state = crate::services::auth::create_oauth_state();
     let samesite = get_cookie_samesite(&state);
     let cookie_samesite = if samesite == axum_extra::extract::cookie::SameSite::None {
