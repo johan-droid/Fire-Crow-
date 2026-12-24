@@ -1,0 +1,5 @@
+[advisories]
+# These two advisories are present only because Cargo.lock records optional
+# sqlx driver dependencies that are not enabled by firecrow-backend:
+#   - sqlx-mysql (rsa) and sqlx-sqlite (libsqlite3-sys) are never built.
+ignore = ["RUSTSEC-2026-0459", "RUSTSEC-2023-0071"]

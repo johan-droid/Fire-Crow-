@@ -5,7 +5,7 @@ members = [
     "crates/firecrow-cli",
     "backend",
 ]
-# docker-authz-plugin stays standalone with its strictly pinned serde_json = "=1.0.151".
+# docker-authz-plugin stays standalone with its strictly pinned serde_json = "=1.0.157".
 exclude = [
     "docker-authz-plugin",
 ]
