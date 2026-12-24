@@ -108,8 +108,25 @@ pub fn api_router() -> Router<Arc<AppState>> {
 pub fn build_app(state: Arc<AppState>, serve_frontend: bool) -> Router {
     let settings = state.settings().clone();
 
+    let api_routes = if settings.rate_limit_enabled {
+        let rate_limiter_conf = tower_governor::governor::GovernorConfigBuilder::default()
+            // 20 requests/sec sustained (50ms per token), burst 40.
+            // Applied only to /api/v1 so Render/Docker /health probes never hit 429 -> 502.
+            .per_millisecond(50)
+            .burst_size(40)
+            .key_extractor(crate::middleware::rate_limit::ClientIpKeyExtractor)
+            .finish()
+            .expect("rate limiter config is valid");
+        api_router().layer(tower_governor::GovernorLayer {
+            config: Arc::new(rate_limiter_conf),
+        })
+    } else {
+        info!("Global rate limiting disabled via RATE_LIMIT_ENABLED=false");
+        api_router()
+    };
+
     let app = Router::new()
-        .nest("/api/v1", api_router())
+        .nest("/api/v1", api_routes)
         .merge(crate::api::routes_health::router());
 
     let app = if serve_frontend {
@@ -153,28 +170,12 @@ pub fn build_app(state: Arc<AppState>, serve_frontend: bool) -> Router {
     //   8. body_size_limit_middleware (rejects oversized payloads early)
     //   9. rate_limiter & csrf_middleware (enforces rate limits and Double-Submit Cookie CSRF)
 
-    // 9. rate_limiter & csrf_middleware (innermost: runs closest to route handlers)
     let app = if settings.csrf_enabled {
         app.layer(from_fn_with_state(
             state.clone(),
             crate::middleware::csrf::csrf_middleware,
         ))
     } else {
-        app
-    };
-
-    let app = if settings.rate_limit_enabled {
-        let rate_limiter_conf = tower_governor::governor::GovernorConfigBuilder::default()
-            .per_second(20)
-            .burst_size(40)
-            .key_extractor(crate::middleware::rate_limit::ClientIpKeyExtractor)
-            .finish()
-            .expect("rate limiter config is valid");
-        app.layer(tower_governor::GovernorLayer {
-            config: Arc::new(rate_limiter_conf),
-        })
-    } else {
-        info!("Global rate limiting disabled via RATE_LIMIT_ENABLED=false");
         app
     };
 
