@@ -54,6 +54,17 @@ pub struct AuditJob {
     /// reporting back (Check Runs); live authorization is always re-resolved.
     #[sqlx(default)]
     pub github_installation_id: Option<i64>,
+    /// Pull request number when this job came from a `pull_request` webhook.
+    #[sqlx(default)]
+    pub pr_number: Option<i32>,
+    /// Base commit the pull request is diffed against.
+    #[sqlx(default)]
+    pub pr_base_sha: Option<String>,
+    /// Repo-relative paths changed by the PR (including rename origins).
+    /// `None` means a full-repository scan; `Some(empty)` means a PR with no
+    /// changed files and therefore no in-scope findings.
+    #[sqlx(default)]
+    pub changed_files: Option<Vec<String>>,
     #[sqlx(default)]
     pub started_at: Option<NaiveDateTime>,
 }

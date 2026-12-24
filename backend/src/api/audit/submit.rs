@@ -38,6 +38,24 @@ pub async fn submit_audit(
 pub struct WebhookJob {
     pub delivery_id: String,
     pub installation_id: i64,
+    /// Pull request number for diff-scoped PR audits.
+    pub pr_number: Option<i32>,
+    /// Base commit the pull request is diffed against.
+    pub pr_base_sha: Option<String>,
+    /// Repo-relative changed files for diff-scoped PR audits; `None` scans the
+    /// whole repository.
+    pub changed_files: Option<Vec<String>>,
+}
+
+fn valid_changed_file_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 1024
+        && !trimmed.starts_with('/')
+        && !trimmed.contains('\0')
+        && !trimmed
+            .split('/')
+            .any(|segment| segment == ".." || segment == "." || segment.is_empty())
 }
 
 /// The single audit-job creation path.
@@ -107,6 +125,32 @@ pub async fn create_audit_job_attributed(
             ));
         }
     };
+    if let Some(attribution) = webhook.as_ref() {
+        if attribution.pr_number.is_some_and(|number| number <= 0) {
+            return Err(AppError::BadRequest(
+                "pr_number must be a positive pull request number".into(),
+            ));
+        }
+        if let Some(base) = attribution.pr_base_sha.as_deref() {
+            if !crate::agents::fetch::is_valid_commit_sha(base) {
+                return Err(AppError::BadRequest(
+                    "pr_base_sha must be a 40-character lowercase hex commit digest".into(),
+                ));
+            }
+        }
+        if let Some(files) = attribution.changed_files.as_ref() {
+            if files.len() > 5000 {
+                return Err(AppError::BadRequest(
+                    "changed_files exceeds the diff-scoped scan limit".into(),
+                ));
+            }
+            if let Some(bad) = files.iter().find(|path| !valid_changed_file_path(path)) {
+                return Err(AppError::BadRequest(format!(
+                    "changed_files contains an invalid repo-relative path: {bad:?}"
+                )));
+            }
+        }
+    }
 
     let max_active = max_active_jobs.max(1);
     if let Some(attribution) = webhook.as_ref() {
@@ -157,7 +201,7 @@ pub async fn create_audit_job_attributed(
 
     let job_id = uuid::Uuid::new_v4().to_string();
     let inserted = if let Some(attribution) = webhook.as_ref() {
-        sqlx::query("INSERT INTO audit_jobs (id, user_id, tenant_id, repo_url, repo_branch, requested_commit_sha, webhook_delivery_id, github_installation_id, status, cancel_requested, legal_hold, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (webhook_delivery_id) DO NOTHING")
+        sqlx::query("INSERT INTO audit_jobs (id, user_id, tenant_id, repo_url, repo_branch, requested_commit_sha, webhook_delivery_id, github_installation_id, pr_number, pr_base_sha, changed_files, status, cancel_requested, legal_hold, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT (webhook_delivery_id) DO NOTHING")
             .bind(&job_id)
             .bind(user_id)
             .bind(tenant_id)
@@ -166,6 +210,9 @@ pub async fn create_audit_job_attributed(
             .bind(sha.as_deref())
             .bind(&attribution.delivery_id)
             .bind(attribution.installation_id)
+            .bind(attribution.pr_number)
+            .bind(attribution.pr_base_sha.as_deref())
+            .bind(attribution.changed_files.as_deref())
             .bind(crate::models::JobStatus::Queued)
             .bind(false)
             .bind(false)

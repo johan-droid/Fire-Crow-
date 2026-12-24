@@ -216,3 +216,139 @@ fn cli_init_and_baseline_diff_workflow() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn fix_scratch(prefix: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("policy.toml"),
+        "fail_on = \"high\"\n[scanners]\nbuiltin_sast = true\ngitleaks = false\nsemgrep = false\nosv = false\ncicd = false\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn cli_fix_dry_run_reports_proposals_without_modifying() {
+    let dir = fix_scratch("fc-cli-fix-dry");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let original = "import yaml\ncfg = yaml.load(data)\n";
+    std::fs::write(repo.join("app.py"), original).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "fix",
+            repo.to_str().unwrap(),
+            "--dry-run",
+            "--format",
+            "json",
+            "--policy",
+            dir.join("policy.toml").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "dry-run must exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        json["proposals"][0]["rule_id"],
+        "firecrow.python.unsafe-yaml"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("app.py")).unwrap(),
+        original
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_fix_apply_writes_and_verifies() {
+    let dir = fix_scratch("fc-cli-fix-apply");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("app.py"),
+        "import hashlib, yaml\ncfg = yaml.load(data)\ndigest = hashlib.md5(data)\n",
+    )
+    .unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "fix",
+            repo.to_str().unwrap(),
+            "--apply",
+            "--format",
+            "json",
+            "--policy",
+            dir.join("policy.toml").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "verified apply must exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["verified"], true);
+    assert_eq!(json["rolled_back"], false);
+    assert_eq!(json["applied_count"], 2);
+    let updated = std::fs::read_to_string(repo.join("app.py")).unwrap();
+    assert!(updated.contains("yaml.safe_load(data)"));
+    assert!(updated.contains("hashlib.sha256(data)"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_fix_apply_rolls_back_and_exits_nonzero_when_unresolved() {
+    let dir = fix_scratch("fc-cli-fix-rollback");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let original = "import hashlib\nx = hashlib.md5(a) + hashlib.sha1(b)\n";
+    std::fs::write(repo.join("app.py"), original).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "fix",
+            repo.to_str().unwrap(),
+            "--apply",
+            "--format",
+            "json",
+            "--policy",
+            dir.join("policy.toml").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unverified apply must exit 1; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["verified"], false);
+    assert_eq!(json["rolled_back"], true);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("app.py")).unwrap(),
+        original
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

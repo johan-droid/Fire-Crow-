@@ -1,0 +1,27 @@
+name: Firecrow PR Scan
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+  pull-requests: read
+
+jobs:
+  firecrow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Firecrow diff-aware scan
+        uses: johan-droid/Fire-Crow-/.github/actions/firecrow-scan@v1.0.0
+        with:
+          path: .
+          fail-on: high
+          diff-base: origin/${{ github.event.pull_request.base.ref }}
+          version: v1.0.0
+          upload-sarif: "true"
+          sarif-output: firecrow-results.sarif

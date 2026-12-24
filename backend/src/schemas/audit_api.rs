@@ -238,8 +238,7 @@ impl From<FindingModel> for FindingResponse {
             references,
             reachability: string("reachability"),
             reachability_evidence,
-            effective_risk: number("effective_risk")
-                .or_else(|| number("effective_risk_score")),
+            effective_risk: number("effective_risk").or_else(|| number("effective_risk_score")),
             raw_cvss: number("raw_cvss"),
         }
     }

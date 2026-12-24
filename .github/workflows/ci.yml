@@ -80,6 +80,24 @@ jobs:
             --test report \
             --test scan_contract
 
+  cli-workspace:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked -p firecrow-core -p firecrow-cli --all-targets -- -D warnings
+      - name: Core & CLI tests
+        run: cargo test --locked -p firecrow-core -p firecrow-cli
+
   docker-authz-plugin:
     runs-on: ubuntu-latest
     defaults:

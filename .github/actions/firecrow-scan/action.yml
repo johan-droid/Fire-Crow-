@@ -1,5 +1,5 @@
 name: "Firecrow Security Scan"
-description: "Run deterministic Firecrow static, secret, and dependency analysis, enforce policy-as-code, and upload SARIF 2.1.0 results."
+description: "Run deterministic Firecrow static, secret, dependency, and CI/CD analysis, enforce policy-as-code, optionally apply verified autofixes, and upload SARIF 2.1.0 results."
 branding:
   icon: "shield"
   color: "orange"
@@ -33,6 +33,14 @@ inputs:
     description: "Upload SARIF report to GitHub Code Scanning"
     required: false
     default: "true"
+  version:
+    description: "Firecrow CLI release tag to download (e.g. v1.0.0), 'latest', or 'source' to build from checkout"
+    required: false
+    default: "latest"
+  autofix:
+    description: "Verified autofix mode before scanning: '' (off), dry-run, or apply"
+    required: false
+    default: ""
 
 outputs:
   sarif-file:
@@ -42,40 +50,144 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Setup Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Build firecrow CLI
+    - name: Resolve Firecrow CLI binary
+      id: resolve
       shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
-        cargo build --manifest-path "${{ github.action_path }}/../../../Cargo.toml" -p firecrow-cli --release --locked
+        set -euo pipefail
+        BIN_DIR="${RUNNER_TEMP}/firecrow-bin"
+        mkdir -p "$BIN_DIR"
+        BIN="${BIN_DIR}/firecrow"
+        if [ "${RUNNER_OS:-}" = "Windows" ]; then BIN="${BIN_DIR}/firecrow.exe"; fi
+        if [ "$VERSION" = "source" ]; then
+          MANIFEST="${ACTION_PATH}/../../../Cargo.toml"
+          cargo build --manifest-path "$MANIFEST" -p firecrow-cli --release --locked
+          SRC="$(dirname "$MANIFEST")/target/release/firecrow"
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then SRC="${SRC}.exe"; fi
+          cp "$SRC" "$BIN"
+        else
+          case "${RUNNER_OS}" in
+            Linux)
+              if [ "$(uname -m)" = "aarch64" ]; then TARGET="aarch64-unknown-linux-gnu"; else TARGET="x86_64-unknown-linux-gnu"; fi
+              EXT="tar.gz"
+              ;;
+            macOS)
+              if [ "$(uname -m)" = "arm64" ]; then TARGET="aarch64-apple-darwin"; else TARGET="x86_64-apple-darwin"; fi
+              EXT="tar.gz"
+              ;;
+            Windows)
+              TARGET="x86_64-pc-windows-msvc"
+              EXT="zip"
+              ;;
+            *)
+              echo "unsupported runner OS: ${RUNNER_OS}" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$VERSION" = "latest" ]; then
+            BASE="https://github.com/johan-droid/Fire-Crow-/releases/latest/download"
+          else
+            BASE="https://github.com/johan-droid/Fire-Crow-/releases/download/${VERSION}"
+          fi
+          ARCHIVE_BASE="firecrow-${TARGET}"
+          ARCHIVE="${ARCHIVE_BASE}.${EXT}"
+          DOWNLOAD_DIR="${RUNNER_TEMP}/firecrow-download"
+          rm -rf "$DOWNLOAD_DIR"
+          mkdir -p "$DOWNLOAD_DIR"
+          DOWNLOADED=0
+          if curl -fsSL -o "${DOWNLOAD_DIR}/${ARCHIVE}" "${BASE}/${ARCHIVE}" \
+             && curl -fsSL -o "${DOWNLOAD_DIR}/${ARCHIVE_BASE}.sha256" "${BASE}/${ARCHIVE_BASE}.sha256"; then
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd "$DOWNLOAD_DIR" && sha256sum -c "${ARCHIVE_BASE}.sha256")
+            else
+              (cd "$DOWNLOAD_DIR" && shasum -a 256 -c "${ARCHIVE_BASE}.sha256")
+            fi
+            if [ "$EXT" = "zip" ]; then
+              unzip -o -q "${DOWNLOAD_DIR}/${ARCHIVE}" -d "$DOWNLOAD_DIR"
+              cp "${DOWNLOAD_DIR}/firecrow.exe" "$BIN"
+            else
+              tar -xzf "${DOWNLOAD_DIR}/${ARCHIVE}" -C "$DOWNLOAD_DIR"
+              cp "${DOWNLOAD_DIR}/firecrow" "$BIN"
+            fi
+            DOWNLOADED=1
+          fi
+          if [ "$DOWNLOADED" != "1" ]; then
+            MANIFEST="${ACTION_PATH}/../../../Cargo.toml"
+            if [ -f "$MANIFEST" ]; then
+              echo "Release binary unavailable; building firecrow CLI from source." >&2
+              cargo build --manifest-path "$MANIFEST" -p firecrow-cli --release --locked
+              SRC="$(dirname "$MANIFEST")/target/release/firecrow"
+              if [ "${RUNNER_OS:-}" = "Windows" ]; then SRC="${SRC}.exe"; fi
+              cp "$SRC" "$BIN"
+            else
+              echo "Failed to download Firecrow CLI release ${VERSION} for ${TARGET}" >&2
+              exit 1
+            fi
+          fi
+        fi
+        chmod +x "$BIN" 2>/dev/null || true
+        echo "bin=${BIN}" >> "$GITHUB_OUTPUT"
+
+    - name: Run verified autofix
+      if: ${{ inputs.autofix != '' }}
+      shell: bash
+      env:
+        BIN: ${{ steps.resolve.outputs.bin }}
+        TARGET_PATH: ${{ inputs.path }}
+        AUTOFIX_MODE: ${{ inputs.autofix }}
+        POLICY: ${{ inputs.policy }}
+      run: |
+        set -euo pipefail
+        case "$AUTOFIX_MODE" in
+          dry-run) FLAG="--dry-run" ;;
+          apply) FLAG="--apply" ;;
+          *) echo "autofix must be dry-run or apply, got: ${AUTOFIX_MODE}" >&2; exit 2 ;;
+        esac
+        ARGS=("$TARGET_PATH" "$FLAG" "--format" "json")
+        if [ -n "$POLICY" ]; then
+          ARGS+=("--policy" "$POLICY")
+        fi
+        "$BIN" fix "${ARGS[@]}"
 
     - name: Run Firecrow scan
       id: scan
       shell: bash
+      env:
+        BIN: ${{ steps.resolve.outputs.bin }}
+        TARGET_PATH: ${{ inputs.path }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        BASELINE: ${{ inputs.baseline }}
+        DIFF_BASE: ${{ inputs.diff-base }}
+        POLICY: ${{ inputs.policy }}
+        SARIF_OUTPUT: ${{ inputs.sarif-output }}
       run: |
         set +e
-        ARGS=("scan" "${{ inputs.path }}" "--format" "sarif" "--fail-on" "${{ inputs.fail-on }}")
-        if [ -n "${{ inputs.baseline }}" ]; then
-          ARGS+=("--baseline" "${{ inputs.baseline }}")
+        ARGS=("scan" "$TARGET_PATH" "--format" "sarif" "--fail-on" "$FAIL_ON")
+        if [ -n "$BASELINE" ]; then
+          ARGS+=("--baseline" "$BASELINE")
         fi
-        if [ -n "${{ inputs.diff-base }}" ]; then
-          ARGS+=("--diff-base" "${{ inputs.diff-base }}")
+        if [ -n "$DIFF_BASE" ]; then
+          ARGS+=("--diff-base" "$DIFF_BASE")
         fi
-        if [ -n "${{ inputs.policy }}" ]; then
-          ARGS+=("--policy" "${{ inputs.policy }}")
+        if [ -n "$POLICY" ]; then
+          ARGS+=("--policy" "$POLICY")
         fi
-        "${{ github.action_path }}/../../../target/release/firecrow" "${ARGS[@]}" > "${{ inputs.sarif-output }}"
+        "$BIN" "${ARGS[@]}" > "$SARIF_OUTPUT"
         EXIT_CODE=$?
         echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
         exit 0
 
     - name: Upload SARIF to GitHub Code Scanning
       if: ${{ inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-output) != '' }}
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ inputs.sarif-output }}
 
     - name: Enforce policy exit code
       shell: bash
-      run: exit "${{ steps.scan.outputs.exit_code }}"
+      env:
+        SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+      run: exit "$SCAN_EXIT_CODE"

@@ -5,11 +5,13 @@
 //!                        [--fail-on critical|high|medium|low]
 //!                        [--baseline <file>] [--write-baseline <file>]
 //!                        [--diff-base <git-ref>] [--policy <file>]
+//!   firecrow fix <path> [--dry-run|--apply] [--format table|json] [--policy <file>]
 //!   firecrow init [--force]
 
 use firecrow_core::{
-    generate_cyclonedx_for_repo, load_baseline_fingerprints, render_json, render_markdown,
-    render_sarif, render_table, scan_directory, BaselineFile, Policy, ScanOptions, Severity,
+    apply_verified_fixes, generate_cyclonedx_for_repo, load_baseline_fingerprints, render_json,
+    render_markdown, render_sarif, render_table, scan_directory, BaselineFile, Policy, ScanOptions,
+    Severity,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -23,8 +25,137 @@ fn print_usage() {
                        [--baseline <file>] [--write-baseline <file>]
                        [--diff-base <git-ref>] [--policy <file>]
                        [--sbom <cyclonedx.json>]
+  firecrow fix <path> [--dry-run|--apply] [--format table|json]
+                       [--policy <file>]
   firecrow init [--force]"
     );
+}
+
+fn load_policy(root: &Path, policy_path: Option<&Path>) -> Result<Policy, String> {
+    if let Some(ppath) = policy_path {
+        return Policy::load_from_path(ppath).map_err(|e| e.to_string());
+    }
+    let local = root.join(".firecrow.toml");
+    let cwd_cfg = Path::new(".firecrow.toml");
+    if local.is_file() {
+        Policy::load_from_path(&local).map_err(|e| e.to_string())
+    } else if cwd_cfg.is_file() {
+        Policy::load_from_path(cwd_cfg).map_err(|e| e.to_string())
+    } else {
+        Ok(Policy::default())
+    }
+}
+
+fn cmd_fix(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        print_usage();
+        return ExitCode::from(2);
+    }
+    let mut target: Option<PathBuf> = None;
+    let mut apply = false;
+    let mut explicit_dry_run = false;
+    let mut format = "table".to_string();
+    let mut policy_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--apply" => apply = true,
+            "--dry-run" => explicit_dry_run = true,
+            "--format" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --format requires a value");
+                    return ExitCode::from(2);
+                };
+                format = val.to_ascii_lowercase();
+            }
+            "--policy" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --policy requires a path");
+                    return ExitCode::from(2);
+                };
+                policy_path = Some(PathBuf::from(val));
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown flag '{other}'");
+                return ExitCode::from(2);
+            }
+            pos => target = Some(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+    if apply && explicit_dry_run {
+        eprintln!("error: --apply and --dry-run are mutually exclusive");
+        return ExitCode::from(2);
+    }
+    let Some(root) = target else {
+        eprintln!("error: missing fix <path>");
+        print_usage();
+        return ExitCode::from(2);
+    };
+    if !root.exists() {
+        eprintln!("error: fix path '{}' does not exist", root.display());
+        return ExitCode::from(2);
+    }
+    let policy = match load_policy(&root, policy_path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match apply_verified_fixes(&root, &policy, apply) {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match format.as_str() {
+        "json" => match serde_json::to_string_pretty(&result) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("error: failed rendering fix result: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        "table" | "markdown" | "md" => {
+            if result.proposals.is_empty() {
+                println!("No deterministic fixes available.");
+            }
+            for proposal in &result.proposals {
+                println!(
+                    "{}:{} [{}] {} -> {}",
+                    proposal.file_path,
+                    proposal.line_number,
+                    proposal.rule_id,
+                    proposal.before.trim_end(),
+                    proposal.after.trim_end()
+                );
+            }
+            println!("{}", result.message);
+            if result.verified && !result.dry_run {
+                println!(
+                    "Verified: {} fix(es) resolved with no regressions.",
+                    result.applied_count
+                );
+            }
+        }
+        other => {
+            eprintln!("error: unsupported format '{other}' (expected table|json)");
+            return ExitCode::from(2);
+        }
+    }
+    if apply && !result.verified {
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
 
 fn git_changed_files(root: &Path, diff_base: &str) -> Result<BTreeSet<String>, String> {
@@ -169,35 +300,11 @@ fn cmd_scan(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let policy = if let Some(ref ppath) = policy_path {
-        match Policy::load_from_path(ppath) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(2);
-            }
-        }
-    } else {
-        let local = root.join(".firecrow.toml");
-        let cwd_cfg = Path::new(".firecrow.toml");
-        if local.is_file() {
-            match Policy::load_from_path(&local) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(2);
-                }
-            }
-        } else if cwd_cfg.is_file() {
-            match Policy::load_from_path(cwd_cfg) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(2);
-                }
-            }
-        } else {
-            Policy::default()
+    let policy = match load_policy(&root, policy_path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
         }
     };
 
@@ -307,6 +414,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("scan") => cmd_scan(&args[1..]),
+        Some("fix") => cmd_fix(&args[1..]),
         Some("init") => cmd_init(&args[1..]),
         Some("--help") | Some("-h") | None => {
             print_usage();

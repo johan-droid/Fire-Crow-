@@ -79,10 +79,7 @@ fn convert_finding(finding: firecrow_core::Finding) -> Finding {
 
 /// Run the native CI/CD scanner over `input`. No sandbox or subprocess is
 /// needed: the parser is in-process Rust and reads only the snapshot tree.
-pub async fn run_cicd_scan(
-    input: &ScanInput,
-    cancel: &(dyn Fn() -> bool + Sync),
-) -> ScannerResult {
+pub async fn run_cicd_scan(input: &ScanInput, cancel: &(dyn Fn() -> bool + Sync)) -> ScannerResult {
     let scanner = cicd_scanner();
     if cancel() {
         return cancelled_result(&scanner, input);

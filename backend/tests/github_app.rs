@@ -344,7 +344,7 @@ async fn installations_belong_to_their_own_accounts(pool: PgPool) {
 // ---------------------------------------------------------------------------
 
 use firecrow_backend::services::github_app::exchange_installation_token;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const INSTALLATION_ID: i64 = 9001;
@@ -1699,6 +1699,386 @@ async fn concurrent_distinct_events_respect_the_per_user_gate(pool: PgPool) {
         distinct.0, 2,
         "each admitted job carries its own delivery id"
     );
+
+    std::env::remove_var("GITHUB_API_BASE_URL");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 11: diff-aware PR audits and finding-aware check runs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pull_request_file_fetch_pages_normalizes_renames_and_drops_traversal() {
+    use firecrow_backend::services::github_app::fetch_pull_request_files;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": "ghs_pr-token",
+            "expires_at": "2030-01-01T00:00:00Z",
+        })))
+        .mount(&server)
+        .await;
+    let page1: Vec<serde_json::Value> = (0..100)
+        .map(|i| serde_json::json!({"filename": format!("src/f{i:03}.rs")}))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/pulls/42/files"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page1))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/pulls/42/files"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"filename": "./src/new.py", "previous_filename": "src/old.py"},
+            {"filename": "src/f000.rs"},
+            {"filename": "../escape.py"},
+            {"previous_filename": "/abs/path.py"}
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let files = fetch_pull_request_files(
+        &server.uri(),
+        &identity(),
+        INSTALLATION_ID,
+        "acme",
+        "widget",
+        42,
+    )
+    .await
+    .expect("file list resolves");
+    assert_eq!(files.len(), 102, "100 first-page files + rename pair");
+    assert!(files.contains(&"src/new.py".to_string()));
+    assert!(files.contains(&"src/old.py".to_string()));
+    assert!(!files.iter().any(|p| p.contains("..") || p.starts_with('/')));
+    let mut sorted = files.clone();
+    sorted.sort();
+    assert_eq!(files, sorted, "returned paths are deterministic");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pull_request_webhook_persists_diff_scope(pool: PgPool) {
+    let _env = PUSH_ENV_LOCK.lock().await;
+    let user = support::seed_user(&pool, "prdiff").await;
+    register_installation(
+        &pool,
+        INSTALLATION_ID,
+        4242,
+        "acme",
+        "Organization",
+        &user.id,
+    )
+    .await
+    .unwrap();
+
+    let api = mock_github_for_push().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/pulls/42/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"filename": "src/app.py", "previous_filename": "src/old_app.py"}
+        ])))
+        .expect(1)
+        .mount(&api)
+        .await;
+    std::env::set_var("GITHUB_API_BASE_URL", api.uri());
+    let app = push_app(pool.clone(), &api.uri()).await;
+
+    let head = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let base = "abababababababababababababababababababab";
+    let body = serde_json::to_vec(&serde_json::json!({
+        "action": "synchronize",
+        "number": 42,
+        "pull_request": {
+            "number": 42,
+            "head": {"sha": head, "ref": "feature-branch"},
+            "base": {"sha": base}
+        },
+        "repository": {"full_name": "acme/widget"},
+        "installation": {"id": INSTALLATION_ID},
+    }))
+    .unwrap();
+    let response = post_webhook(
+        &app,
+        "pull_request",
+        "delivery-pr-diff-1".into(),
+        body,
+        WEBHOOK_SECRET,
+    )
+    .await;
+    assert_eq!(response.status_code(), 200, "body: {}", response.text());
+    let job_id = response.json::<serde_json::Value>()["job_id"]
+        .as_str()
+        .expect("PR queues a job")
+        .to_string();
+
+    let stored: (Option<i32>, Option<String>, Option<Vec<String>>) =
+        sqlx::query_as("SELECT pr_number, pr_base_sha, changed_files FROM audit_jobs WHERE id=$1")
+            .bind(&job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, Some(42));
+    assert_eq!(stored.1.as_deref(), Some(base));
+    assert_eq!(
+        stored.2,
+        Some(vec!["src/app.py".to_string(), "src/old_app.py".to_string()])
+    );
+
+    std::env::remove_var("GITHUB_API_BASE_URL");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pull_request_file_fetch_permanent_refusal_falls_back_to_full_scan(pool: PgPool) {
+    let _env = PUSH_ENV_LOCK.lock().await;
+    let user = support::seed_user(&pool, "prfallback").await;
+    register_installation(
+        &pool,
+        INSTALLATION_ID,
+        4242,
+        "acme",
+        "Organization",
+        &user.id,
+    )
+    .await
+    .unwrap();
+
+    let api = mock_github_for_push().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/pulls/7/files"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "message": "Resource not accessible by integration"
+        })))
+        .expect(1)
+        .mount(&api)
+        .await;
+    std::env::set_var("GITHUB_API_BASE_URL", api.uri());
+    let app = push_app(pool.clone(), &api.uri()).await;
+
+    let head = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let base = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    let body = serde_json::to_vec(&serde_json::json!({
+        "action": "opened",
+        "number": 7,
+        "pull_request": {
+            "number": 7,
+            "head": {"sha": head, "ref": "feature-branch"},
+            "base": {"sha": base}
+        },
+        "repository": {"full_name": "acme/widget"},
+        "installation": {"id": INSTALLATION_ID},
+    }))
+    .unwrap();
+    let response = post_webhook(
+        &app,
+        "pull_request",
+        "delivery-pr-fallback".into(),
+        body,
+        WEBHOOK_SECRET,
+    )
+    .await;
+    assert_eq!(response.status_code(), 200, "body: {}", response.text());
+    let job_id = response.json::<serde_json::Value>()["job_id"]
+        .as_str()
+        .expect("PR queues a job")
+        .to_string();
+
+    let stored: (Option<i32>, Option<Vec<String>>) =
+        sqlx::query_as("SELECT pr_number, changed_files FROM audit_jobs WHERE id=$1")
+            .bind(&job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, Some(7));
+    assert_eq!(stored.1, None, "fallback must scan the full repository");
+
+    std::env::remove_var("GITHUB_API_BASE_URL");
+}
+
+type FindingSeed<'a> = (&'a str, &'a str, i32, Option<&'a str>, &'a str);
+
+async fn seed_check_fixture(
+    pool: &PgPool,
+    job_status: &str,
+    executions: &[(&str, &[FindingSeed<'_>])],
+) -> Vec<String> {
+    let user = support::seed_user(pool, "check-fixture").await;
+    let mut job_ids = Vec::new();
+    for (index, (final_status, findings)) in executions.iter().enumerate() {
+        let job = support::seed_job(pool, &user.id, job_status).await;
+        let head = format!("{index:040x}");
+        let exec_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("UPDATE audit_jobs SET github_installation_id=$1, commit_sha=$2, repo_url=$3")
+            .bind(INSTALLATION_ID)
+            .bind(&head)
+            .bind("https://github.com/acme/widget")
+            .bind(&job)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO audit_executions (id, job_id, attempt_number, status, started_at)
+             VALUES ($1,$2,1,'running',NOW())",
+        )
+        .bind(&exec_id)
+        .bind(&job)
+        .execute(pool)
+        .await
+        .unwrap();
+        for (finding_id, title, line, cwe, severity) in findings.iter() {
+            sqlx::query(
+                "INSERT INTO findings (id, job_id, execution_id, agent_source, title, description,
+                                       severity, evidence, file_path, line_number, cwe_id)
+                 VALUES ($1,$2,$3,'builtin_sast',$4,'d',$5,'SECRET_EVIDENCE_MUST_NOT_LEAK','src/app.py',$6,$7)",
+            )
+            .bind(finding_id)
+            .bind(&job)
+            .bind(&exec_id)
+            .bind(title)
+            .bind(*severity)
+            .bind(*line)
+            .bind(*cwe)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE audit_executions SET status='completed', finished_at=NOW() WHERE id=$1",
+        )
+        .bind(&exec_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE audit_jobs SET status=$1, finished_at=NOW() WHERE id=$2")
+            .bind(final_status)
+            .bind(&job)
+            .execute(pool)
+            .await
+            .unwrap();
+        job_ids.push(job);
+    }
+    job_ids
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn completed_audit_with_high_findings_fails_check_with_safe_annotations(pool: PgPool) {
+    let _env = PUSH_ENV_LOCK.lock().await;
+    let job = seed_check_fixture(
+        &pool,
+        "running",
+        &[(
+            "completed",
+            &[(
+                "high-1",
+                "SQL injection in query",
+                12,
+                Some("CWE-89"),
+                "high",
+            )],
+        )],
+    )
+    .await
+    .remove(0);
+
+    let api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": "ghs_check-token",
+            "expires_at": "2030-01-01T00:00:00Z",
+        })))
+        .mount(&api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widget/check-runs"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 77100})))
+        .mount(&api)
+        .await;
+    std::env::set_var("GITHUB_API_BASE_URL", api.uri());
+    let mut settings = support::test_settings();
+    settings.github_app_id = APP_ID;
+    settings.github_app_private_key = TEST_PRIVATE_KEY_PEM.into();
+    firecrow_backend::workers::maybe_post_github_check(&pool, &settings, &job).await;
+
+    let requests = api.received_requests().await.unwrap();
+    let check = requests
+        .iter()
+        .find(|r| r.url.as_str().contains("/check-runs"))
+        .expect("check run posted");
+    let body: serde_json::Value = serde_json::from_slice(&check.body).unwrap();
+    assert_eq!(body["conclusion"], serde_json::json!("failure"));
+    let annotation = &body["output"]["annotations"][0];
+    assert_eq!(annotation["path"], serde_json::json!("src/app.py"));
+    assert_eq!(annotation["start_line"], serde_json::json!(12));
+    assert_eq!(annotation["annotation_level"], serde_json::json!("failure"));
+    assert!(annotation["message"].as_str().unwrap().contains("CWE-89"));
+    assert!(!check
+        .body
+        .windows(b"SECRET_EVIDENCE_MUST_NOT_LEAK".len())
+        .any(|w| w == b"SECRET_EVIDENCE_MUST_NOT_LEAK"));
+
+    std::env::remove_var("GITHUB_API_BASE_URL");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn completed_audit_conclusion_matches_finding_severity(pool: PgPool) {
+    let _env = PUSH_ENV_LOCK.lock().await;
+    let jobs = seed_check_fixture(
+        &pool,
+        "running",
+        &[
+            ("completed", &[("low-1", "Weak note", 3, None, "low")]),
+            ("completed", &[]),
+        ],
+    )
+    .await;
+
+    let api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": "ghs_check-token",
+            "expires_at": "2030-01-01T00:00:00Z",
+        })))
+        .mount(&api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widget/check-runs"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 77101})))
+        .mount(&api)
+        .await;
+    std::env::set_var("GITHUB_API_BASE_URL", api.uri());
+    let mut settings = support::test_settings();
+    settings.github_app_id = APP_ID;
+    settings.github_app_private_key = TEST_PRIVATE_KEY_PEM.into();
+    firecrow_backend::workers::maybe_post_github_check(&pool, &settings, &jobs[0]).await;
+    firecrow_backend::workers::maybe_post_github_check(&pool, &settings, &jobs[1]).await;
+
+    let requests = api.received_requests().await.unwrap();
+    let checks: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|r| r.url.as_str().contains("/check-runs"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["conclusion"], serde_json::json!("neutral"));
+    assert_eq!(
+        checks[0]["output"]["annotations"][0]["annotation_level"],
+        serde_json::json!("warning")
+    );
+    assert_eq!(checks[1]["conclusion"], serde_json::json!("success"));
+    assert!(checks[1]["output"].get("annotations").is_none());
 
     std::env::remove_var("GITHUB_API_BASE_URL");
 }

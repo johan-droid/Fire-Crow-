@@ -405,11 +405,80 @@ async fn read_token_response(response: reqwest::Response) -> Result<Installation
 /// would split the audit's verdict across two widgets.
 pub const FIRECROW_CHECK_NAME: &str = "firecrow-security-audit";
 
+/// GitHub accepts at most 50 annotations per check-run output object.
+pub const MAX_CHECK_RUN_ANNOTATIONS: usize = 50;
+
+/// One inline annotation attached to a completed check run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckRunAnnotation {
+    pub path: String,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub annotation_level: String,
+    pub message: String,
+    pub title: Option<String>,
+}
+
+impl CheckRunAnnotation {
+    fn into_github_json(self) -> Result<serde_json::Value> {
+        let path = normalize_repo_relative_path(&self.path).ok_or_else(|| {
+            AppError::BadRequest("check annotation path is not repo-relative".into())
+        })?;
+        if self.start_line < 1 || self.end_line < self.start_line {
+            return Err(AppError::BadRequest(
+                "check annotation line range is invalid".into(),
+            ));
+        }
+        if !matches!(
+            self.annotation_level.as_str(),
+            "notice" | "warning" | "failure"
+        ) {
+            return Err(AppError::BadRequest(
+                "check annotation level is unknown".into(),
+            ));
+        }
+        let message: String = self.message.chars().take(4000).collect();
+        if message.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "check annotation message must not be empty".into(),
+            ));
+        }
+        let mut value = serde_json::json!({
+            "path": path,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "annotation_level": self.annotation_level,
+            "message": message,
+        });
+        if let Some(title) = self.title {
+            let title: String = title.trim().chars().take(255).collect();
+            if !title.is_empty() {
+                value["title"] = serde_json::json!(title);
+            }
+        }
+        Ok(value)
+    }
+}
+
+/// Normalize a repository-relative path from webhook/GitHub data. Absolute
+/// paths, traversal segments, NUL bytes, and oversized values are refused.
+fn normalize_repo_relative_path(raw: &str) -> Option<String> {
+    let mut path = raw.trim().replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.to_string();
+    }
+    if path.is_empty()
+        || path.len() > 1024
+        || path.starts_with('/')
+        || path.contains('\0')
+        || path.split('/').any(|segment| segment == "..")
+    {
+        return None;
+    }
+    Some(path)
+}
+
 /// Post a completed Check Run for `head_sha`.
-///
-/// Initially a status only — conclusion, finding count, coverage, and the
-/// audited identifiers — never inline annotations (those come later, if
-/// ever). The token is used for this call and dropped.
 ///
 /// Eight parameters is the settled Check Run signature (endpoint + token +
 /// repo triple + verdict triple); same frozen-gate rationale as the audit gate.
@@ -424,6 +493,35 @@ pub async fn post_check_run(
     title: &str,
     summary: &str,
 ) -> Result<i64> {
+    post_check_run_with_annotations(
+        base_url,
+        token,
+        owner,
+        repo,
+        head_sha,
+        conclusion,
+        title,
+        summary,
+        &[],
+    )
+    .await
+}
+
+/// Post a completed Check Run with inline annotations (capped at GitHub's
+/// 50-annotation limit). Secret evidence is never placed in annotations; only
+/// title/description/remediation text supplied by the caller.
+#[allow(clippy::too_many_arguments)]
+pub async fn post_check_run_with_annotations(
+    base_url: &str,
+    token: &str,
+    owner: &str,
+    repo: &str,
+    head_sha: &str,
+    conclusion: &str,
+    title: &str,
+    summary: &str,
+    annotations: &[CheckRunAnnotation],
+) -> Result<i64> {
     if !crate::agents::fetch::is_valid_commit_sha(head_sha) {
         return Err(AppError::BadRequest(
             "check run head is not a commit SHA".into(),
@@ -436,6 +534,16 @@ pub async fn post_check_run(
         return Err(AppError::BadRequest(
             "check run conclusion is unknown".into(),
         ));
+    }
+    let annotation_json = annotations
+        .iter()
+        .take(MAX_CHECK_RUN_ANNOTATIONS)
+        .cloned()
+        .map(CheckRunAnnotation::into_github_json)
+        .collect::<Result<Vec<_>>>()?;
+    let mut output = serde_json::json!({"title": title, "summary": summary});
+    if !annotation_json.is_empty() {
+        output["annotations"] = serde_json::Value::Array(annotation_json);
     }
     let client = reqwest::Client::builder()
         .timeout(TOKEN_EXCHANGE_TIMEOUT)
@@ -455,7 +563,7 @@ pub async fn post_check_run(
             "head_sha": head_sha,
             "status": "completed",
             "conclusion": conclusion,
-            "output": {"title": title, "summary": summary},
+            "output": output,
         }))
         .send()
         .await
@@ -483,6 +591,120 @@ pub async fn post_check_run(
         owner,
         repo,
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Pull request diff context — Phase 11.
+// ---------------------------------------------------------------------------
+
+const PR_FILES_PER_PAGE: usize = 100;
+const PR_FILES_MAX_PAGES: usize = 50;
+const PR_RESPONSE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const PR_FILES_MAX_COUNT: usize = PR_FILES_PER_PAGE * PR_FILES_MAX_PAGES;
+
+/// Fetch the changed files of a pull request through the installation token.
+///
+/// The returned paths are repo-relative, normalized, deduplicated, and sorted.
+/// Both current `filename` and rename origin `previous_filename` are included so
+/// a finding on a renamed file is still in the PR's diff scope. Transient
+/// provider failures propagate; callers decide whether a permanent refusal
+/// should fall back to a full-repository scan.
+pub async fn fetch_pull_request_files(
+    base_url: &str,
+    identity: &AppIdentity,
+    installation_id: i64,
+    owner: &str,
+    repo: &str,
+    pull_number: i32,
+) -> Result<Vec<String>> {
+    if pull_number <= 0 {
+        return Err(AppError::BadRequest(
+            "pull request number must be positive".into(),
+        ));
+    }
+    let owner = validate_account_segment(owner)?;
+    let repo = validate_account_segment(repo)?;
+    let token = exchange_installation_token(base_url, identity, installation_id).await?;
+    let client = reqwest::Client::builder()
+        .timeout(TOKEN_EXCHANGE_TIMEOUT)
+        .user_agent("FireCrow-Scanner/1.0")
+        .build()
+        .map_err(|_| AppError::Internal("GitHub pull request lookup is unavailable".into()))?;
+
+    let mut files = std::collections::BTreeSet::new();
+    for page in 1..=PR_FILES_MAX_PAGES {
+        let url = format!(
+            "{}/repos/{owner}/{repo}/pulls/{pull_number}/files?per_page={PR_FILES_PER_PAGE}&page={page}",
+            base_url.trim_end_matches('/')
+        );
+        let response = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", format!("Bearer {}", token.token()))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    AppError::Timeout("GitHub pull request file lookup timed out".into())
+                } else {
+                    AppError::HttpClientError("GitHub pull request file lookup failed".into())
+                }
+            })?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let remaining = response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            return Err(crate::agents::fetch::map_repo_access_error(
+                status,
+                true,
+                remaining.as_deref(),
+                &owner,
+                &repo,
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > PR_RESPONSE_MAX_BYTES as u64)
+        {
+            return Err(AppError::PayloadTooLarge);
+        }
+        let bytes = response.bytes().await.map_err(|_| {
+            AppError::HttpClientError("GitHub pull request file list unreadable".into())
+        })?;
+        if bytes.len() > PR_RESPONSE_MAX_BYTES {
+            return Err(AppError::PayloadTooLarge);
+        }
+        let page_items: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+            AppError::Internal("GitHub pull request file list was not valid JSON".into())
+        })?;
+        let items = page_items.as_array().ok_or_else(|| {
+            AppError::Internal("GitHub pull request file list was not an array".into())
+        })?;
+        for item in items {
+            for key in ["filename", "previous_filename"] {
+                if let Some(path) = item
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_repo_relative_path)
+                {
+                    files.insert(path);
+                    if files.len() > PR_FILES_MAX_COUNT {
+                        return Err(AppError::BadRequest(
+                            "pull request changes too many files for diff-scoped scanning".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if items.len() < PR_FILES_PER_PAGE {
+            break;
+        }
+    }
+    Ok(files.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------------

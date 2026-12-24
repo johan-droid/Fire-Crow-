@@ -40,9 +40,8 @@ fn annotate_reachability(findings: &mut [Finding], source_dir: &std::path::Path)
         else {
             continue;
         };
-        let result = firecrow_core::analysis::classify_dependency_reachability(
-            &package, &index, &scopes,
-        );
+        let result =
+            firecrow_core::analysis::classify_dependency_reachability(&package, &index, &scopes);
         let raw_cvss = finding
             .cvss_score
             .or_else(|| {
@@ -58,8 +57,7 @@ fn annotate_reachability(findings: &mut [Finding], source_dir: &std::path::Path)
                 crate::models::Severity::Low => 2.5,
                 _ => 0.0,
             });
-        let effective =
-            firecrow_core::analysis::adjust_risk_score(raw_cvss, result.classification);
+        let effective = firecrow_core::analysis::adjust_risk_score(raw_cvss, result.classification);
         metadata.insert(
             "reachability".into(),
             serde_json::json!(result.classification.as_str()),
@@ -147,6 +145,24 @@ pub struct ExecutionInput {
     /// Caller-pinned commit SHA from the submission contract. Used verbatim;
     /// a branch is only an input used to resolve a SHA.
     pub requested_sha: Option<String>,
+    /// When set, only findings whose file path is in this diff scope are
+    /// reported. `None` scans the whole repository; `Some(empty)` reports none.
+    pub changed_files: Option<std::collections::BTreeSet<String>>,
+}
+
+fn normalize_scope_path(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    path.strip_prefix("./").unwrap_or(&path).to_string()
+}
+
+fn finding_in_changed_scope(
+    finding: &Finding,
+    changed_files: &std::collections::BTreeSet<String>,
+) -> bool {
+    let Some(path) = finding.file_path.as_deref() else {
+        return false;
+    };
+    changed_files.contains(&normalize_scope_path(path))
 }
 
 pub async fn execute_audit_job(
@@ -159,7 +175,26 @@ pub async fn execute_audit_job(
     input: Option<ExecutionInput>,
 ) -> Result<AuditState> {
     let _ = custom_email;
-    let input = input.unwrap_or_default();
+    let mut input = input.unwrap_or_default();
+    // PR diff scope is persisted on the job at submission time; load it here so
+    // the worker/gate signatures stay frozen while every execution of the job
+    // applies the same changed-file filter.
+    if input.changed_files.is_none() {
+        if let Ok(Some((Some(files),))) = sqlx::query_as::<_, (Option<Vec<String>>,)>(
+            "SELECT changed_files FROM audit_jobs WHERE id=$1",
+        )
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await
+        {
+            input.changed_files = Some(
+                files
+                    .into_iter()
+                    .map(|path| normalize_scope_path(&path))
+                    .collect(),
+            );
+        }
+    }
     let mut state = AuditState {
         job_id: job_id.into(),
         user_id: user_id.into(),
@@ -466,6 +501,7 @@ async fn run_pipeline(
     input: &ExecutionInput,
 ) -> Outcome {
     let exec_id = Some(lease.execution_id.as_str());
+    let changed_scope = input.changed_files.clone();
     macro_rules! step {
         ($name:literal, $expr:expr) => {{
             if is_cancelled(pool, job_id).await.unwrap_or(false) {
@@ -619,6 +655,9 @@ async fn run_pipeline(
                 .insert(result.scanner.clone(), result.execution_record.clone());
         }
         let (mut findings, coverage, detail) = canonical_audit::aggregate_scan_results(&scanners);
+        if let Some(ref changed_files) = changed_scope {
+            findings.retain(|finding| finding_in_changed_scope(finding, changed_files));
+        }
         annotate_reachability(&mut findings, fetched.path());
         // Analysis ran if any scanner reported. Coverage completeness is
         // tracked separately so a partial result can never receive a score.
@@ -992,4 +1031,59 @@ fn extract_repo_owner(url: &str) -> String {
 fn extract_repo_name(url: &str) -> String {
     let cleaned = url.trim_end_matches('/').trim_end_matches(".git");
     cleaned.split('/').next_back().unwrap_or("repo").into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding_at(file_path: Option<&str>) -> Finding {
+        Finding {
+            id: "f".into(),
+            agent_source: "builtin_sast".into(),
+            title: "t".into(),
+            description: "d".into(),
+            severity: crate::models::Severity::High,
+            cvss_vector: None,
+            cvss_score: None,
+            evidence: Some("e".into()),
+            remediation: None,
+            cwe_id: None,
+            owasp_category: None,
+            confidence: None,
+            scanner_name: None,
+            scanner_mode: None,
+            file_path: file_path.map(str::to_string),
+            line_number: Some(1),
+            route: None,
+            metadata_json: None,
+        }
+    }
+
+    #[test]
+    fn changed_file_scope_matches_only_in_diff_paths() {
+        let scope: std::collections::BTreeSet<String> = [
+            normalize_scope_path("./src/app.py"),
+            normalize_scope_path("src\\lib.rs"),
+        ]
+        .into_iter()
+        .collect();
+        assert!(finding_in_changed_scope(
+            &finding_at(Some("src/app.py")),
+            &scope
+        ));
+        assert!(finding_in_changed_scope(
+            &finding_at(Some("./src/lib.rs")),
+            &scope
+        ));
+        assert!(!finding_in_changed_scope(
+            &finding_at(Some("src/other.py")),
+            &scope
+        ));
+        assert!(!finding_in_changed_scope(
+            &finding_at(Some("nested/src/app.py")),
+            &scope
+        ));
+        assert!(!finding_in_changed_scope(&finding_at(None), &scope));
+    }
 }

@@ -146,12 +146,11 @@ async fn entities_handle_multiple_rows_and_nulls(pool: PgPool) {
         .await
         .expect("insert service account without description");
     }
-    let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as(
-        "SELECT name, description, is_active FROM service_accounts ORDER BY name",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("read multiple");
+    let rows: Vec<(String, Option<String>, bool)> =
+        sqlx::query_as("SELECT name, description, is_active FROM service_accounts ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .expect("read multiple");
     assert_eq!(rows.len(), 3);
     assert!(
         rows.iter().all(|(_, d, _)| d.is_none()),

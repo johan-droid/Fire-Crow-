@@ -139,7 +139,24 @@ async fn handle_push_event(
     delivery_id: &str,
     payload: &serde_json::Value,
 ) -> Result<(Json<serde_json::Value>, &'static str)> {
-    use crate::services::github_app::{authorize_installation_repo, AppIdentity};
+    handle_revision_event(state, delivery_id, payload, None).await
+}
+
+#[derive(Debug, Clone)]
+struct PullRequestContext {
+    number: i32,
+    base_sha: String,
+}
+
+async fn handle_revision_event(
+    state: &Arc<crate::AppState>,
+    delivery_id: &str,
+    payload: &serde_json::Value,
+    pull_request: Option<PullRequestContext>,
+) -> Result<(Json<serde_json::Value>, &'static str)> {
+    use crate::services::github_app::{
+        authorize_installation_repo, fetch_pull_request_files, AppIdentity,
+    };
 
     let ignored = |reason: &str| {
         Ok((
@@ -225,6 +242,42 @@ async fn handle_push_event(
         Err(other) => return Err(other),
     };
 
+    // Diff-scoped PR audits: fetch the changed files through the installation
+    // token. A permanent refusal (e.g. missing diff permission) falls back to a
+    // full repository scan rather than dropping the PR audit; transient errors
+    // propagate so GitHub redelivers into the pending delivery record.
+    let changed_files = match pull_request.as_ref() {
+        Some(pr) => {
+            match fetch_pull_request_files(
+                &crate::agents::fetch::github_api_base(),
+                &identity,
+                installation_id,
+                &authorized.owner,
+                &authorized.repo,
+                pr.number,
+            )
+            .await
+            {
+                Ok(files) => Some(files),
+                Err(AppError::NotFound(_))
+                | Err(AppError::Forbidden(_))
+                | Err(AppError::BadRequest(_)) => {
+                    tracing::warn!(
+                        "GitHub pull request #{} file list unavailable; falling back to a full repository scan",
+                        pr.number
+                    );
+                    None
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        None => None,
+    };
+    let (pr_number, pr_base_sha) = match pull_request {
+        Some(pr) => (Some(pr.number), Some(pr.base_sha)),
+        None => (None, None),
+    };
+
     let job_id = crate::api::routes_audit::create_audit_job_attributed(
         state.pool(),
         state.settings().max_active_jobs_per_user.max(1) as i64,
@@ -239,6 +292,9 @@ async fn handle_push_event(
         Some(crate::api::routes_audit::WebhookJob {
             delivery_id: delivery_id.to_string(),
             installation_id,
+            pr_number,
+            pr_base_sha,
+            changed_files,
         }),
     )
     .await?;
@@ -277,7 +333,33 @@ async fn handle_pull_request_event(
     if !matches!(action, "opened" | "synchronize" | "reopened") {
         return ignored("pull request action carries no new snapshot");
     }
-    // Re-shape the PR head as a push-equivalent revision and reuse the push
+    // Diff context is optional: a payload without a valid number/base SHA
+    // still queues the head as a full-repository audit.
+    let number = payload
+        .get("number")
+        .or_else(|| payload.get("pull_request").and_then(|pr| pr.get("number")))
+        .and_then(|v| v.as_i64())
+        .filter(|n| *n > 0 && *n <= i32::MAX as i64)
+        .map(|n| n as i32);
+    let base_sha = payload
+        .get("pull_request")
+        .and_then(|pr| pr.get("base"))
+        .and_then(|base| base.get("sha"))
+        .and_then(|v| v.as_str())
+        .filter(|sha| crate::agents::fetch::is_valid_commit_sha(sha))
+        .map(str::to_string);
+    let pull_request = match (number, base_sha) {
+        (Some(number), Some(base_sha)) => Some(PullRequestContext { number, base_sha }),
+        _ => {
+            tracing::warn!(
+                "GitHub pull request delivery {} carries no valid number/base SHA; scanning the full repository",
+                delivery_id
+            );
+            None
+        }
+    };
+
+    // Re-shape the PR head as a push-equivalent revision and reuse the revision
     // path verbatim: one revision-queuing implementation, two event shapes.
     let head = payload
         .get("pull_request")
@@ -291,7 +373,7 @@ async fn handle_pull_request_event(
             })
         })
         .unwrap_or(serde_json::Value::Null);
-    handle_push_event(state, delivery_id, &head).await
+    handle_revision_event(state, delivery_id, &head, pull_request).await
 }
 
 /// Route an `installation` event to the identity store.

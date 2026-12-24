@@ -108,8 +108,8 @@ async fn infra_migrations_are_idempotent_on_reapplication(pool: sqlx::PgPool) {
         .expect("read applied migrations");
     assert_eq!(
         applied.len(),
-        4,
-        "expected the 4-file consolidated v1 baseline migration chain, found {}",
+        5,
+        "expected the 5-file consolidated v1 baseline migration chain, found {}",
         applied.len()
     );
 }

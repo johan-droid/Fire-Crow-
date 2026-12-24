@@ -68,7 +68,11 @@ pub async fn resolve_github_token(pool: &PgPool, settings: &Settings, user_id: &
 /// already committed before this runs. The conclusion reflects the *audit
 /// outcome* (did the scan complete?), never a verdict on the findings.
 pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id: &str) {
-    use crate::services::github_app::{exchange_installation_token, post_check_run, AppIdentity};
+    use crate::models::Severity;
+    use crate::services::github_app::{
+        exchange_installation_token, post_check_run_with_annotations, AppIdentity,
+        CheckRunAnnotation, MAX_CHECK_RUN_ANNOTATIONS,
+    };
 
     let job: Option<crate::models::AuditJob> =
         sqlx::query_as::<_, crate::models::AuditJob>("SELECT * FROM audit_jobs WHERE id=$1")
@@ -88,8 +92,31 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
         _ => return,
     };
 
+    // Terminal job status governs the conclusion; a completed audit turns red
+    // on high/critical findings and neutral on lower-severity findings.
+    let findings = match crate::orchestrator::load_findings(pool, job_id).await {
+        Ok(findings) => findings,
+        Err(error) => {
+            tracing::warn!(
+                job_id,
+                "could not load findings for check run; skipping check: {error}"
+            );
+            return;
+        }
+    };
     let conclusion = match job.status {
-        crate::models::JobStatus::Completed => "success",
+        crate::models::JobStatus::Completed => {
+            if findings
+                .iter()
+                .any(|f| matches!(f.severity, Severity::High | Severity::Critical))
+            {
+                "failure"
+            } else if findings.is_empty() {
+                "success"
+            } else {
+                "neutral"
+            }
+        }
         crate::models::JobStatus::Partial => "neutral",
         crate::models::JobStatus::Cancelled => "cancelled",
         crate::models::JobStatus::EngineUnavailable => "neutral",
@@ -106,18 +133,9 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
         .fetch_optional(pool)
         .await
         .unwrap_or(None);
-    let (attempt, commit, findings) = match execution {
-        Some(exec) => {
-            let count: (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM findings WHERE job_id=$1 AND execution_id=$2")
-                    .bind(job_id)
-                    .bind(&exec.id)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap_or((0,));
-            (exec.attempt_number, exec.commit_sha, count.0)
-        }
-        None => (0, None, 0),
+    let (attempt, commit) = match execution {
+        Some(exec) => (exec.attempt_number, exec.commit_sha),
+        None => (0, None),
     };
     let head = match commit
         .as_deref()
@@ -134,15 +152,92 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
         None => return,
     };
 
+    let severity_rank = |severity: Severity| match severity {
+        Severity::Critical => 4,
+        Severity::High => 3,
+        Severity::Medium => 2,
+        Severity::Low => 1,
+        Severity::Info | Severity::Unknown => 0,
+    };
+    // Annotations carry only normalized path, line, severity, title, and CWE:
+    // never raw evidence or secret material.
+    let mut annotated: Vec<&crate::schemas::audit_state::Finding> = findings
+        .iter()
+        .filter(|finding| {
+            finding.file_path.as_deref().is_some_and(|path| {
+                let path = path.trim();
+                !path.is_empty()
+                    && path.len() <= 1024
+                    && !path.starts_with('/')
+                    && !path.contains('\0')
+                    && !path.split('/').any(|segment| segment == "..")
+            }) && finding.line_number.is_some_and(|line| line >= 1)
+        })
+        .collect();
+    annotated.sort_by(|a, b| {
+        severity_rank(b.severity)
+            .cmp(&severity_rank(a.severity))
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.line_number.cmp(&b.line_number))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let annotations: Vec<CheckRunAnnotation> = annotated
+        .into_iter()
+        .take(MAX_CHECK_RUN_ANNOTATIONS)
+        .map(|finding| {
+            let annotation_level = match finding.severity {
+                Severity::Critical | Severity::High => "failure",
+                Severity::Medium | Severity::Low => "warning",
+                Severity::Info | Severity::Unknown => "notice",
+            };
+            let line = finding.line_number.unwrap_or(1);
+            let mut message = finding.title.trim().to_string();
+            if let Some(cwe) = finding
+                .cwe_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|cwe| !cwe.is_empty())
+            {
+                message.push_str(&format!(" ({cwe})"));
+            }
+            if message.is_empty() {
+                message = format!("{} security finding", finding.severity.as_str());
+            }
+            CheckRunAnnotation {
+                path: finding.file_path.clone().unwrap_or_default(),
+                start_line: line,
+                end_line: line,
+                annotation_level: annotation_level.to_string(),
+                message,
+                title: Some(format!("Fire Crow {}", finding.severity.as_str())),
+            }
+        })
+        .collect();
+
     let title = format!("Security audit {}", job.status.as_str());
-    let summary = format!(
-        "Fire Crow audit {status}: {findings} finding(s), score {score}, attempt {attempt}, commit {head}.",
+    let high_or_critical = findings
+        .iter()
+        .filter(|f| matches!(f.severity, Severity::High | Severity::Critical))
+        .count();
+    let pr_note = match (job.pr_number, job.changed_files.as_ref()) {
+        (Some(number), Some(_)) => format!(" Diff-scoped to pull request #{number}."),
+        (Some(number), None) => format!(" Full-repository scan for pull request #{number}."),
+        (None, _) => String::new(),
+    };
+    let mut summary = format!(
+        "Fire Crow audit {status}: {findings} finding(s), score {score}, attempt {attempt}, commit {head}.{pr_note}",
         status = job.status.as_str(),
+        findings = findings.len(),
         score = job
             .security_score
             .map(|s| s.to_string())
             .unwrap_or_else(|| "n/a".into()),
     );
+    if conclusion == "failure" && high_or_critical > 0 {
+        summary.push_str(&format!(
+            " {high_or_critical} high/critical finding(s) require attention."
+        ));
+    }
 
     let result = async {
         let token = exchange_installation_token(
@@ -151,7 +246,7 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
             installation_id,
         )
         .await?;
-        post_check_run(
+        post_check_run_with_annotations(
             &crate::agents::fetch::github_api_base(),
             token.token(),
             &owner,
@@ -160,6 +255,7 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
             conclusion,
             &title,
             &summary,
+            &annotations,
         )
         .await
         .map(|_| ())
@@ -202,6 +298,7 @@ pub async fn run_audit_job(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        changed_files: None,
     };
     match tokio::time::timeout(
         tokio::time::Duration::from_secs(1800),

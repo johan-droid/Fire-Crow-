@@ -138,6 +138,51 @@ fn baseline_diff_suppresses_existing_and_fails_only_on_new_findings() {
 }
 
 #[test]
+fn builtin_sast_avoids_orm_exec_and_property_name_false_positives() {
+    let dir = std::env::temp_dir().join(format!("fc-core-sast-fp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.py"),
+        "session.exec(select(User))\nif errors.password = 'Please enter your password.':\n    pass\npassword = '{{ password }}'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mail.tsx"),
+        "export default function Mail({ password = \"{{ password }}\" }): string {\n  if (!pw) { errors.registerPassword = 'Password is required.'; }\n  return password;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("env.py"),
+        "DB_PASSWORD = \"prod-db-password-9f2c1a\"\n",
+    )
+    .unwrap();
+
+    let policy =
+        Policy::parse_toml("[scanners]\ngitleaks = false\nosv = false\nsemgrep = false\n").unwrap();
+    let exec = scan_directory(&dir, &policy, &ScanOptions::default());
+    let rules: Vec<&str> = exec
+        .report
+        .findings
+        .iter()
+        .map(|f| f.rule_id.as_str())
+        .collect();
+    assert!(
+        !rules.contains(&"firecrow.python.code-injection"),
+        "ORM session.exec() must not be flagged as dynamic code execution: {rules:?}"
+    );
+    assert_eq!(
+        rules
+            .iter()
+            .filter(|r| **r == "firecrow.secret.hardcoded-credential")
+            .count(),
+        1,
+        "only the real DB_PASSWORD assignment should be flagged: {rules:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn starter_toml_parses_and_validates() {
     let p =
         Policy::parse_toml(Policy::starter_toml()).expect("starter .firecrow.toml must be valid");

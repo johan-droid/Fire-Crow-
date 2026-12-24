@@ -2,6 +2,12 @@
 .git
 .github
 
+# Ignore build outputs and dependencies
+target/
+**/target/
+node_modules/
+**/node_modules/
+
 # Ignore Python caches & virtual environments
 .venv
 venv

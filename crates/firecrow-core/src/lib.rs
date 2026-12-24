@@ -6,6 +6,7 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod analysis;
 pub mod attack_graph;
+pub mod autofix;
 pub mod baseline;
 pub mod cicd;
 pub mod engine;
@@ -22,6 +23,7 @@ pub use analysis::{
     index_repository, parse_manifest_scopes, ReachabilityClass, ReachabilityResult, RepoIndex,
 };
 pub use attack_graph::build_attack_graph;
+pub use autofix::{apply_verified_fixes, AutofixError, FixProposal, FixResult};
 pub use baseline::{diff_against_baseline, load_baseline_fingerprints, BaselineDiff, BaselineFile};
 pub use cicd::{analyze_dockerfile, analyze_github_workflow, CicdScanner};
 pub use engine::{scan_directory, ScanExecution, ScanOptions};
