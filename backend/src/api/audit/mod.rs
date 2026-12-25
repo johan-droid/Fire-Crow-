@@ -44,6 +44,7 @@ pub fn router() -> Router<Arc<crate::AppState>> {
         .route("/job/:job_id", get(get_job_detail).delete(cancel_job))
         .route("/job/:job_id/retry", post(retry_job))
         .route("/job/:job_id/phases", get(get_job_phases))
+        .route("/job/:job_id/progress", get(get_job_progress))
         // Phase 19.6: the attempt history. Retries are never flattened into
         // one mutable audit — each execution is listed with its own status,
         // snapshot, coverage, and delivery outcome.

@@ -13,20 +13,25 @@ pub fn router() -> Router<Arc<crate::AppState>> {
         .route("/dashboard", get(sse_dashboard))
 }
 
+/// Named scanner lifecycle events delivered on the job SSE stream. The state
+/// is persisted before any event is published, and reconnect rehydrates the
+/// full persisted state, so duplicate or out-of-order frames are safe.
+pub const SCANNER_EVENTS: [&str; 9] = [
+    "scanner_queued",
+    "scanner_started",
+    "scanner_stage_changed",
+    "scanner_progress_changed",
+    "scanner_completed",
+    "scanner_failed",
+    "scanner_unavailable",
+    "scanner_cancelled",
+    "scanner_skipped",
+];
+
 /// P1-I (ZT-01/02-24): re-check authorization while a long-lived SSE stream
 /// stays open. The `AuthenticatedUser` extractor only authorizes at connect;
 /// without this, a user deactivated (or a token family revoked by logout /
 /// rotation) mid-stream keeps receiving events until the client disconnects.
-///
-/// Both SSE loops re-run this every 60s (`MissedTickBehavior::Skip`, first
-/// tick consumed so connect-time authorization is not duplicated). 60s is the
-/// accepted revocation-latency bound for long-lived streams: two cheap
-/// indexed lookups per minute per open stream, and a revoked stream dies
-/// within a minute instead of lasting hours. The revocation check mirrors
-/// `services::auth::is_revoked_in_db`'s family arm inline (rather than making
-/// that file's helper `pub`) — same table, same `expires_at > NOW()` window.
-///
-/// Returns `false` when the stream must be terminated.
 async fn auth_still_valid(pool: &sqlx::PgPool, user_id: &str, token_family: &str) -> bool {
     let active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
         .bind(user_id)
@@ -46,17 +51,37 @@ async fn auth_still_valid(pool: &sqlx::PgPool, user_id: &str, token_family: &str
     revoked == 0
 }
 
-/// Builds the 60s revalidation ticker shared by both SSE loops.
 async fn revalidation_ticker() -> tokio::time::Interval {
     let mut ticker = tokio::time::interval(Duration::from_secs(60));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    ticker.tick().await; // consume the immediate first tick
+    ticker.tick().await;
     ticker
 }
 
-/// SSE stream for a single audit job — pushes updates event-driven via tokio broadcast channel.
-/// Queries PostgreSQL once on connection for initial snapshot and auth check, then waits for
-/// broadcast events from the orchestrator and worker pool.
+/// Rehydrate the job + phases + backend-owned scanner progress into one payload.
+async fn job_snapshot(
+    pool: &sqlx::PgPool,
+    job: &crate::models::AuditJob,
+    phases: Vec<crate::models::PhaseLedgerModel>,
+) -> serde_json::Value {
+    let progress = crate::scanners::agent::load_progress(pool, &job.id, job.status.as_str())
+        .await
+        .ok();
+    let scanners = progress
+        .as_ref()
+        .map(|p| p.scanners.clone())
+        .unwrap_or_default();
+    serde_json::json!({
+        "job": crate::schemas::audit_api::JobResponse::from(job.clone()),
+        "phases": phases,
+        "scanners": scanners,
+        "progress": progress,
+    })
+}
+
+/// SSE stream for a single audit job — event-driven via tokio broadcast.
+/// On connect it rehydrates persisted state (including per-scanner execution
+/// rows), then emits real scanner lifecycle events and terminal completion.
 async fn sse_job(
     State(state): State<Arc<crate::AppState>>,
     user: crate::middleware::auth::AuthenticatedUser,
@@ -70,7 +95,6 @@ async fn sse_job(
     let mut rx = state.subscribe_job_updates();
 
     let stream = async_stream::stream! {
-        // Query PostgreSQL ONCE on connection to verify user/tenant ownership and emit initial snapshot
         let job: Option<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
             "SELECT * FROM audit_jobs WHERE id=$1 AND (user_id=$2 OR (tenant_id IS NOT NULL AND tenant_id=$3))",
         )
@@ -99,24 +123,18 @@ async fn sse_job(
             .unwrap_or_default();
 
         let is_terminal = job.status.is_terminal();
-        let payload = serde_json::json!({
-            "job": crate::schemas::audit_api::JobResponse::from(job),
-            "phases": phases,
-        });
+        let payload = job_snapshot(&pool, &job, phases).await;
         let json_str = serde_json::to_string(&payload).unwrap_or_default();
 
         if is_terminal {
-            let done_evt = Event::default().event("done").data(json_str);
-            yield Ok(done_evt);
+            yield Ok(Event::default().event("done").data(json_str.clone()));
+            yield Ok(Event::default().event("audit_completed").data(json_str));
             return;
         }
 
         let evt = Event::default().event("update").data(json_str);
         yield Ok(evt);
 
-        // Listen to broadcast events (no DB polling). P1-I: `select!` also
-        // polls the 60s revalidation ticker — a deactivated user or revoked
-        // token family ends the stream within the 60s revocation-latency bound.
         loop {
             tokio::select! {
                 _ = revalidate.tick() => {
@@ -130,21 +148,30 @@ async fn sse_job(
                         let payload = serde_json::json!({
                             "job": event.job,
                             "phases": event.phases,
+                            "scanners": event.scanners,
+                            "progress": event.progress,
+                            "event": event.event,
                         });
                         let json_str = serde_json::to_string(&payload).unwrap_or_default();
 
                         if event.is_terminal {
-                            let done_evt = Event::default().event("done").data(json_str);
-                            yield Ok(done_evt);
+                            yield Ok(Event::default().event("done").data(json_str.clone()));
+                            yield Ok(Event::default().event("audit_completed").data(json_str));
                             break;
                         } else {
-                            let evt = Event::default().event("update").data(json_str);
-                            yield Ok(evt);
+                            // Persisted scanner lifecycle events are delivered
+                            // under their own names; everything else is `update`.
+                            let name = if SCANNER_EVENTS.contains(&event.event.as_str()) {
+                                event.event.as_str()
+                            } else {
+                                "update"
+                            };
+                            yield Ok(Event::default().event(name).data(json_str));
                         }
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Receiver fell behind; fetch latest state once to catch up
+                    // Receiver fell behind; rehydrate from persisted state once.
                     let job: Option<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
                         "SELECT * FROM audit_jobs WHERE id=$1 AND (user_id=$2 OR (tenant_id IS NOT NULL AND tenant_id=$3))",
                     )
@@ -166,19 +193,15 @@ async fn sse_job(
                             .unwrap_or_default();
 
                         let is_term = job.status.is_terminal();
-                        let payload = serde_json::json!({
-                            "job": crate::schemas::audit_api::JobResponse::from(job),
-                            "phases": phases,
-                        });
+                        let payload = job_snapshot(&pool, &job, phases).await;
                         let json_str = serde_json::to_string(&payload).unwrap_or_default();
 
                         if is_term {
-                            let done_evt = Event::default().event("done").data(json_str);
-                            yield Ok(done_evt);
+                            yield Ok(Event::default().event("done").data(json_str.clone()));
+                            yield Ok(Event::default().event("audit_completed").data(json_str));
                             break;
                         } else {
-                            let evt = Event::default().event("update").data(json_str);
-                            yield Ok(evt);
+                            yield Ok(Event::default().event("update").data(json_str));
                         }
                     }
                 }
@@ -198,8 +221,6 @@ async fn sse_job(
 }
 
 /// SSE stream for dashboard — event-driven updates via broadcast channel.
-/// Emits initial dashboard summary on connect, then refreshes only when an event
-/// for this user is received.
 async fn sse_dashboard(
     State(state): State<Arc<crate::AppState>>,
     user: crate::middleware::auth::AuthenticatedUser,
@@ -212,7 +233,6 @@ async fn sse_dashboard(
     let mut rx = state.subscribe_job_updates();
 
     let stream = async_stream::stream! {
-        // Query PostgreSQL ONCE on connection to emit initial dashboard payload
         let jobs: Vec<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
             "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id=$2) ORDER BY created_at DESC",
         )
@@ -226,12 +246,8 @@ async fn sse_dashboard(
             "jobs": jobs.into_iter().map(crate::schemas::audit_api::JobResponse::from).collect::<Vec<_>>(),
             "ts": chrono::Utc::now().to_rfc3339(),
         });
-        let evt = Event::default().event("dashboard").data(payload.to_string());
-        yield Ok(evt);
+        yield Ok(Event::default().event("dashboard").data(payload.to_string()));
 
-        // Listen to broadcast events (no interval polling). P1-I: `select!`
-        // also polls the 60s revalidation ticker — a deactivated user or
-        // revoked token family ends the stream within the 60s bound.
         loop {
             tokio::select! {
                 _ = revalidate.tick() => {
@@ -255,12 +271,10 @@ async fn sse_dashboard(
                             "jobs": jobs.into_iter().map(crate::schemas::audit_api::JobResponse::from).collect::<Vec<_>>(),
                             "ts": chrono::Utc::now().to_rfc3339(),
                         });
-                        let evt = Event::default().event("dashboard").data(payload.to_string());
-                        yield Ok(evt);
+                        yield Ok(Event::default().event("dashboard").data(payload.to_string()));
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Receiver fell behind; fetch latest dashboard state
                     let jobs: Vec<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
                         "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id=$2) ORDER BY created_at DESC",
                     )
@@ -274,8 +288,7 @@ async fn sse_dashboard(
                         "jobs": jobs.into_iter().map(crate::schemas::audit_api::JobResponse::from).collect::<Vec<_>>(),
                         "ts": chrono::Utc::now().to_rfc3339(),
                     });
-                    let evt = Event::default().event("dashboard").data(payload.to_string());
-                    yield Ok(evt);
+                    yield Ok(Event::default().event("dashboard").data(payload.to_string()));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     break;

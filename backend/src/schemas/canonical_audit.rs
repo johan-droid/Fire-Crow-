@@ -61,6 +61,7 @@ pub enum CanonicalScannerStatus {
     Timeout { limit_secs: u64 },
     Cancelled,
     NoFilesAnalyzed { reason: String },
+    Skipped { reason: String },
 }
 
 impl CanonicalScannerStatus {
@@ -72,6 +73,7 @@ impl CanonicalScannerStatus {
             Self::Timeout { .. } => "timeout",
             Self::Cancelled => "cancelled",
             Self::NoFilesAnalyzed { .. } => "no_files_analyzed",
+            Self::Skipped { .. } => "skipped",
         }
     }
 

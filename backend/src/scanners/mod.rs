@@ -132,6 +132,10 @@ pub enum ScannerOutcome {
     /// The scan was cancelled by the operator before or during execution.
     /// Coverage is **unknown**, and not a failure.
     Cancelled,
+    /// The scanner is not applicable to this repository (for example, OSV on a
+    /// tree with no supported dependency manifests). It did not run, is not a
+    /// failure, and is excluded from the coverage denominator.
+    Skipped,
 }
 
 impl ScannerOutcome {
@@ -141,6 +145,7 @@ impl ScannerOutcome {
             Self::Failed { .. } => "failed",
             Self::Timeout { .. } => "timeout",
             Self::Cancelled => "cancelled",
+            Self::Skipped => "skipped",
         }
     }
 
@@ -541,12 +546,14 @@ pub fn classify(scanner: &Scanner, input: &ScanInput, run: Result<SandboxOutput>
     }
 }
 
+pub mod agent;
 pub mod cicd;
 pub mod gitleaks;
 pub mod osv;
 pub mod runner;
 pub mod semgrep;
 
+pub use agent::*;
 pub use cicd::*;
 pub use gitleaks::*;
 pub use osv::*;
@@ -714,6 +721,21 @@ pub(crate) fn cancelled_result(scanner: &Scanner, input: &ScanInput) -> ScannerR
         version: scanner.version.to_string(),
         mode: scanner.mode.to_string(),
         outcome: ScannerOutcome::Cancelled,
+        findings: Vec::new(),
+        execution_record: record,
+    }
+}
+
+pub fn skipped_result(scanner: &Scanner, input: &ScanInput, reason: &str) -> ScannerResult {
+    let mut record = record_base(scanner, input);
+    record["skipped"] = serde_json::Value::Bool(true);
+    record["reason"] = serde_json::Value::String(reason.to_string());
+    record["coverage"] = serde_json::Value::String("not_applicable".into());
+    ScannerResult {
+        scanner: scanner.name.to_string(),
+        version: scanner.version.to_string(),
+        mode: scanner.mode.to_string(),
+        outcome: ScannerOutcome::Skipped,
         findings: Vec::new(),
         execution_record: record,
     }
