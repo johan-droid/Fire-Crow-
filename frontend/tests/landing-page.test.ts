@@ -94,6 +94,21 @@ describe('capability claims match the implementation', () => {
     }
   });
 
+  it('states the three engineering guarantees in plain language', () => {
+    for (const line of [
+      'Your code is deleted after the run.',
+      'The score comes from findings only.',
+      'A failed scan says so.',
+    ]) {
+      assert.ok(page.includes(line), `missing guarantee: ${line}`);
+    }
+  });
+
+  it('routes sign-in through GitHub only', () => {
+    assert.match(page, /Sign in with GitHub/, 'landing must describe GitHub-only sign-in');
+    assert.doesNotMatch(page, /username and password/i, 'no password registration copy');
+  });
+
   it('does not advertise PDF or SOC2 / ISO-27001 alignment', () => {
     // Report formats are SARIF | JSON | Markdown | HTML; no control-framework
     // mapping exists anywhere in the backend.
@@ -119,11 +134,19 @@ describe('landing surface quality', () => {
     assert.match(page, /className="lp-skip"/);
     assert.match(css, /:focus-visible/);
     assert.match(css, /backdrop-filter:/);
-    assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+    assert.match(css, /@media \(prefers-reduced-motion: no-preference\)/);
   });
 
-  it('keeps login glass treatment and reduced-motion support', () => {
+  it('includes entrances, smooth hover states, and scroll-driven reveals', () => {
+    assert.match(css, /@keyframes lp-rise/);
+    assert.match(css, /animation-timeline: view\(\)/);
+    assert.match(css, /@supports \(\(animation-timeline: view\(\)\) and \(animation-range: entry\)\)/);
+    assert.match(css, /\.lp-btn:active\s*\{[^}]*scale:/, 'buttons need press feedback');
+  });
+
+  it('keeps login glass treatment, animation, and reduced-motion support', () => {
     assert.match(loginCss, /backdrop-filter:/);
-    assert.match(loginCss, /@media \(prefers-reduced-motion: reduce\)/);
+    assert.match(loginCss, /@keyframes lg-card-in/);
+    assert.match(loginCss, /@media \(prefers-reduced-motion: no-preference\)/);
   });
 });

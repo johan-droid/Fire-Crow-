@@ -194,7 +194,7 @@ export default function LandingPage({ user, onNavigateLogin, onNavigateConsole }
             <div className="lp-glass lp-cta-card">
               <p className="lp-kicker">Ready when you are</p>
               <h2>Run your first audit.</h2>
-              <p>Sign in with GitHub or create an account with a username and password.</p>
+              <p>Sign in with GitHub to run your first audit.</p>
               <div className="lp-cta-row">
                 <button type="button" className="lp-btn lp-btn-primary lp-btn-lg" onClick={primary}>
                   {primaryLabel}

@@ -16,63 +16,23 @@ export function LoginContainer({
   onSignedIn,
 }: LoginContainerProps) {
   const [error, setError] = useState('');
-  const [authFormError, setAuthFormError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const clearErrors = () => {
-    setError('');
-    setAuthFormError('');
-  };
-
   const handleGitHubLogin = () => {
+    setError('');
     window.location.href = `${getApiBase()}/auth/github`;
-  };
-
-  const handlePasswordLogin = async (identifier: string, password: string) => {
-    clearErrors();
-    setIsSubmitting(true);
-    try {
-      const res = await api.login(identifier, password);
-      if (res.status === 'mfa_required' && res.mfa_token) {
-        onMfaChallenge(res.mfa_token);
-        return;
-      }
-      await onSignedIn(res);
-    } catch (err) {
-      setAuthFormError(err instanceof Error ? err.message : 'Sign-in failed.');
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleRegister = async (username: string, email: string, password: string) => {
-    clearErrors();
-    setIsSubmitting(true);
-    try {
-      await api.register(username, email, password);
-      const res = await api.login(username, password);
-      if (res.status === 'mfa_required' && res.mfa_token) {
-        onMfaChallenge(res.mfa_token);
-        return;
-      }
-      await onSignedIn(res);
-    } catch (err) {
-      setAuthFormError(err instanceof Error ? err.message : 'Registration failed.');
-    } finally {
-      setIsSubmitting(false);
-    }
   };
 
   const handleMfaVerify = async (code: string) => {
     if (!mfaToken) return;
-    clearErrors();
+    setError('');
     setIsSubmitting(true);
     try {
       const res = await api.loginMfa(mfaToken, code);
       onMfaChallenge(null);
       await onSignedIn(res);
     } catch (err) {
-      setAuthFormError(err instanceof Error ? err.message : 'Invalid verification code.');
+      setError(err instanceof Error ? err.message : 'Invalid verification code.');
     } finally {
       setIsSubmitting(false);
     }
@@ -82,14 +42,13 @@ export function LoginContainer({
     <LoginPage
       onNavigateLanding={onNavigateLanding}
       onGitHubLogin={handleGitHubLogin}
-      onPasswordLogin={handlePasswordLogin}
-      onRegister={handleRegister}
       mfaToken={mfaToken}
       onMfaVerify={handleMfaVerify}
-      onMfaCancel={() => onMfaChallenge(null)}
+      onMfaCancel={() => {
+        setError('');
+        onMfaChallenge(null);
+      }}
       error={error}
-      authFormError={authFormError}
-      clearErrors={clearErrors}
       isSubmitting={isSubmitting}
     />
   );

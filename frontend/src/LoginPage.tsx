@@ -1,5 +1,5 @@
-import { useState, type FormEvent, useEffect, useRef, type ReactNode } from 'react';
-import { Eye, EyeOff, AlertCircle } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
+import { AlertCircle } from 'lucide-react';
 import { BrandMark } from './BrandMark';
 import { BackendStatusIndicator } from './api/BackendStatusIndicator';
 import { NextLabSymbol } from './landing/components/BrandLogos';
@@ -20,7 +20,7 @@ export function sanitizeReturnTarget(target: unknown, fallback = '/console/overv
   return trimmed;
 }
 
-const GitHubIcon = ({ size = 20 }: { size?: number }) => (
+const GitHubIcon = ({ size = 19 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
     <path
       fillRule="evenodd"
@@ -30,40 +30,17 @@ const GitHubIcon = ({ size = 20 }: { size?: number }) => (
   </svg>
 );
 
-interface FieldProps {
-  id: string;
-  label: string;
-  error?: string;
-  children: ReactNode;
-}
-
-function Field({ id, label, error, children }: FieldProps) {
-  return (
-    <div className="lg-field">
-      <label htmlFor={id}>{label}</label>
-      {children}
-      {error && (
-        <span id={`${id}-err`} className="lg-field-error" role="alert">
-          <AlertCircle size={14} aria-hidden="true" />
-          <span>{error}</span>
-        </span>
-      )}
-    </div>
-  );
-}
-
 export interface LoginPageProps {
   onNavigateLanding: () => void;
   onGitHubLogin: () => void;
-  onPasswordLogin?: (identifier: string, password: string) => Promise<void>;
-  onRegister?: (username: string, email: string, password: string) => Promise<void>;
-  /** P0-A: present when the backend returned an MFA challenge instead of a session. */
+  /**
+   * P0-A: present only when an MFA-enabled account completed GitHub OAuth and
+   * the backend requires a second factor before minting a session.
+   */
   mfaToken?: string | null;
   onMfaVerify?: (code: string) => Promise<void>;
   onMfaCancel?: () => void;
   error: string;
-  authFormError: string;
-  clearErrors: () => void;
   isSubmitting?: boolean;
 }
 
@@ -71,123 +48,27 @@ export interface LoginPageProps {
 export default function LoginPage({
   onNavigateLanding,
   onGitHubLogin,
-  onPasswordLogin,
-  onRegister,
   mfaToken,
   onMfaVerify,
   onMfaCancel,
   error,
-  authFormError,
-  clearErrors,
   isSubmitting: parentSubmitting = false,
 }: LoginPageProps) {
-  const [mode, setMode] = useState<'signin' | 'register'>('signin');
-  const [identifier, setIdentifier] = useState('');
-  const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
-  const [registerUsername, setRegisterUsername] = useState('');
-  const [registerEmail, setRegisterEmail] = useState('');
-  const [registerPassword, setRegisterPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
   const [localSubmitting, setLocalSubmitting] = useState(false);
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-
-  const identifierInputRef = useRef<HTMLInputElement | null>(null);
+  const [fieldError, setFieldError] = useState('');
 
   const isSubmitting = parentSubmitting || localSubmitting;
-  const activeError = authFormError || error;
-
-  // Clear errors when switching tabs
-  const handleTabChange = (nextMode: 'signin' | 'register') => {
-    if (nextMode === mode) return;
-    clearErrors();
-    setFieldErrors({});
-    setMode(nextMode);
-  };
-
-  const handleCredentialSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    clearErrors();
-    const errors: Record<string, string> = {};
-
-    if (mode === 'signin') {
-      const trimmedId = identifier.trim();
-      const trimmedPw = password;
-
-      if (!trimmedId) {
-        errors.identifier = 'Please enter your email or username.';
-      }
-      if (!trimmedPw) {
-        errors.password = 'Please enter your password.';
-      }
-
-      if (Object.keys(errors).length > 0) {
-        setFieldErrors(errors);
-        return;
-      }
-
-      setFieldErrors({});
-      if (onPasswordLogin) {
-        setLocalSubmitting(true);
-        try {
-          await onPasswordLogin(trimmedId, trimmedPw);
-        } finally {
-          setLocalSubmitting(false);
-        }
-      }
-    } else {
-      // Register Mode
-      const trimmedUser = registerUsername.trim();
-      const trimmedEmail = registerEmail.trim();
-      const trimmedPw = registerPassword;
-
-      if (!trimmedUser) {
-        errors.registerUsername = 'Username is required.';
-      } else if (
-        trimmedUser.length < 1 ||
-        trimmedUser.length > 64 ||
-        !/^[a-zA-Z0-9_-]+$/.test(trimmedUser)
-      ) {
-        errors.registerUsername = 'Username must be 1-64 characters (letters, numbers, _, -).';
-      }
-
-      if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-        errors.registerEmail = 'Please provide a valid email address.';
-      }
-
-      if (!trimmedPw) {
-        errors.registerPassword = 'Password is required.';
-      } else if (trimmedPw.length < 10) {
-        errors.registerPassword = 'Password must be at least 10 characters.';
-      }
-
-      if (Object.keys(errors).length > 0) {
-        setFieldErrors(errors);
-        return;
-      }
-
-      setFieldErrors({});
-      if (onRegister) {
-        setLocalSubmitting(true);
-        try {
-          await onRegister(trimmedUser, trimmedEmail, trimmedPw);
-        } finally {
-          setLocalSubmitting(false);
-        }
-      }
-    }
-  };
 
   // P0-A: redeem the held MFA challenge with a TOTP or recovery code.
   const handleMfaSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    clearErrors();
     const code = mfaCode.trim();
     if (!code) {
-      setFieldErrors({ mfaCode: 'Please enter your authentication code.' });
+      setFieldError('Please enter your authentication code.');
       return;
     }
-    setFieldErrors({});
+    setFieldError('');
     if (onMfaVerify) {
       setLocalSubmitting(true);
       try {
@@ -199,16 +80,11 @@ export default function LoginPage({
     }
   };
 
-  // Switch tabs cleanly without lingering errors
-  const clearErrorsRef = useRef(clearErrors);
-  clearErrorsRef.current = clearErrors;
-  useEffect(() => {
-    // Clear errors when mode changes
-    clearErrorsRef.current();
-    setFieldErrors({});
-  }, [mode]);
-
-  const errId = (id: string, key: string) => (fieldErrors[key] ? `${id}-err` : undefined);
+  const handleMfaCancel = () => {
+    setMfaCode('');
+    setFieldError('');
+    onMfaCancel?.();
+  };
 
   return (
     <div className="lg">
@@ -217,10 +93,7 @@ export default function LoginPage({
           <button
             type="button"
             className="lg-brand"
-            onClick={() => {
-              clearErrors();
-              onNavigateLanding();
-            }}
+            onClick={onNavigateLanding}
             aria-label="Fire Crow home"
           >
             <BrandMark />
@@ -230,173 +103,66 @@ export default function LoginPage({
 
           <div className="lg-card">
             <h1 id="lg-heading">
-              {mfaToken ? 'Two-factor authentication' : mode === 'signin' ? 'Sign in' : 'Create your account'}
+              {mfaToken ? 'Two-factor authentication' : 'Sign in'}
             </h1>
             <p className="lg-sub">
               {mfaToken
                 ? 'Enter the 6-digit code from your authenticator app, or one of your recovery codes.'
-                : mode === 'signin'
-                  ? 'Run repository audits and read reports you can verify.'
-                  : 'Pick a username and a password of at least 10 characters.'}
+                : 'Continue with GitHub to run repository audits and read reports you can verify.'}
             </p>
 
-            {!mfaToken && (
-              <>
-                <button type="button" onClick={onGitHubLogin} className="lg-github" disabled={isSubmitting}>
-                  <GitHubIcon />
-                  <span>Continue with GitHub</span>
-                </button>
-
-                <p className="lg-or" aria-hidden="true"><span>or use a password</span></p>
-              </>
-            )}
-
-            {activeError && (
+            {error && (
               <div className="lg-error" role="alert">
                 <AlertCircle size={16} aria-hidden="true" />
-                <span>{activeError}</span>
+                <span>{error}</span>
               </div>
             )}
 
-            <form className="lg-form" onSubmit={mfaToken ? handleMfaSubmit : handleCredentialSubmit} noValidate>
-              {mfaToken ? (
-                <>
-                  <Field id="lg-mfa-code" label="Authentication code" error={fieldErrors.mfaCode}>
-                    <input
-                      id="lg-mfa-code"
-                      name="one-time-code"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      value={mfaCode}
-                      onChange={(e) => setMfaCode(e.target.value)}
-                      disabled={isSubmitting}
-                      aria-invalid={Boolean(fieldErrors.mfaCode)}
-                      aria-describedby={errId('lg-mfa-code', 'mfaCode')}
-                      required
-                      autoFocus
-                    />
-                  </Field>
-                  <button type="button" className="lg-link" onClick={onMfaCancel} disabled={isSubmitting}>
-                    Back to sign in
-                  </button>
-                </>
-              ) : mode === 'signin' ? (
-                <>
-                  <Field id="lg-identifier" label="Email or username" error={fieldErrors.identifier}>
-                    <input
-                      ref={identifierInputRef}
-                      id="lg-identifier"
-                      name="username"
-                      type="text"
-                      autoComplete="username"
-                      value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
-                      disabled={isSubmitting}
-                      aria-invalid={Boolean(fieldErrors.identifier)}
-                      aria-describedby={errId('lg-identifier', 'identifier')}
-                      required
-                    />
-                  </Field>
-                  <Field id="lg-password" label="Password" error={fieldErrors.password}>
-                    <div className="lg-pw">
-                      <input
-                        id="lg-password"
-                        name="password"
-                        type={showPassword ? 'text' : 'password'}
-                        autoComplete="current-password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        disabled={isSubmitting}
-                        aria-invalid={Boolean(fieldErrors.password)}
-                        aria-describedby={errId('lg-password', 'password')}
-                        required
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((p) => !p)}
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        aria-pressed={showPassword}
-                      >
-                        {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-                      </button>
-                    </div>
-                  </Field>
-                  <p className="lg-hint">
-                    Self-service password reset isn&rsquo;t available. Ask your organization admin to reset it.
-                  </p>
-                </>
-              ) : (
-                <>
-                  <Field id="lg-reg-username" label="Username" error={fieldErrors.registerUsername}>
-                    <input
-                      ref={identifierInputRef}
-                      id="lg-reg-username"
-                      name="username"
-                      type="text"
-                      autoComplete="username"
-                      value={registerUsername}
-                      onChange={(e) => setRegisterUsername(e.target.value)}
-                      disabled={isSubmitting}
-                      aria-invalid={Boolean(fieldErrors.registerUsername)}
-                      aria-describedby={errId('lg-reg-username', 'registerUsername')}
-                      required
-                    />
-                  </Field>
-                  <Field id="lg-reg-email" label="Email (optional)" error={fieldErrors.registerEmail}>
-                    <input
-                      id="lg-reg-email"
-                      name="email"
-                      type="email"
-                      autoComplete="email"
-                      value={registerEmail}
-                      onChange={(e) => setRegisterEmail(e.target.value)}
-                      disabled={isSubmitting}
-                      aria-invalid={Boolean(fieldErrors.registerEmail)}
-                      aria-describedby={errId('lg-reg-email', 'registerEmail')}
-                    />
-                  </Field>
-                  <Field id="lg-reg-password" label="Password (10 characters or more)" error={fieldErrors.registerPassword}>
-                    <div className="lg-pw">
-                      <input
-                        id="lg-reg-password"
-                        name="password"
-                        type={showPassword ? 'text' : 'password'}
-                        autoComplete="new-password"
-                        value={registerPassword}
-                        onChange={(e) => setRegisterPassword(e.target.value)}
-                        disabled={isSubmitting}
-                        aria-invalid={Boolean(fieldErrors.registerPassword)}
-                        aria-describedby={errId('lg-reg-password', 'registerPassword')}
-                        required
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((p) => !p)}
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        aria-pressed={showPassword}
-                      >
-                        {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-                      </button>
-                    </div>
-                  </Field>
-                </>
-              )}
-
-              <button type="submit" className="lg-submit" disabled={isSubmitting}>
-                {isSubmitting
-                  ? mfaToken ? 'Verifying…' : mode === 'signin' ? 'Signing in…' : 'Creating account…'
-                  : mfaToken ? 'Verify' : mode === 'signin' ? 'Sign in' : 'Create account'}
-              </button>
-            </form>
-
-            {!mfaToken && (
-              <p className="lg-switch">
-                {mode === 'signin' ? 'New to Fire Crow? ' : 'Already have an account? '}
-                <button type="button" onClick={() => handleTabChange(mode === 'signin' ? 'register' : 'signin')}>
-                  {mode === 'signin' ? 'Create an account' : 'Sign in'}
+            {mfaToken ? (
+              <form className="lg-form" onSubmit={handleMfaSubmit} noValidate>
+                <div className="lg-field">
+                  <label htmlFor="lg-mfa-code">Authentication code</label>
+                  <input
+                    id="lg-mfa-code"
+                    name="one-time-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    disabled={isSubmitting}
+                    aria-invalid={Boolean(fieldError)}
+                    aria-describedby={fieldError ? 'lg-mfa-code-err' : undefined}
+                    required
+                    autoFocus
+                  />
+                  {fieldError && (
+                    <span id="lg-mfa-code-err" className="lg-field-error" role="alert">
+                      <AlertCircle size={14} aria-hidden="true" />
+                      <span>{fieldError}</span>
+                    </span>
+                  )}
+                </div>
+                <button type="submit" className="lg-submit" disabled={isSubmitting}>
+                  {isSubmitting ? 'Verifying…' : 'Verify'}
                 </button>
-              </p>
+                <button type="button" className="lg-link" onClick={handleMfaCancel} disabled={isSubmitting}>
+                  Back to sign in
+                </button>
+              </form>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={onGitHubLogin}
+                  className="lg-github"
+                  disabled={isSubmitting}
+                >
+                  <GitHubIcon />
+                  <span>Continue with GitHub</span>
+                </button>
+                <p className="lg-note">You&rsquo;ll be redirected to GitHub to sign in.</p>
+              </>
             )}
           </div>
 
@@ -410,27 +176,6 @@ export default function LoginPage({
             <BackendStatusIndicator />
           </div>
         </section>
-
-        <aside className="lg-panel" aria-label="What happens after you sign in">
-          <div className="lg-panel-inner">
-            <p className="lg-panel-kicker">Why Fire Crow</p>
-            <h2>Every audit ends in a record, not a guess.</h2>
-            <ul className="lg-points">
-              <li>
-                <strong>Your code is deleted after the run.</strong>
-                <span>Scanners get a read-only copy in a disposable sandbox. Network access is blocked or filtered per scanner.</span>
-              </li>
-              <li>
-                <strong>The score comes from findings only.</strong>
-                <span>The same findings always give the same score. AI summaries can&rsquo;t change it.</span>
-              </li>
-              <li>
-                <strong>A failed scan says so.</strong>
-                <span>If a scanner times out or is unavailable, the report is marked partial instead of clean.</span>
-              </li>
-            </ul>
-          </div>
-        </aside>
       </main>
     </div>
   );

@@ -11,19 +11,11 @@ const app = readAppCorpus();
 const loginCss = readFileSync(join(SRC, 'login-site.css'), 'utf8');
 
 describe('LoginPage structural & a11y standards', () => {
-  it('exposes accessible input controls with labels and describedby error links', () => {
-    assert.ok(loginPage.includes('id="lg-identifier"'), 'identifier input id missing');
-    assert.ok(loginPage.includes('id="lg-password"'), 'password input id missing');
+  it('exposes the conditional MFA control with label and describedby error links', () => {
+    assert.ok(loginPage.includes('id="lg-mfa-code"'), 'MFA input id missing');
+    assert.ok(loginPage.includes('htmlFor="lg-mfa-code"'), 'MFA label association missing');
     assert.ok(loginPage.includes('aria-describedby'), 'error description linkage missing');
     assert.ok(loginPage.includes('aria-invalid='), 'aria-invalid binding missing');
-    assert.ok(loginPage.includes('htmlFor={id}'), 'field label association missing');
-  });
-
-  it('exposes an accessible password visibility toggle with aria state', () => {
-    assert.ok(loginPage.includes('lg-pw'), 'password toggle wrapper missing');
-    assert.ok(loginPage.includes('aria-label={showPassword'), 'toggle aria-label missing');
-    assert.ok(loginPage.includes('aria-pressed={showPassword}'), 'toggle aria-pressed state missing');
-    assert.ok(loginPage.includes("showPassword ? 'text' : 'password'"), 'password type toggle condition missing');
   });
 
   it('announces errors with alert roles', () => {
@@ -34,24 +26,41 @@ describe('LoginPage structural & a11y standards', () => {
     assert.ok(loginPage.includes('disabled={isSubmitting}'), 'submit button disabled guard missing');
   });
 
-  it('offers GitHub and password sign-in and links back to the landing page', () => {
+  it('offers GitHub-only sign-in and links back to the landing page', () => {
     assert.ok(loginPage.includes('onGitHubLogin'), 'GitHub sign-in missing');
     assert.ok(loginPage.includes('onNavigateLanding'), 'landing navigation missing');
+    assert.ok(loginPage.includes('Continue with GitHub'), 'GitHub sign-in action missing');
+    assert.ok(loginPage.includes('You&rsquo;ll be redirected to GitHub'), 'redirect disclosure missing');
   });
 
-  it('states the three engineering guarantees in plain language', () => {
-    assert.ok(loginPage.includes('Your code is deleted after the run.'), 'code retention guarantee missing');
-    assert.ok(loginPage.includes('The score comes from findings only.'), 'deterministic score guarantee missing');
-    assert.ok(loginPage.includes('A failed scan says so.'), 'failure honesty guarantee missing');
+  it('renders no password, registration, or local credential forms', () => {
+    for (const removed of [
+      'lg-identifier',
+      'lg-password',
+      'lg-reg-',
+      'onPasswordLogin',
+      'onRegister',
+      'type="password"',
+      'showPassword',
+    ]) {
+      assert.ok(!loginPage.includes(removed), `password auth UI must not remain: ${removed}`);
+    }
   });
 });
 
-describe('App.tsx integration with credentials & session routing', () => {
-  it('wires onPasswordLogin and onRegister handlers to LoginPage', () => {
-    assert.ok(app.includes('onPasswordLogin={handlePasswordLogin}'), 'onPasswordLogin binding missing');
-    assert.ok(app.includes('onRegister={handleRegister}'), 'onRegister binding missing');
-    assert.ok(app.includes('const handlePasswordLogin'), 'handlePasswordLogin implementation missing');
-    assert.ok(app.includes('const handleRegister'), 'handleRegister implementation missing');
+describe('App.tsx integration with GitHub OAuth & session routing', () => {
+  it('wires GitHub OAuth as the only sign-in path', () => {
+    assert.ok(app.includes('onGitHubLogin={handleGitHubLogin}'), 'onGitHubLogin binding missing');
+    assert.ok(app.includes('const handleGitHubLogin'), 'handleGitHubLogin implementation missing');
+    assert.ok(app.includes('/auth/github'), 'GitHub OAuth redirect missing');
+    for (const removed of [
+      'onPasswordLogin={handlePasswordLogin}',
+      'onRegister={handleRegister}',
+      'const handlePasswordLogin',
+      'const handleRegister',
+    ]) {
+      assert.ok(!app.includes(removed), `password auth wiring must not remain: ${removed}`);
+    }
   });
 
   it('preserves return-to destination redirect on unauthenticated console access', () => {
@@ -82,15 +91,20 @@ describe('login-site.css responsive styling & scoping', () => {
   it('scopes all styles under lg- classes', () => {
     assert.ok(loginCss.includes('.lg-grid'), '.lg-grid missing');
     assert.ok(loginCss.includes('.lg-form-side'), '.lg-form-side missing');
-    assert.ok(loginCss.includes('.lg-panel'), '.lg-panel missing');
+    assert.ok(loginCss.includes('.lg-github'), '.lg-github missing');
   });
 
-  it('collapses to one column on small screens', () => {
-    assert.ok(loginCss.includes('@media (max-width: 900px)'), 'mobile media query missing');
+  it('adapts to small screens', () => {
+    assert.match(loginCss, /@media \(max-width: \d+px\)/, 'mobile media query missing');
   });
 
   it('keeps visible keyboard focus', () => {
     assert.ok(loginCss.includes(':focus-visible'), 'focus-visible styling missing');
+  });
+
+  it('animates smoothly while respecting reduced motion', () => {
+    assert.match(loginCss, /@keyframes/, 'entrance animation keyframes missing');
+    assert.match(loginCss, /@media \(prefers-reduced-motion: no-preference\)/);
   });
 });
 
