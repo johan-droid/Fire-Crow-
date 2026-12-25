@@ -19,6 +19,8 @@ pub enum WorkerTask {
         custom_email: Option<String>,
         /// Pinned snapshot from the submission contract, if the caller gave one.
         requested_sha: Option<String>,
+        /// Installation that authorized a private repository scan, if any.
+        installation_id: Option<i64>,
     },
     Housekeeping,
 }
@@ -56,6 +58,50 @@ pub async fn resolve_github_token(pool: &PgPool, settings: &Settings, user_id: &
         Err(e) => {
             warn!("Worker: GitHub token decrypt failed, using platform token: {e:?}");
             platform
+        }
+    }
+}
+
+/// Resolve the credential for one job. A job with a verified installation
+/// reference always uses a freshly minted, short-lived installation token —
+/// never the platform token or a stale credential. If the installation is
+/// unusable or token exchange fails, the job gets no credential and the fetch
+/// phase reports an honest access failure instead of scanning with the wrong
+/// identity.
+pub async fn resolve_github_token_for_job(
+    pool: &PgPool,
+    settings: &Settings,
+    user_id: &str,
+    installation_id: Option<i64>,
+) -> String {
+    let Some(installation_id) = installation_id.filter(|id| *id > 0) else {
+        return resolve_github_token(pool, settings, user_id).await;
+    };
+    let identity = match crate::services::github_app::AppIdentity::from_settings(settings) {
+        Ok(Some(identity)) => identity,
+        _ => {
+            warn!("Worker: installation-scoped job without a configured GitHub App");
+            return String::new();
+        }
+    };
+    match crate::services::github_app::installation_usable(pool, installation_id).await {
+        Ok(true) => {}
+        _ => {
+            warn!("Worker: installation {installation_id} is revoked or suspended");
+            return String::new();
+        }
+    }
+    match crate::services::github_app::exchange_installation_token(
+        &crate::agents::fetch::github_api_base(),
+        &identity,
+        installation_id,
+    )
+    .await
+    {
+        Ok(token) => token.token().to_string(),
+        Err(error) => {
+            warn!("Worker: installation token exchange failed for {installation_id}: {error}");
+            String::new()
         }
     }
 }
@@ -368,11 +414,13 @@ impl WorkerTask {
                 repo_branch,
                 custom_email,
                 requested_sha,
+                installation_id,
             } => {
-                // Same resolution as the pool loop below: the owner's token
-                // when present, the platform token otherwise. Neither funnel
-                // may drift from the other.
-                let token = resolve_github_token(pool, settings, &user_id).await;
+                // Same resolution as the pool loop below: installation token
+                // for installation-authorized jobs, otherwise the owner's
+                // token or the platform token. Neither funnel may drift.
+                let token =
+                    resolve_github_token_for_job(pool, settings, &user_id, installation_id).await;
                 run_audit_job(
                     pool,
                     &job_id,
@@ -549,7 +597,13 @@ impl WorkerPool {
                 // One shared job-run path (timeout, execution, and the guarded
                 // failure write all live in `run_audit_job`), with the same
                 // token resolution as `WorkerTask::execute`.
-                let token = resolve_github_token(&pool, &settings, &job.user_id).await;
+                let token = resolve_github_token_for_job(
+                    &pool,
+                    &settings,
+                    &job.user_id,
+                    job.github_installation_id,
+                )
+                .await;
                 run_audit_job(
                     &pool,
                     &job.id,

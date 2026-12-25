@@ -97,6 +97,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .nest(
             "/github",
             crate::api::routes_github::router()
+                .merge(crate::api::routes_github_app::router())
                 .layer(crate::middleware::rate_limit::rate_limiter("30/minute")),
         )
 }

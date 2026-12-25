@@ -99,6 +99,10 @@ pub struct Settings {
     /// unverified acceptance.
     #[serde(default)]
     pub github_app_webhook_secret: String,
+    /// Public GitHub App slug used to build the official installation URL
+    /// (`https://github.com/apps/{slug}/installations/new`). Not secret.
+    #[serde(default)]
+    pub github_app_slug: String,
     #[serde(default)]
     pub resend_api_key: String,
     /// Sender address for the Resend transport (`RESEND_FROM_EMAIL`).
@@ -245,6 +249,7 @@ impl std::fmt::Debug for Settings {
             .field("github_app_id", &self.github_app_id)
             .field("github_app_private_key", &HIDDEN)
             .field("github_app_webhook_secret", &HIDDEN)
+            .field("github_app_slug", &self.github_app_slug)
             .field("resend_api_key", &HIDDEN)
             .field("resend_from_email", &self.resend_from_email)
             .field("sender_email", &self.sender_email)
@@ -268,7 +273,10 @@ impl std::fmt::Debug for Settings {
             .field("gemini_max_prompt_chars", &self.gemini_max_prompt_chars)
             .field("max_active_jobs_per_user", &self.max_active_jobs_per_user)
             .field("max_concurrent_scans", &self.max_concurrent_scans)
-            .field("max_scans_per_hour_per_user", &self.max_scans_per_hour_per_user)
+            .field(
+                "max_scans_per_hour_per_user",
+                &self.max_scans_per_hour_per_user,
+            )
             .field("scanner_timeout_secs", &self.scanner_timeout_secs)
             .field("osv_egress_proxy", &self.osv_egress_proxy)
             .field(
@@ -1085,9 +1093,15 @@ mod free_tier_security_config_tests {
 
     #[test]
     fn requires_tls_for_external_postgres_urls() {
-        assert!(Settings::database_url_has_required_tls("postgres://u:p@localhost:5432/db"));
-        assert!(Settings::database_url_has_required_tls("postgres://u:p@127.0.0.1:5432/db"));
-        assert!(Settings::database_url_has_required_tls("postgres://u:p@dpg-abc123-a/firecrow"));
+        assert!(Settings::database_url_has_required_tls(
+            "postgres://u:p@localhost:5432/db"
+        ));
+        assert!(Settings::database_url_has_required_tls(
+            "postgres://u:p@127.0.0.1:5432/db"
+        ));
+        assert!(Settings::database_url_has_required_tls(
+            "postgres://u:p@dpg-abc123-a/firecrow"
+        ));
         assert!(!Settings::database_url_has_required_tls(
             "postgres://u:p@ep-example.neon.tech/neondb"
         ));

@@ -973,3 +973,633 @@ async fn verify_installation_repo(
         repo,
     ))
 }
+
+// ---------------------------------------------------------------------------
+// GitHub App installation OAuth-style flow and repository persistence.
+// ---------------------------------------------------------------------------
+
+/// Public, non-secret metadata for a repository authorized through an
+/// installation. The immutable numeric GitHub repository ID is canonical.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+pub struct GithubRepoInfo {
+    pub repository_id: i64,
+    pub owner: String,
+    pub name: String,
+    pub full_name: String,
+    pub visibility: String,
+    pub default_branch: String,
+    pub html_url: String,
+    pub installation_id: i64,
+    pub authorized: bool,
+}
+
+/// What GitHub reports for one installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubInstallationInfo {
+    pub installation_id: i64,
+    pub account_id: i64,
+    pub account_login: String,
+    pub account_type: String,
+    pub suspended: bool,
+}
+
+/// One installation owned by a Fire Crow user, with repository and status
+/// metadata for the dashboard.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct GithubInstallationSummary {
+    pub installation_id: i64,
+    pub account_id: i64,
+    pub account_login: String,
+    pub account_type: String,
+    pub suspended: bool,
+    pub created_at: chrono::NaiveDateTime,
+    pub updated_at: chrono::NaiveDateTime,
+    pub authorized_repository_count: i64,
+    pub last_verified_at: Option<chrono::NaiveDateTime>,
+}
+
+const INSTALL_STATE_TTL_MINUTES: i64 = 10;
+const GITHUB_API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const GITHUB_RESPONSE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const REPO_PAGES_MAX: usize = 10;
+const REPO_PAGE_SIZE: usize = 100;
+
+/// Create a short-lived, unpredictable, single-use state for the GitHub App
+/// installation flow. Bound to the authenticated Fire Crow user.
+pub async fn create_installation_state(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    return_path: Option<&str>,
+) -> Result<String> {
+    use base64::Engine as _;
+    use rand::RngCore;
+    if user_id.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "installation state requires a user".into(),
+        ));
+    }
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let state = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let expires_at =
+        (chrono::Utc::now() + chrono::Duration::minutes(INSTALL_STATE_TTL_MINUTES)).naive_utc();
+    sqlx::query(
+        "INSERT INTO github_installation_states (state, user_id, return_path, expires_at)
+         VALUES ($1,$2,$3,$4)",
+    )
+    .bind(&state)
+    .bind(user_id)
+    .bind(return_path)
+    .bind(expires_at)
+    .execute(pool)
+    .await
+    .map_err(AppError::Database)?;
+    // Opportunistic cleanup of expired, unused states.
+    let _ = sqlx::query("DELETE FROM github_installation_states WHERE expires_at < NOW()")
+        .execute(pool)
+        .await;
+    Ok(state)
+}
+
+/// Consume a state exactly once. Returns the bound user and return path.
+pub async fn consume_installation_state(
+    pool: &sqlx::PgPool,
+    state: &str,
+) -> Result<Option<(String, Option<String>)>> {
+    if state.trim().is_empty() || state.len() > 256 {
+        return Ok(None);
+    }
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "UPDATE github_installation_states
+            SET consumed_at = NOW()
+          WHERE state = $1 AND consumed_at IS NULL AND expires_at > NOW()
+          RETURNING user_id, return_path",
+    )
+    .bind(state)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::Database)?;
+    Ok(row)
+}
+
+async fn bounded_json_response(
+    response: reqwest::Response,
+    what: &str,
+) -> Result<serde_json::Value> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > GITHUB_RESPONSE_MAX_BYTES as u64)
+    {
+        return Err(AppError::PayloadTooLarge);
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| AppError::HttpClientError(format!("{what} response unreadable")))?;
+    if bytes.len() > GITHUB_RESPONSE_MAX_BYTES {
+        return Err(AppError::PayloadTooLarge);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::Internal(format!("{what} response was not valid JSON")))
+}
+
+/// Verify an installation exists and read its identity through the App JWT.
+pub async fn fetch_installation_info(
+    base_url: &str,
+    identity: &AppIdentity,
+    installation_id: i64,
+) -> Result<GithubInstallationInfo> {
+    if installation_id <= 0 {
+        return Err(AppError::NotFound("GitHub installation is unknown".into()));
+    }
+    let jwt = identity.mint_jwt(chrono::Utc::now())?;
+    let client = reqwest::Client::builder()
+        .timeout(GITHUB_API_TIMEOUT)
+        .user_agent("FireCrow-Scanner/1.0")
+        .build()
+        .map_err(|_| AppError::Internal("GitHub App lookup is unavailable".into()))?;
+    let response = client
+        .get(format!(
+            "{}/app/installations/{installation_id}",
+            base_url.trim_end_matches('/')
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("Authorization", format!("Bearer {jwt}"))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                AppError::Timeout("GitHub installation lookup timed out".into())
+            } else {
+                AppError::HttpClientError("GitHub installation lookup failed".into())
+            }
+        })?;
+    let status = response.status().as_u16();
+    if status == 404 {
+        return Err(AppError::NotFound("GitHub installation is unknown".into()));
+    }
+    if status == 401 {
+        return Err(AppError::Unauthorized(
+            "GitHub rejected the App credential".into(),
+        ));
+    }
+    if status != 200 {
+        return Err(AppError::HttpClientError(format!(
+            "GitHub installation lookup returned HTTP {status}"
+        )));
+    }
+    let body = bounded_json_response(response, "GitHub installation").await?;
+    let account = body
+        .get("account")
+        .ok_or_else(|| AppError::Internal("GitHub installation has no account".into()))?;
+    let account_id = account
+        .get("id")
+        .and_then(|value| value.as_i64())
+        .filter(|id| *id > 0)
+        .ok_or_else(|| AppError::Internal("GitHub installation has no account ID".into()))?;
+    let account_login = account
+        .get("login")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|login| !login.is_empty() && login.len() <= 255)
+        .ok_or_else(|| AppError::Internal("GitHub installation has no account login".into()))?
+        .to_string();
+    let account_type = account
+        .get("type")
+        .and_then(|value| value.as_str())
+        .filter(|kind| matches!(*kind, "User" | "Organization"))
+        .ok_or_else(|| {
+            AppError::Internal("GitHub installation has an unknown account type".into())
+        })?
+        .to_string();
+    Ok(GithubInstallationInfo {
+        installation_id,
+        account_id,
+        account_login,
+        account_type,
+        suspended: body
+            .get("suspended_at")
+            .map(|value| !value.is_null())
+            .unwrap_or(false),
+    })
+}
+
+/// Prove the linked GitHub user can see this installation. The user's OAuth
+/// token (already linked to their Fire Crow account) is the authority; the
+/// App JWT is never exposed and no repository permission is implied by login.
+pub async fn verify_user_installation_membership(
+    base_url: &str,
+    user_github_token: &str,
+    installation_id: i64,
+) -> Result<()> {
+    if installation_id <= 0 {
+        return Err(AppError::NotFound("GitHub installation is unknown".into()));
+    }
+    if user_github_token.trim().is_empty() {
+        return Err(AppError::Forbidden(
+            "Sign in with GitHub to link your GitHub account before connecting repositories".into(),
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(GITHUB_API_TIMEOUT)
+        .user_agent("FireCrow-Scanner/1.0")
+        .build()
+        .map_err(|_| AppError::Internal("GitHub membership check is unavailable".into()))?;
+    for page in 1..=5 {
+        let response = client
+            .get(format!(
+                "{}/user/installations?per_page={REPO_PAGE_SIZE}&page={page}",
+                base_url.trim_end_matches('/')
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(
+                "Authorization",
+                format!("Bearer {}", user_github_token.trim()),
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    AppError::Timeout("GitHub installation membership check timed out".into())
+                } else {
+                    AppError::HttpClientError("GitHub installation membership check failed".into())
+                }
+            })?;
+        let status = response.status().as_u16();
+        if status == 401 {
+            return Err(AppError::Unauthorized(
+                "Your GitHub session expired. Reconnect GitHub to continue.".into(),
+            ));
+        }
+        if status != 200 {
+            return Err(AppError::HttpClientError(format!(
+                "GitHub installation membership check returned HTTP {status}"
+            )));
+        }
+        let body = bounded_json_response(response, "GitHub user installations").await?;
+        let items = body
+            .get("installations")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if items
+            .iter()
+            .any(|item| item.get("id").and_then(|value| value.as_i64()) == Some(installation_id))
+        {
+            return Ok(());
+        }
+        if items.len() < REPO_PAGE_SIZE {
+            break;
+        }
+    }
+    Err(AppError::Forbidden(
+        "This GitHub installation is not accessible from your linked GitHub account".into(),
+    ))
+}
+
+fn parse_repo_entry(item: &serde_json::Value, installation_id: i64) -> Option<GithubRepoInfo> {
+    let repository_id = item.get("id").and_then(|value| value.as_i64())?;
+    if repository_id <= 0 {
+        return None;
+    }
+    let full_name = item
+        .get("full_name")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.len() <= 512)?;
+    let owner = item
+        .get("owner")
+        .and_then(|owner| owner.get("login"))
+        .and_then(|value| value.as_str())
+        .or_else(|| full_name.split_once('/').map(|(owner, _)| owner))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let name = item
+        .get("name")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            full_name
+                .split_once('/')
+                .map(|(_, name)| name)
+                .unwrap_or("")
+        });
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    let private = item
+        .get("private")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(item.get("visibility").and_then(|value| value.as_str()) != Some("public"));
+    let default_branch = item
+        .get("default_branch")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .unwrap_or("main")
+        .to_string();
+    let html_url = item
+        .get("html_url")
+        .and_then(|value| value.as_str())
+        .filter(|url| url.starts_with("https://github.com/"))
+        .unwrap_or("")
+        .to_string();
+    Some(GithubRepoInfo {
+        repository_id,
+        owner,
+        name: name.to_string(),
+        full_name: full_name.to_string(),
+        visibility: if private { "private" } else { "public" }.to_string(),
+        default_branch,
+        html_url,
+        installation_id,
+        authorized: true,
+    })
+}
+
+/// List repositories the installation can currently access, through a
+/// short-lived installation token (memory only).
+pub async fn fetch_installation_repositories(
+    base_url: &str,
+    identity: &AppIdentity,
+    installation_id: i64,
+) -> Result<Vec<GithubRepoInfo>> {
+    let token = exchange_installation_token(base_url, identity, installation_id).await?;
+    let client = reqwest::Client::builder()
+        .timeout(GITHUB_API_TIMEOUT)
+        .user_agent("FireCrow-Scanner/1.0")
+        .build()
+        .map_err(|_| AppError::Internal("GitHub repository lookup is unavailable".into()))?;
+    let mut repos = Vec::new();
+    for page in 1..=REPO_PAGES_MAX {
+        let response = client
+            .get(format!(
+                "{}/installation/repositories?per_page={REPO_PAGE_SIZE}&page={page}",
+                base_url.trim_end_matches('/')
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", format!("Bearer {}", token.token()))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    AppError::Timeout("GitHub repository lookup timed out".into())
+                } else {
+                    AppError::HttpClientError("GitHub repository lookup failed".into())
+                }
+            })?;
+        let status = response.status().as_u16();
+        if status == 401 || status == 403 || status == 404 {
+            return Err(AppError::NotFound(
+                "GitHub installation is unknown, revoked, or suspended".into(),
+            ));
+        }
+        if status != 200 {
+            return Err(AppError::HttpClientError(format!(
+                "GitHub repository lookup returned HTTP {status}"
+            )));
+        }
+        let body = bounded_json_response(response, "GitHub installation repositories").await?;
+        let items = body
+            .get("repositories")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for item in &items {
+            if let Some(repo) = parse_repo_entry(item, installation_id) {
+                repos.push(repo);
+            }
+        }
+        if items.len() < REPO_PAGE_SIZE {
+            break;
+        }
+    }
+    repos.sort_by(|a, b| a.full_name.to_lowercase().cmp(&b.full_name.to_lowercase()));
+    repos.dedup_by(|a, b| a.repository_id == b.repository_id);
+    Ok(repos)
+}
+
+/// Persist the installation's currently authorized repositories. Any repository
+/// previously stored but no longer returned by GitHub is marked unauthorized,
+/// so it disappears from scans immediately after removal/revocation.
+pub async fn sync_installation_repositories(
+    pool: &sqlx::PgPool,
+    installation_id: i64,
+    repos: &[GithubRepoInfo],
+) -> Result<usize> {
+    let mut tx = pool.begin().await.map_err(AppError::Database)?;
+    // Only de-authorize the rows GitHub says are gone. Old metadata stays for
+    // historical report references, but `authorized=false` blocks new scans.
+    sqlx::query(
+        "UPDATE github_installation_repositories
+            SET authorized = false, updated_at = NOW()
+          WHERE installation_id = $1
+            AND NOT (repository_id = ANY($2))",
+    )
+    .bind(installation_id)
+    .bind(
+        repos
+            .iter()
+            .map(|repo| repo.repository_id)
+            .collect::<Vec<_>>(),
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::Database)?;
+
+    for repo in repos {
+        sqlx::query(
+            "INSERT INTO github_installation_repositories
+                (installation_id, repository_id, owner, name, full_name, visibility,
+                 default_branch, html_url, authorized, last_verified_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,true,NOW(),NOW())
+             ON CONFLICT (installation_id, repository_id) DO UPDATE SET
+                owner = EXCLUDED.owner,
+                name = EXCLUDED.name,
+                full_name = EXCLUDED.full_name,
+                visibility = EXCLUDED.visibility,
+                default_branch = EXCLUDED.default_branch,
+                html_url = EXCLUDED.html_url,
+                authorized = true,
+                last_verified_at = NOW(),
+                updated_at = NOW()",
+        )
+        .bind(installation_id)
+        .bind(repo.repository_id)
+        .bind(&repo.owner)
+        .bind(&repo.name)
+        .bind(&repo.full_name)
+        .bind(&repo.visibility)
+        .bind(&repo.default_branch)
+        .bind(&repo.html_url)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::Database)?;
+    }
+    tx.commit().await.map_err(AppError::Database)?;
+    Ok(repos.len())
+}
+
+/// Apply repository add/remove webhook actions without trusting names.
+pub async fn apply_installation_repo_event(
+    pool: &sqlx::PgPool,
+    installation_id: i64,
+    action: &str,
+    repositories: &[serde_json::Value],
+) -> Result<()> {
+    if installation_id <= 0 {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await.map_err(AppError::Database)?;
+    for item in repositories {
+        let Some(repo) = parse_repo_entry(item, installation_id) else {
+            continue;
+        };
+        if action == "removed" {
+            sqlx::query(
+                "UPDATE github_installation_repositories
+                    SET authorized = false, updated_at = NOW()
+                  WHERE installation_id = $1 AND repository_id = $2",
+            )
+            .bind(installation_id)
+            .bind(repo.repository_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        } else if action == "added" {
+            sqlx::query(
+                "INSERT INTO github_installation_repositories
+                    (installation_id, repository_id, owner, name, full_name, visibility,
+                     default_branch, html_url, authorized, last_verified_at, updated_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,true,NOW(),NOW())
+                 ON CONFLICT (installation_id, repository_id) DO UPDATE SET
+                    owner = EXCLUDED.owner, name = EXCLUDED.name,
+                    full_name = EXCLUDED.full_name, visibility = EXCLUDED.visibility,
+                    default_branch = EXCLUDED.default_branch, html_url = EXCLUDED.html_url,
+                    authorized = true, last_verified_at = NOW(), updated_at = NOW()",
+            )
+            .bind(installation_id)
+            .bind(repo.repository_id)
+            .bind(&repo.owner)
+            .bind(&repo.name)
+            .bind(&repo.full_name)
+            .bind(&repo.visibility)
+            .bind(&repo.default_branch)
+            .bind(&repo.html_url)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        }
+    }
+    tx.commit().await.map_err(AppError::Database)?;
+    Ok(())
+}
+
+/// Installations owned by a Fire Crow user, with status and counts.
+pub async fn list_user_installations(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+) -> Result<Vec<GithubInstallationSummary>> {
+    sqlx::query_as::<_, GithubInstallationSummary>(
+        "SELECT gi.installation_id, gi.account_id, gi.account_login, gi.account_type,
+                gi.suspended, gi.created_at, gi.updated_at,
+                (SELECT COUNT(*) FROM github_installation_repositories r
+                  WHERE r.installation_id = gi.installation_id AND r.authorized)::bigint
+                    AS authorized_repository_count,
+                (SELECT MAX(r.last_verified_at) FROM github_installation_repositories r
+                  WHERE r.installation_id = gi.installation_id) AS last_verified_at
+           FROM github_installations gi
+          WHERE gi.installed_by_user_id = $1
+          ORDER BY gi.created_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::Database)
+}
+
+/// Authorized repositories for one owned installation.
+pub async fn list_installation_repositories_for_user(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    installation_id: i64,
+) -> Result<Vec<GithubRepoInfo>> {
+    if installation_id <= 0 {
+        return Err(AppError::NotFound("GitHub installation not found".into()));
+    }
+    let owner: Option<(String,)> = sqlx::query_as(
+        "SELECT installed_by_user_id FROM github_installations WHERE installation_id = $1",
+    )
+    .bind(installation_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::Database)?;
+    match owner {
+        Some((owner,)) if owner == user_id => {}
+        _ => return Err(AppError::NotFound("GitHub installation not found".into())),
+    }
+    sqlx::query_as::<_, GithubRepoInfo>(
+        "SELECT repository_id, owner, name, full_name, visibility, default_branch,
+                html_url, installation_id, authorized
+           FROM github_installation_repositories
+          WHERE installation_id = $1 AND authorized = true
+          ORDER BY lower(full_name)",
+    )
+    .bind(installation_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::Database)
+}
+
+/// Every currently authorized repository across the user's usable
+/// installations.
+pub async fn list_user_authorized_repositories(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+) -> Result<Vec<GithubRepoInfo>> {
+    sqlx::query_as::<_, GithubRepoInfo>(
+        "SELECT r.repository_id, r.owner, r.name, r.full_name, r.visibility,
+                r.default_branch, r.html_url, r.installation_id, r.authorized
+           FROM github_installation_repositories r
+           JOIN github_installations gi ON gi.installation_id = r.installation_id
+          WHERE gi.installed_by_user_id = $1
+            AND gi.suspended = false
+            AND r.authorized = true
+          ORDER BY lower(r.full_name)",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::Database)
+}
+
+/// Resolve an authorized repository record owned by `user_id` by full name.
+pub async fn find_authorized_repository(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<Option<(i64, i64)>> {
+    let full_name = format!("{}/{}", owner.trim(), repo.trim());
+    sqlx::query_as::<_, (i64, i64)>(
+        "SELECT r.installation_id, r.repository_id
+           FROM github_installation_repositories r
+           JOIN github_installations gi ON gi.installation_id = r.installation_id
+          WHERE gi.installed_by_user_id = $1
+            AND gi.suspended = false
+            AND r.authorized = true
+            AND lower(r.full_name) = lower($2)
+          ORDER BY r.last_verified_at DESC
+          LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(&full_name)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::Database)
+}

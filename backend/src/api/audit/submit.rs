@@ -9,6 +9,13 @@ pub async fn submit_audit(
     user: crate::middleware::auth::AuthenticatedUser,
     Json(req): Json<SubmitJobRequest>,
 ) -> Result<Json<JobResponse>> {
+    // Repository authorization: when the GitHub App is configured, a private
+    // repository is scanned only through an owned, non-suspended installation
+    // that GitHub still authorizes for exactly this repository. Verified
+    // immediately before queueing; public repositories remain scannable.
+    let (installation_ref, repository_ref) =
+        authorize_repository_for_submission(&state, &user.user_id, &req.repo_url).await?;
+
     // One door: URL validation, SHA shape, and the backpressure gate all live
     // in `create_audit_job`, shared with webhook-created jobs.
     let job_id = create_audit_job_with_quota(
@@ -23,6 +30,19 @@ pub async fn submit_audit(
         None,
     )
     .await?;
+    if let Some(installation_id) = installation_ref {
+        sqlx::query(
+            "UPDATE audit_jobs SET github_installation_id=$1, github_repository_id=$2
+              WHERE id=$3 AND user_id=$4",
+        )
+        .bind(installation_id)
+        .bind(repository_ref)
+        .bind(&job_id)
+        .bind(&user.user_id)
+        .execute(state.pool())
+        .await
+        .map_err(AppError::Database)?;
+    }
     let job: crate::models::AuditJob =
         sqlx::query_as::<_, crate::models::AuditJob>("SELECT * FROM audit_jobs WHERE id=$1")
             .bind(&job_id)
@@ -30,6 +50,81 @@ pub async fn submit_audit(
             .await
             .map_err(AppError::Database)?;
     Ok(Json(JobResponse::from(job)))
+}
+
+/// Authorize a repository for a user-submitted scan immediately before the job
+/// is created. Returns `(installation_id, repository_id)` when the scan must
+/// use an installation token. With the GitHub App configured, a repository
+/// without a live authorized installation must prove public visibility; any
+/// failure is fail-closed.
+async fn authorize_repository_for_submission(
+    state: &Arc<crate::AppState>,
+    user_id: &str,
+    repo_url: &str,
+) -> Result<(Option<i64>, Option<i64>)> {
+    use crate::services::github_app::{
+        exchange_installation_token, fetch_installation_repositories, find_authorized_repository,
+        sync_installation_repositories, AppIdentity,
+    };
+    let identity = match AppIdentity::from_settings(state.settings())? {
+        Some(identity) => identity,
+        None => return Ok((None, None)),
+    };
+    let Some((owner, repo)) = crate::agents::fetch::parse_github_owner_repo(repo_url) else {
+        return Ok((None, None));
+    };
+    let pool = state.pool();
+    let api_base = crate::agents::fetch::github_api_base();
+
+    if let Some((installation_id, repository_id)) =
+        find_authorized_repository(pool, user_id, &owner, &repo).await?
+    {
+        // Re-verify ownership, installation usability, and live repository
+        // membership immediately before queueing.
+        let installation = crate::services::github_app::get_installation(pool, installation_id)
+            .await?
+            .filter(|row| row.installed_by_user_id == user_id && !row.suspended)
+            .ok_or_else(|| {
+                AppError::Forbidden(
+                    "The GitHub installation authorizing this repository is suspended or no longer connected".into(),
+                )
+            })?;
+        let _ = installation;
+        let _token = exchange_installation_token(&api_base, &identity, installation_id)
+            .await
+            .map_err(|_| {
+                AppError::Forbidden(
+                    "GitHub no longer authorizes this installation. Reconnect the Fire Crow GitHub App.".into(),
+                )
+            })?;
+        let repos = fetch_installation_repositories(&api_base, &identity, installation_id).await?;
+        let expected = format!("{owner}/{repo}");
+        let still_authorized = repos.iter().any(|candidate| {
+            candidate.repository_id == repository_id
+                && candidate.full_name.eq_ignore_ascii_case(&expected)
+        });
+        if !still_authorized {
+            let _ = sync_installation_repositories(pool, installation_id, &repos).await;
+            return Err(AppError::Forbidden(
+                "This repository is no longer authorized by the GitHub installation. Update the repository selection in GitHub and reconnect.".into(),
+            ));
+        }
+        return Ok((Some(installation_id), Some(repository_id)));
+    }
+
+    // No installation authorization on record: only a public repository may be
+    // scanned in this state. The token is used only to ask GitHub visibility.
+    let token =
+        crate::workers::resolve_github_token_for_job(pool, state.settings(), user_id, None).await;
+    match crate::agents::fetch::check_repository_visibility(&token, &owner, &repo).await {
+        Ok(crate::agents::fetch::Visibility::Public) => Ok((None, None)),
+        Ok(crate::agents::fetch::Visibility::Private) => Err(AppError::Forbidden(
+            "This private repository is not authorized. Connect the Fire Crow GitHub App and select this repository before scanning.".into(),
+        )),
+        Err(_) => Err(AppError::Forbidden(
+            "Could not verify repository access. Connect the Fire Crow GitHub App and authorize this repository, or check that the repository is public.".into(),
+        )),
+    }
 }
 
 /// Attribution for a webhook-created job: which delivery produced it and
