@@ -12,7 +12,9 @@
 
 mod support;
 
-use firecrow_backend::orchestrator::execution::{begin_execution, reap_abandoned_execution};
+use firecrow_backend::orchestrator::execution::{
+    begin_execution, heartbeat, reap_abandoned_execution,
+};
 use sqlx::PgPool;
 
 #[sqlx::test(migrations = "./migrations")]
@@ -142,4 +144,52 @@ async fn a_dead_github_api_fails_the_fetch_without_staging_anything() {
     );
 
     std::env::remove_var("GITHUB_API_BASE_URL");
+}
+
+/// P1-3 regression: an aged execution whose lease receives a fresh heartbeat
+/// survives the 5-minute reaper cutoff; once ownership/heartbeats stop, the
+/// reaper recovers it cleanly.
+#[sqlx::test(migrations = "./migrations")]
+async fn periodic_heartbeat_prevents_false_reap_on_long_running_scan(pool: PgPool) {
+    use firecrow_backend::models::JobStatus;
+
+    let user = support::seed_user(&pool, "hb-worker").await;
+    let job = support::seed_job(&pool, &user.id, JobStatus::Running.as_str()).await;
+    let lease = begin_execution(&pool, &job).await.unwrap();
+
+    // Simulate an execution that started > 5 minutes ago (which would exceed
+    // the 5-minute reaper cutoff if no heartbeats arrived during `scan`).
+    sqlx::query(
+        "UPDATE audit_executions
+            SET started_at = NOW() - INTERVAL '10 minutes',
+                heartbeat_at = NOW() - INTERVAL '10 minutes'
+          WHERE id = $1",
+    )
+    .bind(&lease.execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Valid owner refreshes heartbeat (like `spawn_lease_guard` during scan).
+    assert!(
+        heartbeat(&pool, &lease.execution_id, &lease.owner_token)
+            .await
+            .unwrap(),
+        "valid owner must refresh heartbeat"
+    );
+    // Stale owner token is rejected.
+    assert!(
+        !heartbeat(&pool, &lease.execution_id, "wrong-owner-token")
+            .await
+            .unwrap(),
+        "wrong owner token must not refresh lease"
+    );
+
+    let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(5);
+    assert!(
+        !reap_abandoned_execution(&pool, &lease.execution_id, &cutoff, "reap check")
+            .await
+            .unwrap(),
+        "heartbeated execution must not be reaped despite aged started_at"
+    );
 }

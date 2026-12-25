@@ -856,6 +856,49 @@ fn canonical_summary(
     }
 }
 
+/// Validate that every expected scanner produced a terminal result.
+/// Any missing expected scanner is synthesized as a failed run so coverage
+/// becomes `partial`/`absent` and `security_score` stays `None`.
+pub fn ensure_expected_scanner_results(
+    results: &mut Vec<ScannerResult>,
+    expected: &[&str],
+    input: &crate::agents::scanner::ScanInput,
+) {
+    for &name in expected {
+        if results.iter().any(|r| r.scanner == name) {
+            continue;
+        }
+        let spec = match name {
+            "gitleaks" => crate::agents::scanner::Scanner::gitleaks(),
+            "semgrep" => crate::agents::scanner::Scanner::semgrep(),
+            "osv" => crate::agents::scanner::Scanner::osv(),
+            "cicd" => crate::scanners::cicd::cicd_scanner(),
+            other => crate::agents::scanner::Scanner {
+                name: Box::leak(other.to_string().into_boxed_str()),
+                version: "unknown",
+                mode: "unknown",
+                image: "unknown",
+                entrypoint: None,
+                command: Vec::new(),
+                parser: "unknown",
+                network: crate::services::sandbox::NetworkMode::None,
+                timeout_secs: 0,
+                resource_limits: crate::services::sandbox::ResourceLimits::default(),
+                extra_tmpfs: Vec::new(),
+                env: Vec::new(),
+                extra_mounts: Vec::new(),
+            },
+        };
+        results.push(crate::agents::scanner::failed_result(
+            &spec,
+            input,
+            format!("expected scanner {name} did not report a terminal result"),
+            serde_json::json!({ "detail": "missing_scanner_result" }),
+        ));
+    }
+    results.sort_by(|a, b| a.scanner.cmp(&b.scanner));
+}
+
 /// Coverage helper shared by the pipeline: usable findings are retained even
 /// when another scanner fails, and the score stays unavailable.
 pub fn aggregate_scan_results(
@@ -1018,4 +1061,46 @@ pub struct NormalizedPersisted {
     pub valid: Vec<Finding>,
     pub invalid: Vec<InvalidFinding>,
     pub duplicate_groups: usize,
+}
+
+#[cfg(test)]
+mod expected_scanner_tests {
+    use super::*;
+    use crate::agents::scanner::{success_result, ScanInput, Scanner};
+
+    #[test]
+    fn missing_expected_scanner_forces_partial_coverage_and_null_score() {
+        let input = ScanInput::from_dir(std::path::Path::new("."));
+        let mut results = vec![
+            success_result(
+                &Scanner::gitleaks(),
+                &input,
+                Vec::new(),
+                serde_json::json!({}),
+            ),
+            success_result(
+                &Scanner::semgrep(),
+                &input,
+                Vec::new(),
+                serde_json::json!({}),
+            ),
+            success_result(&Scanner::osv(), &input, Vec::new(), serde_json::json!({})),
+        ];
+        ensure_expected_scanner_results(
+            &mut results,
+            &crate::scanners::agent::SCANNER_AGENT_NAMES,
+            &input,
+        );
+        assert_eq!(results.len(), 4);
+        let refs: Vec<&ScannerResult> = results.iter().collect();
+        let (_findings, coverage, detail) = aggregate_scan_results(&refs);
+        assert!(!coverage.complete);
+        assert_eq!(coverage.status, CoverageStatus::Partial);
+        assert!(coverage.unsuccessful_scanners.contains_key("cicd"));
+        assert!(detail.unwrap_or_default().contains("cicd"));
+        assert_eq!(
+            crate::services::evidence_normalizer::score_findings_weighted(coverage.complete, &[]),
+            None
+        );
+    }
 }

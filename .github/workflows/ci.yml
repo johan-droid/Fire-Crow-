@@ -79,6 +79,9 @@ jobs:
             --test canonical_audit \
             --test report \
             --test scan_contract \
+            --test scanner_agents_real \
+            --test scanner_terminal_immutability \
+            --test github_installation_flow \
             -- --test-threads=1
 
   cli-workspace:

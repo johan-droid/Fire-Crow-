@@ -513,6 +513,41 @@ pub async fn execute_audit_job(
     Ok(state)
 }
 
+/// Poll cooperative cancellation (every 1s) and refresh the execution lease
+/// heartbeat (every 30s) during long phases so legitimate multi-minute scans
+/// are never reaped at the 5-minute threshold. If ownership is lost
+/// (`heartbeat` returns `false`), triggers `cancel_flag` and stops.
+fn spawn_lease_guard(
+    pool: &PgPool,
+    job_id: &str,
+    lease: &execution::ExecutionLease,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    let poll_pool = pool.clone();
+    let poll_job = job_id.to_string();
+    let exec_id = lease.execution_id.clone();
+    let owner_token = lease.owner_token.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut seconds_since_heartbeat = 0u64;
+        loop {
+            tick.tick().await;
+            if is_cancelled(&poll_pool, &poll_job).await.unwrap_or(false) {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            seconds_since_heartbeat += 1;
+            if seconds_since_heartbeat >= 30 {
+                seconds_since_heartbeat = 0;
+                if let Ok(false) = execution::heartbeat(&poll_pool, &exec_id, &owner_token).await {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    })
+}
+
 /// Run every analysis phase in order, short-circuiting on cancellation or error.
 ///
 /// Each phase goes through [`phase`], which brackets it with a `phase_ledger`
@@ -570,19 +605,7 @@ async fn run_pipeline(
             .map(str::to_string)
             .unwrap_or_else(github_token);
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let poll_flag = cancel_flag.clone();
-        let poll_pool = pool.clone();
-        let poll_job = job_id.to_string();
-        let poller = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                tick.tick().await;
-                if is_cancelled(&poll_pool, &poll_job).await.unwrap_or(false) {
-                    poll_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    break;
-                }
-            }
-        });
+        let poller = spawn_lease_guard(pool, job_id, lease, cancel_flag.clone());
         let out = crate::agents::fetch::fetch_repo_with_cancel(
             &state.repo_url,
             &state.repo_branch,
@@ -640,19 +663,7 @@ async fn run_pipeline(
     step!("scan", async {
         let sandbox = crate::services::sandbox::SandboxManager::new();
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let poll_flag = cancel_flag.clone();
-        let poll_pool = pool.clone();
-        let poll_job = job_id.to_string();
-        let poller = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                tick.tick().await;
-                if is_cancelled(&poll_pool, &poll_job).await.unwrap_or(false) {
-                    poll_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    break;
-                }
-            }
-        });
+        let poller = spawn_lease_guard(pool, job_id, lease, cancel_flag.clone());
         let snapshot = fetched.snapshot();
         let input = crate::agents::scanner::ScanInput {
             source_dir: fetched.path().to_path_buf(),
@@ -667,7 +678,7 @@ async fn run_pipeline(
             let flag = cancel_flag.clone();
             std::sync::Arc::new(move || flag.load(std::sync::atomic::Ordering::Relaxed))
         };
-        let results = crate::scanners::agent::run_scan_agents(
+        let scan_run = crate::scanners::agent::run_scan_agents(
             pool,
             job_id,
             lease,
@@ -678,6 +689,15 @@ async fn run_pipeline(
         )
         .await;
         poller.abort();
+        let mut results = scan_run?;
+
+        // Ensure every expected scanner identity produced a terminal result
+        // (even after panic/join errors) before calculating coverage/score.
+        canonical_audit::ensure_expected_scanner_results(
+            &mut results,
+            &crate::scanners::agent::SCANNER_AGENT_NAMES,
+            &input,
+        );
 
         // Scanning can legitimately take many minutes. Report liveness so the
         // reaper can tell a slow-but-healthy execution from a dead one, instead

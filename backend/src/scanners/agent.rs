@@ -489,11 +489,6 @@ fn mode_str(mode: ExecutionMode) -> &'static str {
     }
 }
 
-async fn docker_available() -> bool {
-    crate::api::routes_health::docker_daemon_reachable().await
-}
-
-/// Whether a scanner can actually execute in the configured backend.
 async fn agent_available(name: &str, mode: ExecutionMode) -> bool {
     if name == "cicd" {
         // Deterministic in-process scanner; no external binary or daemon.
@@ -501,7 +496,7 @@ async fn agent_available(name: &str, mode: ExecutionMode) -> bool {
     }
     match mode {
         ExecutionMode::Native => crate::services::native_exec::scanner_available(name),
-        ExecutionMode::Container => docker_available().await,
+        ExecutionMode::Container => crate::api::routes_health::container_scanner_ready(name).await,
     }
 }
 
@@ -553,7 +548,12 @@ pub async fn ensure_scanner_executions(
         .fetch_optional(pool)
         .await
         .map_err(AppError::Database)?;
-        let row_id = row_id.map(|(id,)| id).unwrap_or(id);
+        let row_id = row_id.map(|(id,)| id).ok_or_else(|| {
+            AppError::Internal(format!(
+                "scanner execution row missing after insert for {}",
+                descriptor.name
+            ))
+        })?;
         ids.insert(descriptor.name.clone(), row_id);
     }
     crate::orchestrator::state_machine::broadcast_scanner_progress(
@@ -566,6 +566,7 @@ pub async fn ensure_scanner_executions(
 }
 
 /// Underlying transition write, without broadcasting.
+/// Fails closed if zero rows are updated (missing row or rejected by immutability guard).
 #[allow(clippy::too_many_arguments)]
 pub async fn write_scanner_state(
     pool: &PgPool,
@@ -582,7 +583,7 @@ pub async fn write_scanner_state(
     let stage_text = stage.map(|value| value.as_str());
     let error_message = error_message.map(sanitize_message);
     let metadata_text = metadata.map(|value| value.to_string());
-    sqlx::query(
+    let res = sqlx::query(
         "UPDATE scanner_executions SET
             status = $3,
             progress_stage = COALESCE($4, progress_stage),
@@ -614,6 +615,12 @@ pub async fn write_scanner_state(
     .execute(pool)
     .await
     .map_err(AppError::Database)?;
+    if res.rows_affected() != 1 {
+        return Err(AppError::Internal(format!(
+            "scanner execution {id} state update affected {} rows (expected 1)",
+            res.rows_affected()
+        )));
+    }
     Ok(())
 }
 
@@ -631,8 +638,8 @@ async fn transition(
     error_code: Option<&str>,
     error_message: Option<&str>,
     metadata: Option<serde_json::Value>,
-) {
-    if let Err(error) = write_scanner_state(
+) -> Result<()> {
+    write_scanner_state(
         pool,
         id,
         audit_execution_id,
@@ -644,14 +651,9 @@ async fn transition(
         error_message,
         metadata,
     )
-    .await
-    {
-        tracing::warn!(
-            scanner_execution_id = id,
-            "scanner agent state write failed: {error}"
-        );
-    }
+    .await?;
     crate::orchestrator::state_machine::broadcast_scanner_progress(pool, job_id, event).await;
+    Ok(())
 }
 
 /// Map an adapter result onto the persisted terminal state and run the
@@ -674,6 +676,64 @@ async fn run_agent_task(
     task: AgentTask,
 ) -> ScannerResult {
     let spec = task.adapter.scanner_spec();
+    let row_id = task.row_id.clone();
+    match try_run_agent_task(
+        pool.clone(),
+        job_id.clone(),
+        audit_execution_id.clone(),
+        sandbox_mode,
+        snapshot,
+        input.clone(),
+        cancel,
+        task,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::error!(
+                scanner_execution_id = %row_id,
+                job_id = %job_id,
+                "scanner lifecycle persistence failed; aborting scanner: {error}"
+            );
+            let reason = format!("scanner lifecycle persistence failed: {error}");
+            let _ = transition(
+                &pool,
+                &row_id,
+                &audit_execution_id,
+                &job_id,
+                "scanner_failed",
+                ScannerExecutionStatus::Failed,
+                None,
+                None,
+                Some("unknown"),
+                Some("lifecycle_persistence_error"),
+                Some(&reason),
+                None,
+            )
+            .await;
+            failed_result(
+                &spec,
+                &input,
+                reason,
+                serde_json::json!({ "detail": "lifecycle_persistence_error" }),
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_run_agent_task(
+    pool: PgPool,
+    job_id: String,
+    audit_execution_id: String,
+    sandbox_mode: ExecutionMode,
+    snapshot: Option<crate::agents::fetch::RepoSnapshot>,
+    input: ScanInput,
+    cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    task: AgentTask,
+) -> Result<ScannerResult> {
+    let spec = task.adapter.scanner_spec();
     let name = task.descriptor.name.clone();
     let row_id = task.row_id.clone();
 
@@ -693,8 +753,8 @@ async fn run_agent_task(
             Some("scan was cancelled"),
             None,
         )
-        .await;
-        return result;
+        .await?;
+        return Ok(result);
     }
 
     // queued -> running, stage: preparing repository.
@@ -715,7 +775,7 @@ async fn run_agent_task(
             "execution_mode": mode_str(sandbox_mode),
         })),
     )
-    .await;
+    .await?;
 
     // Applicability: a genuinely inapplicable scanner is skipped, not failed
     // and not a clean zero-finding result.
@@ -741,8 +801,8 @@ async fn run_agent_task(
                 Some(reason),
                 Some(serde_json::json!({ "applicable": false })),
             )
-            .await;
-            return result;
+            .await?;
+            return Ok(result);
         }
     }
 
@@ -762,14 +822,15 @@ async fn run_agent_task(
         None,
         None,
     )
-    .await;
+    .await?;
     if !agent_available(&name, sandbox_mode).await {
         let reason = match sandbox_mode {
             ExecutionMode::Native => format!(
                 "scanner binary for {name} is not installed or not executable in native mode"
             ),
             ExecutionMode::Container => {
-                "container runtime (Docker) is unavailable for scanner execution".to_string()
+                "container runtime (Docker/authz/image/proxy) is unavailable for scanner execution"
+                    .to_string()
             }
         };
         let result = failed_result(
@@ -795,8 +856,8 @@ async fn run_agent_task(
             Some(&reason),
             Some(serde_json::json!({ "available": false })),
         )
-        .await;
-        return result;
+        .await?;
+        return Ok(result);
     }
 
     // Discovery stage.
@@ -817,7 +878,7 @@ async fn run_agent_task(
             "source_total_size": input.total_size,
         })),
     )
-    .await;
+    .await?;
 
     // Executing stage: external tool is opaque. The row stays Running here and
     // the progress API marks it indeterminate.
@@ -835,7 +896,7 @@ async fn run_agent_task(
         None,
         Some(serde_json::json!({ "indeterminate": true })),
     )
-    .await;
+    .await?;
 
     let result = task
         .adapter
@@ -863,7 +924,7 @@ async fn run_agent_task(
                 Some("scan was cancelled"),
                 None,
             )
-            .await;
+            .await?;
         }
         ScannerOutcome::Success { finding_count } => {
             // Parsing was performed by the adapter's strict parser; then the
@@ -883,7 +944,7 @@ async fn run_agent_task(
                 None,
                 None,
             )
-            .await;
+            .await?;
             transition(
                 &pool,
                 &row_id,
@@ -898,7 +959,7 @@ async fn run_agent_task(
                 None,
                 None,
             )
-            .await;
+            .await?;
             transition(
                 &pool,
                 &row_id,
@@ -913,7 +974,7 @@ async fn run_agent_task(
                 None,
                 None,
             )
-            .await;
+            .await?;
             transition(
                 &pool,
                 &row_id,
@@ -931,7 +992,7 @@ async fn run_agent_task(
                     "indeterminate": false,
                 })),
             )
-            .await;
+            .await?;
         }
         ScannerOutcome::Failed { reason } => {
             let detail = result
@@ -960,7 +1021,7 @@ async fn run_agent_task(
                 Some(&reason),
                 Some(serde_json::json!({ "detail": detail })),
             )
-            .await;
+            .await?;
         }
         ScannerOutcome::Timeout { limit_secs } => {
             transition(
@@ -977,7 +1038,7 @@ async fn run_agent_task(
                 Some(&format!("scanner exceeded its {limit_secs}s timeout")),
                 Some(serde_json::json!({ "timeout_secs": limit_secs })),
             )
-            .await;
+            .await?;
         }
         ScannerOutcome::Skipped => {
             let reason = result
@@ -999,17 +1060,17 @@ async fn run_agent_task(
                 Some(reason),
                 None,
             )
-            .await;
+            .await?;
         }
     }
-    result
+    Ok(result)
 }
 
 /// Execute all four scanner agents for one attempt with bounded concurrency,
 /// persisting every lifecycle transition and broadcasting real-time events.
 ///
-/// Always returns one result per configured adapter, in adapter order. A
-/// scanner failure never discards another scanner's successful result.
+/// Fails closed if initial lifecycle rows cannot be persisted.
+/// Always returns one terminal result per configured adapter, even on task panic.
 pub async fn run_scan_agents(
     pool: &PgPool,
     job_id: &str,
@@ -1018,28 +1079,51 @@ pub async fn run_scan_agents(
     input: &ScanInput,
     sandbox: &SandboxManager,
     cancel: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Vec<ScannerResult> {
+) -> Result<Vec<ScannerResult>> {
     let adapters: Vec<Arc<dyn ScannerAdapter>> = super::runner::default_adapters();
+    run_scan_agent_list(
+        pool, job_id, lease, snapshot, input, sandbox, cancel, adapters,
+    )
+    .await
+}
+
+/// Inner dispatcher parameterized on the adapter slice so tests can inject a
+/// panicking adapter and verify terminal persistence + partial coverage.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_scan_agent_list(
+    pool: &PgPool,
+    job_id: &str,
+    lease: &crate::orchestrator::execution::ExecutionLease,
+    snapshot: Option<&crate::agents::fetch::RepoSnapshot>,
+    input: &ScanInput,
+    sandbox: &SandboxManager,
+    cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    adapters: Vec<Arc<dyn ScannerAdapter>>,
+) -> Result<Vec<ScannerResult>> {
     let descriptors: Vec<ScannerDescriptor> = adapters
         .iter()
         .map(|adapter| ScannerDescriptor::from_adapter(adapter.as_ref()))
         .collect();
     let mode = sandbox.mode();
-    let row_ids = match ensure_scanner_executions(pool, lease, &descriptors, mode).await {
-        Ok(ids) => ids,
-        Err(error) => {
-            tracing::warn!(job_id, "could not persist scanner executions: {error}");
-            HashMap::new()
-        }
-    };
+    let row_ids = ensure_scanner_executions(pool, lease, &descriptors, mode).await?;
 
     let permits = Arc::new(Semaphore::new(max_concurrency()));
-    let mut handles = Vec::new();
+    struct SpawnedTask {
+        spec: Scanner,
+        name: String,
+        row_id: String,
+        handle: tokio::task::JoinHandle<ScannerResult>,
+    }
+    let mut spawned = Vec::with_capacity(adapters.len());
     for (adapter, descriptor) in adapters.into_iter().zip(descriptors) {
-        let row_id = row_ids
-            .get(&descriptor.name)
-            .cloned()
-            .unwrap_or_else(crate::utils::generate_uuid);
+        let row_id = row_ids.get(&descriptor.name).cloned().ok_or_else(|| {
+            AppError::Internal(format!(
+                "missing persisted scanner execution row for {}",
+                descriptor.name
+            ))
+        })?;
+        let spec = adapter.scanner_spec();
+        let name = descriptor.name.clone();
         let permits = Arc::clone(&permits);
         let pool = pool.clone();
         let job_id = job_id.to_string();
@@ -1050,9 +1134,9 @@ pub async fn run_scan_agents(
         let task = AgentTask {
             adapter,
             descriptor,
-            row_id,
+            row_id: row_id.clone(),
         };
-        handles.push(tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let _permit = permits.acquire_owned().await;
             run_agent_task(
                 pool,
@@ -1065,17 +1149,50 @@ pub async fn run_scan_agents(
                 task,
             )
             .await
-        }));
+        });
+        spawned.push(SpawnedTask {
+            spec,
+            name,
+            row_id,
+            handle,
+        });
     }
 
-    let mut results = Vec::with_capacity(handles.len());
-    for handle in handles {
-        match handle.await {
+    let mut results = Vec::with_capacity(spawned.len());
+    for item in spawned {
+        match item.handle.await {
             Ok(result) => results.push(result),
-            Err(error) => tracing::warn!("scanner agent task failed: {error}"),
+            Err(error) => {
+                tracing::error!(
+                    scanner = %item.name,
+                    scanner_execution_id = %item.row_id,
+                    "scanner agent task panicked or aborted: {error}"
+                );
+                let _ = transition(
+                    pool,
+                    &item.row_id,
+                    &lease.execution_id,
+                    job_id,
+                    "scanner_failed",
+                    ScannerExecutionStatus::Failed,
+                    None,
+                    None,
+                    Some("unknown"),
+                    Some("scanner_task_panicked"),
+                    Some("scanner task terminated unexpectedly"),
+                    Some(serde_json::json!({ "detail": "task_panic" })),
+                )
+                .await;
+                results.push(failed_result(
+                    &item.spec,
+                    input,
+                    "scanner task terminated unexpectedly".to_string(),
+                    serde_json::json!({ "detail": "task_panic" }),
+                ));
+            }
         }
     }
-    results
+    Ok(results)
 }
 
 /// Close any non-terminal scanner rows for an attempt when the audit ends

@@ -18,92 +18,161 @@ use std::sync::Arc;
 /// the probe returns `false` rather than falling back to the default unix
 /// socket — a set-but-malformed endpoint must not silently probe an
 /// unintended daemon.
-pub(crate) async fn docker_daemon_reachable() -> bool {
-    // `docker version` exits non-zero when the daemon is unreachable, the CLI
-    // is too old, or TLS verification fails. All of those mean "not ready".
-    // We discard stdout/stderr and only inspect the exit status, so no daemon
-    // error details can leak into the health response.
-    //
-    // `env_clear()` prevents a tampered ambient environment from influencing
-    // the probe (same rationale as `SandboxManager::run`). `DOCKER_HOST` is
-    // restored in validated `tcp://host:port` form only — never a unix socket
-    // path or credentials — so the probe uses the same least-privilege channel
-    // as scanner execution.
+fn docker_command() -> Option<tokio::process::Command> {
     let raw_host = std::env::var_os("DOCKER_HOST");
     let validated_host = raw_host
         .as_deref()
         .and_then(crate::services::sandbox::validated_docker_host);
 
-    // Fail closed: DOCKER_HOST is set but invalid → do not probe the default
+    // Fail closed: DOCKER_HOST is set but invalid -> do not probe the default
     // socket, which could reach an unintended daemon.
     if raw_host.is_some() && validated_host.is_none() {
-        return false;
+        return None;
     }
 
     let mut cmd = tokio::process::Command::new("docker");
-    cmd.arg("version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env_clear();
+    cmd.stdin(Stdio::null()).stderr(Stdio::null()).env_clear();
     if let Some(host) = &validated_host {
         cmd.env("DOCKER_HOST", host);
         cmd.env("DOCKER_TLS_VERIFY", "1");
         cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
     }
+    Some(cmd)
+}
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+async fn run_docker_probe(args: &[&str]) -> Option<String> {
+    let mut cmd = docker_command()?;
+    cmd.args(args).stdout(Stdio::piped());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
         .await
-        .map(|result| {
-            result
-                .map(|output| output.status.success())
-                .unwrap_or(false)
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub(crate) async fn docker_daemon_reachable() -> bool {
+    run_docker_probe(&["version"]).await.is_some()
+}
+
+pub(crate) fn parse_authz_plugins_json(raw: &str, required_plugin: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return false;
+    };
+    let Some(items) = parsed.as_array() else {
+        return false;
+    };
+    let expected = required_plugin.trim();
+    items.iter().any(|item| {
+        item.as_str().is_some_and(|name| {
+            let trimmed = name.trim();
+            !trimmed.is_empty() && (expected.is_empty() || trimmed == expected)
         })
-        .unwrap_or(false)
+    })
+}
+
+pub(crate) async fn docker_authz_plugin_active() -> bool {
+    let expected = std::env::var("FIRECROW_AUTHZ_NAME").unwrap_or_else(|_| "firecrow".into());
+    let Some(stdout) =
+        run_docker_probe(&["info", "--format", "{{json .Plugins.Authorization}}"]).await
+    else {
+        return false;
+    };
+    parse_authz_plugins_json(&stdout, &expected)
+}
+
+pub(crate) async fn docker_image_present(image: &str) -> bool {
+    run_docker_probe(&["image", "inspect", "--format", "{{.Id}}", image])
+        .await
+        .is_some_and(|id| !id.is_empty())
+}
+
+/// Independent capability check for container-mode scanner execution.
+/// A reachable daemon alone is insufficient: we require the authz plugin,
+/// the pinned image on the daemon, and (for `osv`) a valid `OSV_EGRESS_PROXY`.
+pub(crate) async fn container_scanner_ready(name: &str) -> bool {
+    let image = match name {
+        "gitleaks" => crate::scanners::GITLEAKS_IMAGE,
+        "osv" => crate::scanners::OSV_IMAGE,
+        "semgrep" => crate::scanners::SEMGREP_IMAGE,
+        "cicd" => return true,
+        _ => return false,
+    };
+    if name == "osv" && crate::services::egress_policy::resolve_osv_egress_proxy().is_err() {
+        return false;
+    }
+    if !docker_daemon_reachable().await || !docker_authz_plugin_active().await {
+        return false;
+    }
+    docker_image_present(image).await
 }
 
 pub async fn health_deep(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
     let db_ok = sqlx::query("SELECT 1").execute(state.pool()).await.is_ok();
     let mode = crate::services::sandbox::ExecutionMode::resolve();
 
-    // Scanner capability is reported per backend. In container mode the real
-    // Docker probe decides `docker`; in native mode there is no daemon, so
-    // `docker` is `not_required` and each scanner's availability is whether its
-    // pinned binary is actually present and runnable.
+    // Scanner capability is reported per backend and per dependency. In
+    // container mode we check daemon reachability, docker-authz-plugin
+    // enforcement, pinned image availability, and OSV_EGRESS_PROXY separately.
     let (docker, scanner_block) = match mode {
         crate::services::sandbox::ExecutionMode::Container => {
-            let ready = docker_daemon_reachable().await;
-            let docker_label = if ready { "ready" } else { "unavailable" };
-            // In container mode a scanner's availability tracks the daemon.
-            let avail = |_: &str| if ready { "available" } else { "unavailable" };
+            let daemon_ok = docker_daemon_reachable().await;
+            let authz_ok = if daemon_ok {
+                docker_authz_plugin_active().await
+            } else {
+                false
+            };
+            let osv_proxy_ok = crate::services::egress_policy::resolve_osv_egress_proxy().is_ok();
+            let (gitleaks_img, osv_img, semgrep_img) = if daemon_ok && authz_ok {
+                tokio::join!(
+                    docker_image_present(crate::scanners::GITLEAKS_IMAGE),
+                    docker_image_present(crate::scanners::OSV_IMAGE),
+                    docker_image_present(crate::scanners::SEMGREP_IMAGE),
+                )
+            } else {
+                (false, false, false)
+            };
+            let label = |ok: bool| if ok { "available" } else { "unavailable" };
+            let docker_label = if daemon_ok { "ready" } else { "unavailable" };
             (
                 docker_label,
                 serde_json::json!({
                     "mode": "container",
-                    // Honest isolation label: a container boundary, not a claim
-                    // of VM-grade isolation.
                     "isolation": "container",
-                    "gitleaks": avail("gitleaks"),
-                    "osv": avail("osv"),
-                    "semgrep": avail("semgrep"),
+                    "docker_authz_plugin": if authz_ok { "active" } else { "unavailable" },
+                    "osv_egress_proxy": if osv_proxy_ok { "configured" } else { "unavailable" },
+                    "gitleaks": label(gitleaks_img),
+                    "osv": label(osv_img && osv_proxy_ok),
+                    "semgrep": label(semgrep_img),
+                    "cicd": "available",
                 }),
             )
         }
         crate::services::sandbox::ExecutionMode::Native => {
+            let osv_proxy_ok = crate::services::egress_policy::resolve_osv_egress_proxy().is_ok();
             let mut obj = serde_json::json!({
                 "mode": "native",
                 // Honest isolation label: process-level hardening only. This is
                 // NOT equivalent to a container boundary; see the native_exec
                 // module docs for the exact residual risk.
                 "isolation": "process",
+                "osv_egress_proxy": if osv_proxy_ok { "configured" } else { "unavailable" },
             });
             for (name, available) in crate::services::native_exec::availability() {
-                obj[name] = serde_json::Value::String(if available {
+                let effective = if name == "osv" {
+                    available && osv_proxy_ok
+                } else {
+                    available
+                };
+                obj[name] = serde_json::Value::String(if effective {
                     "available".into()
                 } else {
                     "unavailable".into()
                 });
             }
+            obj["cicd"] = serde_json::Value::String("available".into());
             ("not_required", obj)
         }
     };
@@ -182,7 +251,7 @@ pub fn router() -> axum::Router<Arc<crate::AppState>> {
 
 #[cfg(test)]
 mod tests {
-    use super::docker_daemon_reachable;
+    use super::{docker_daemon_reachable, parse_authz_plugins_json};
     use tokio::sync::Mutex;
 
     /// Serializes tests that mutate the `DOCKER_HOST` environment variable.
@@ -260,5 +329,17 @@ mod tests {
             None => std::env::remove_var("DOCKER_HOST"),
         }
         let _ = result;
+    }
+
+    #[test]
+    fn authz_plugin_probe_requires_registered_plugin() {
+        assert!(!parse_authz_plugins_json("null", "firecrow"));
+        assert!(!parse_authz_plugins_json("[]", "firecrow"));
+        assert!(!parse_authz_plugins_json("[\"other-plugin\"]", "firecrow"));
+        assert!(parse_authz_plugins_json("[\"firecrow\"]", "firecrow"));
+        assert!(parse_authz_plugins_json(
+            "[\"audit\", \"firecrow\"]",
+            "firecrow"
+        ));
     }
 }

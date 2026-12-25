@@ -182,6 +182,11 @@ fn native_argv(
                 "scan".into(),
                 format!("--config={}", ruleset.to_string_lossy()),
                 format!("--json-output={report}"),
+                // Bound worker processes and OCaml heap so semgrep stays inside RLIMIT_AS.
+                "-j".into(),
+                "1".into(),
+                "--max-memory".into(),
+                "1024".into(),
                 "--quiet".into(),
                 "--no-git-ignore".into(),
                 "--disable-version-check".into(),
