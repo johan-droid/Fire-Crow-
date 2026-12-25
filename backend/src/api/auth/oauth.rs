@@ -114,7 +114,9 @@ pub async fn github_login(
 
     let base_url = resolve_backend_base_url(&state, &headers);
     let auth_url = format!(
-        "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/api/v1/auth/github/callback&state={}&scope=repo,read:org,user:email",
+        // Identity only: read:user + user:email. Repository access is granted
+        // separately through the GitHub App installation flow, never by login.
+        "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/api/v1/auth/github/callback&state={}&scope=read:user,user:email",
         state.settings().github_client_id,
         base_url,
         oauth_state

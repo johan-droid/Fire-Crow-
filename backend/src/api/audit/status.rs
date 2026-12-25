@@ -65,6 +65,19 @@ pub async fn get_job_detail(
     Ok(Json(detail))
 }
 
+/// Backend-owned, persisted scanner execution progress for the latest attempt.
+/// The frontend never calculates scanner status or progress itself.
+pub async fn get_job_progress(
+    State(state): State<Arc<crate::AppState>>,
+    Path(job_id): Path<String>,
+    user: crate::middleware::auth::AuthenticatedUser,
+) -> Result<Json<crate::scanners::agent::AuditProgress>> {
+    let job = require_owned_job(state.pool(), &job_id, &user.user_id).await?;
+    let progress =
+        crate::scanners::agent::load_progress(state.pool(), &job_id, job.status.as_str()).await?;
+    Ok(Json(progress))
+}
+
 pub async fn cancel_job(
     State(state): State<Arc<crate::AppState>>,
     Path(job_id): Path<String>,

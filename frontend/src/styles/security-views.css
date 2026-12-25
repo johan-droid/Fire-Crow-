@@ -262,3 +262,46 @@
   border: 1px solid var(--dash-border);
   background: var(--dash-bg);
 }
+
+/* Scanner agent progress panel (backend-owned, truthful progress) */
+.shell .sv-progress-track {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--dash-border);
+  border-radius: 999px;
+  overflow: hidden;
+  position: relative;
+  min-width: 80px;
+}
+
+.shell .sv-progress-fill {
+  background: linear-gradient(90deg, #ff5500, var(--accent-bright, #ff8a3d), #ffb833);
+  border-radius: 999px;
+  transition: width 0.4s ease;
+}
+
+.shell .sv-progress-indeterminate {
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--accent-bright, #ff8a3d), transparent);
+  animation: svIndeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes svIndeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell .sv-progress-indeterminate { animation: none; width: 100%; opacity: 0.4; }
+}
+
+.shell .sv-scanner-table th {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--dash-text-2);
+  font-weight: 600;
+  white-space: nowrap;
+}

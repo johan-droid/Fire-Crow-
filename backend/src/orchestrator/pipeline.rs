@@ -95,7 +95,9 @@ fn scanner_run_records(
                     .unwrap_or("")
                     .to_string()
             };
-            let status = if record.get("error").is_some() {
+            let status = if record.get("skipped").and_then(|value| value.as_bool()) == Some(true) {
+                "skipped".to_string()
+            } else if record.get("error").is_some() {
                 "failed".to_string()
             } else {
                 match record.get("coverage").and_then(|v| v.as_str()) {
@@ -108,6 +110,12 @@ fn scanner_run_records(
                 }
             };
             let coverage_known = status.starts_with("success");
+            let is_skipped = status == "skipped";
+            let detail = record
+                .get("error")
+                .and_then(|v| v.as_str())
+                .or_else(|| record.get("reason").and_then(|v| v.as_str()))
+                .map(str::to_string);
             execution::ScannerRunRecord {
                 scanner: name.clone(),
                 version: text("version"),
@@ -120,11 +128,12 @@ fn scanner_run_records(
                     .and_then(|v| v.as_i64())
                     .map(|v| v as i32),
                 coverage_known,
-                detail: record
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                limitations: Vec::new(),
+                detail,
+                limitations: if is_skipped {
+                    vec!["scanner not applicable to this repository".to_string()]
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect()
@@ -477,6 +486,22 @@ pub async fn execute_audit_job(
         }
     }
 
+    // Any scanner row still open when the audit ends is closed honestly; a
+    // scanner that already completed is never overwritten.
+    let close_reason = match &outcome {
+        Outcome::Failed(phase_name, msg) => format!("{phase_name} phase failed: {msg}"),
+        Outcome::Cancelled => "Job cancelled by user".to_string(),
+        Outcome::Partial(reason) => format!("partial coverage: {reason}"),
+        Outcome::Ok => "audit ended".to_string(),
+    };
+    crate::scanners::agent::close_open_scanner_executions(
+        pool,
+        &lease.execution_id,
+        final_status.as_str(),
+        &close_reason,
+    )
+    .await;
+
     broadcast_job_progress(pool, job_id).await;
 
     tracing::info!(
@@ -635,12 +660,23 @@ async fn run_pipeline(
             file_count: snapshot.file_count,
             total_size: snapshot.total_size,
         };
-        let cancelled = || cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
-        let secret = crate::agents::scanner::run_secret_scan(&input, &sandbox, &cancelled).await;
-        let dependency =
-            crate::agents::scanner::run_dependency_scan(&input, &sandbox, &cancelled).await;
-        let sast = crate::agents::scanner::run_sast_scan(&input, &sandbox, &cancelled).await;
-        let cicd = crate::agents::scanner::run_cicd_scan(&input, &cancelled).await;
+        // One unified dispatcher for all four scanner agents. Each agent has
+        // its own durable lifecycle row, bounded concurrency, and honest
+        // unavailable/skipped/failed reporting.
+        let cancel_arc: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = {
+            let flag = cancel_flag.clone();
+            std::sync::Arc::new(move || flag.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let results = crate::scanners::agent::run_scan_agents(
+            pool,
+            job_id,
+            lease,
+            Some(snapshot),
+            &input,
+            &sandbox,
+            cancel_arc,
+        )
+        .await;
         poller.abort();
 
         // Scanning can legitimately take many minutes. Report liveness so the
@@ -648,12 +684,12 @@ async fn run_pipeline(
         // of inferring death from elapsed time.
         let _ = execution::heartbeat(pool, &lease.execution_id, &lease.owner_token).await;
 
-        let scanners = [&secret, &dependency, &sast, &cicd];
-        for result in scanners {
+        for result in &results {
             state
                 .scanner_execution
                 .insert(result.scanner.clone(), result.execution_record.clone());
         }
+        let scanners: Vec<&crate::agents::scanner::ScannerResult> = results.iter().collect();
         let (mut findings, coverage, detail) = canonical_audit::aggregate_scan_results(&scanners);
         if let Some(ref changed_files) = changed_scope {
             findings.retain(|finding| finding_in_changed_scope(finding, changed_files));
@@ -661,7 +697,7 @@ async fn run_pipeline(
         annotate_reachability(&mut findings, fetched.path());
         // Analysis ran if any scanner reported. Coverage completeness is
         // tracked separately so a partial result can never receive a score.
-        state.analysis_performed = scanners.iter().any(|r| r.analyzed());
+        state.analysis_performed = results.iter().any(|r| r.analyzed());
         state.coverage_complete = coverage.complete;
         state.coverage_detail = detail.clone();
         state.coverage_limitations = coverage.limitations.clone();
@@ -680,18 +716,21 @@ async fn run_pipeline(
         // Phase 13: keep this attempt's scanner results and raw findings for the
         // canonical-audit build in the report phase. These live only in memory
         // until the single finalization commit.
-        scanner_results = scanners.iter().map(|result| (*result).clone()).collect();
+        scanner_results = results;
         aggregated_findings = state.findings.clone();
 
         // A cancelled scan ends the job as cancelled, not as a failure.
-        if scanners
+        if scanner_results
             .iter()
             .any(|r| r.outcome == crate::agents::scanner::ScannerOutcome::Cancelled)
         {
             return Err(AppError::Cancelled("scan cancelled".into()));
         }
-        if !state.analysis_performed {
-            let first = scanners
+        let applicable_success = scanner_results
+            .iter()
+            .any(|r| r.outcome != crate::agents::scanner::ScannerOutcome::Skipped && r.analyzed());
+        if !applicable_success {
+            let first = scanner_results
                 .iter()
                 .find(|r| !r.usable())
                 .map(|r| {

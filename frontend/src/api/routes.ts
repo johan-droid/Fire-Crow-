@@ -12,6 +12,7 @@ export const auditPaths = {
   job: (jobId: string) => `/audit/job/${enc(jobId)}`,
   retry: (jobId: string) => `/audit/job/${enc(jobId)}/retry`,
   phases: (jobId: string) => `/audit/job/${enc(jobId)}/phases`,
+  progress: (jobId: string) => `/audit/job/${enc(jobId)}/progress`,
   executions: (jobId: string) => `/audit/job/${enc(jobId)}/executions`,
   latestReport: (jobId: string, format: ReportFormatParam) =>
     `/audit/job/${enc(jobId)}/report?format=${format}`,
@@ -43,6 +44,17 @@ export const authPaths = {
 
 export const userPaths = {
   repos: () => '/user/repos',
+};
+
+export const githubPaths = {
+  installations: () => '/github/installations',
+  installation: (installationId: number) => `/github/installations/${enc(String(installationId))}`,
+  installationRepositories: (installationId: number) =>
+    `/github/installations/${enc(String(installationId))}/repositories`,
+  verifyInstallation: (installationId: number) =>
+    `/github/installations/${enc(String(installationId))}/verify`,
+  authorizedRepositories: () => '/github/repositories',
+  install: () => '/github/app/install',
 };
 
 export const dashboardPaths = {

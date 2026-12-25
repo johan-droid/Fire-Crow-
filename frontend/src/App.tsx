@@ -2,7 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { api, getApiBase } from './api/client';
 import { useToasts } from './api/toast';
-import type { GithubReposResponse, JobResponse } from './api/types';
+import type {
+  GithubAuthorizedReposResponse,
+  GithubInstallationsResponse,
+  GithubRepo,
+  JobResponse,
+} from './api/types';
 import type { LoadState } from './dash';
 import { useSession } from './hooks/useSession';
 import { AccountDeletionCancel, AccountDeletionRequest, LandingPage } from './features/auth';
@@ -52,7 +57,8 @@ export default function App() {
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [reposState, setReposState] = useState<GithubReposResponse | null>(null);
+  const [githubInstallations, setGithubInstallations] = useState<GithubInstallationsResponse | null>(null);
+  const [authorizedRepos, setAuthorizedRepos] = useState<GithubAuthorizedReposResponse | null>(null);
   const [newAuditPreset, setNewAuditPreset] = useState<{ url: string; branch: string } | null>(null);
   const [inspectedJob, setInspectedJob] = useState<JobResponse | null>(null);
 
@@ -66,9 +72,14 @@ export default function App() {
     if (isRefresh) setRefreshing(true);
     else setLoadState('loading');
     try {
-      const [jobRows, repoRes] = await Promise.all([api.listJobs(), api.repos().catch(() => null)]);
+      const [jobRows, installationsRes, authorizedRes] = await Promise.all([
+        api.listJobs(),
+        api.githubInstallations().catch(() => null),
+        api.githubAuthorizedRepositories().catch(() => null),
+      ]);
       setJobs(jobRows);
-      if (repoRes) setReposState(repoRes);
+      setGithubInstallations(installationsRes);
+      setAuthorizedRepos(authorizedRes);
       setLoadError(null);
       setLoadState('ready');
     } catch (err) {
@@ -82,6 +93,26 @@ export default function App() {
   useEffect(() => {
     if (userId && location.pathname.startsWith('/console')) void fetchDashboardData(false);
   }, [userId, location.pathname, fetchDashboardData]);
+
+  // Surface the result of the GitHub App installation callback redirect once,
+  // then clean the query string so a refresh does not repeat the notice.
+  useEffect(() => {
+    if (!userId) return;
+    const params = new URLSearchParams(location.search);
+    const githubStatus = params.get('github');
+    const githubError = params.get('github_error');
+    if (!githubStatus && !githubError) return;
+    if (githubError) {
+      notify('error', githubError);
+    } else if (githubStatus === 'connected') {
+      const repoCount = params.get('repositories');
+      notify('success', repoCount ? `GitHub connected. ${repoCount} repositories authorized.` : 'GitHub connected.');
+    } else if (githubStatus === 'approval_pending') {
+      notify('info', 'Installation request submitted. A GitHub organization administrator must approve it before repositories appear.');
+    }
+    void fetchDashboardData(true);
+    navigate(location.pathname, { replace: true });
+  }, [userId, location.search, location.pathname, navigate, notify, fetchDashboardData]);
 
   const onSignedIn = async (profile?: { user_id?: string; username?: string; email?: string | null }) => {
     // Use the profile returned by the login/exchange response immediately so
@@ -99,6 +130,16 @@ export default function App() {
     const target = (location.state as { returnTo?: string } | null)?.returnTo;
     navigate(target && target.startsWith('/console') ? target : '/console', { replace: true });
   };
+  const pickerRepos: GithubRepo[] = (authorizedRepos?.repositories ?? []).map((repo) => ({
+    id: repo.repository_id,
+    name: repo.name,
+    full_name: repo.full_name,
+    clone_url: repo.html_url || `https://github.com/${repo.full_name}`,
+    html_url: repo.html_url || `https://github.com/${repo.full_name}`,
+    private: repo.visibility !== 'public',
+    default_branch: repo.default_branch,
+  }));
+
   const handleLogout = async () => {
     await logout();
     navigate('/login', { replace: true });
@@ -148,11 +189,11 @@ export default function App() {
   return (
     <ConsoleShell activeWindow={activeWindow} user={user} refreshing={refreshing} onSelectWindow={openWindow} onNewAudit={() => openNewAudit()} onRefresh={() => void fetchDashboardData(true)} onLogout={handleLogout}>
       {activeWindow === 'overview' && <OverviewView jobs={jobs} loadState={loadState} error={loadError} onRetry={() => void fetchDashboardData(true)} onNewAudit={() => openNewAudit()} onInspect={setInspectedJob} onOpenWindow={openWindow} />}
-      {activeWindow === 'repositories' && <ReposView jobs={jobs} reposState={reposState} onInspect={setInspectedJob} onAuditRepo={openNewAudit} onNewAudit={() => openNewAudit()} />}
+      {activeWindow === 'repositories' && <ReposView jobs={jobs} installations={githubInstallations} authorized={authorizedRepos} onChanged={() => void fetchDashboardData(true)} onInspect={setInspectedJob} onAuditRepo={openNewAudit} onNewAudit={() => openNewAudit()} onNotify={notify} />}
       {activeWindow === 'audits' && <AuditsView jobs={jobs} loadState={loadState} error={loadError} onRetry={() => void fetchDashboardData(true)} onNewAudit={() => openNewAudit()} onInspect={setInspectedJob} />}
       {activeWindow === 'findings' && <FindingsView jobs={jobs} onInspect={setInspectedJob} onNewAudit={() => openNewAudit()} />}
       {activeWindow === 'settings' && <SettingsView user={user} onLogout={handleLogout} />}
-      <NewAuditModal open={newAuditPreset !== null} repos={reposState?.repositories ?? []} initialRepoUrl={newAuditPreset?.url ?? ''} initialBranch={newAuditPreset?.branch ?? 'main'} onClose={() => setNewAuditPreset(null)} onNotify={notify} onSubmitted={(created) => { setJobs((prev) => [created, ...prev]); setInspectedJob(created); }} />
+      <NewAuditModal open={newAuditPreset !== null} repos={pickerRepos} initialRepoUrl={newAuditPreset?.url ?? ''} initialBranch={newAuditPreset?.branch ?? 'main'} onClose={() => setNewAuditPreset(null)} onNotify={notify} onSubmitted={(created) => { setJobs((prev) => [created, ...prev]); setInspectedJob(created); }} />
       <AuditInspectorModal job={inspectedJob} onClose={() => setInspectedJob(null)} onMutated={() => void fetchDashboardData(true)} onNotify={notify} />
       <ToastStack toasts={toasts} onDismiss={dismiss} />
     </ConsoleShell>

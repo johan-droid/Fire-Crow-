@@ -2,7 +2,7 @@
 
 Deterministic repository security auditing engine built in Rust (Axum 0.7), PostgreSQL 16, and React 19 + TypeScript.
 
-FireCrow runs **Gitleaks**, **Semgrep**, and **OSV-Scanner** against immutable, stream-bounded GitHub repository snapshots inside isolated sandboxes, normalizes findings into a versioned **Canonical Audit v1** contract, builds a deterministic cross-scanner **attack/correlation graph**, and exports **SARIF 2.1.0**, canonical **JSON**, **Markdown**, and **HTML** reports.
+FireCrow runs four independently managed scanner agents — **Gitleaks** (secrets), **OSV-Scanner** (dependencies), **Semgrep** (SAST), and a native **CI/CD configuration scanner** — against immutable, stream-bounded GitHub repository snapshots, normalizes findings into a versioned **Canonical Audit v1** contract, builds a deterministic cross-scanner **attack/correlation graph**, and exports **SARIF 2.1.0**, canonical **JSON**, **Markdown**, and **HTML** reports. Each scanner has a durable execution record and truthful progress; an unavailable or failed scanner produces partial coverage, never a clean result.
 
 > **Core invariant:** Zero LLM calls are required for detection, severity, scoring, correlation, remediation planning, or SARIF export. `AI_ENRICHMENT_ENABLED` defaults to `false`. When a scanner fails or times out, coverage is recorded as incomplete — never reported as clean.
 
@@ -13,7 +13,8 @@ FireCrow runs **Gitleaks**, **Semgrep**, and **OSV-Scanner** against immutable, 
 ```text
 GitHub tarball (HTTPS, stream-bounded, no git CLI)
   -> Ephemeral sandbox (container mode + docker-authz-plugin + egress proxy)
-  -> Trait-based scanners: backend/src/scanners/{gitleaks,semgrep,osv}.rs
+  -> Four scanner agents (backend/src/scanners/agent.rs): gitleaks, osv, semgrep, cicd
+     (bounded concurrency, durable scanner_executions rows, real tool execution only)
   -> Canonical Audit v1 + deterministic fingerprinting (evidence_normalizer.rs)
   -> Cross-scanner attack graph (attack_graph.rs) + remediation planner
   -> Immutable PostgreSQL 16 ledger (5 baseline migrations, 12 triggers)
@@ -22,7 +23,8 @@ GitHub tarball (HTTPS, stream-bounded, no git CLI)
 ```
 
 ### Key Components
-- **Scanner Engine** (`backend/src/scanners/`): `ScannerAdapter` trait with bounded concurrency, per-scanner timeouts, and fail-closed parsing (`gitleaks.rs`, `osv.rs`, `semgrep.rs`, `runner.rs`).
+- **Scanner Engine** (`backend/src/scanners/`): `ScannerAdapter` trait plus the agent lifecycle layer (`agent.rs`) with bounded concurrency (`SCANNER_MAX_CONCURRENCY`), durable per-scanner execution rows, per-scanner timeouts, truthful progress, and fail-closed parsing (`gitleaks.rs`, `osv.rs`, `semgrep.rs`, `cicd.rs`, `runner.rs`).
+- **GitHub Repository Authorization** (`backend/src/api/routes_github_app.rs`, `backend/src/services/github_app.rs`): GitHub OAuth login only identifies the user (`read:user,user:email`); a separate GitHub App installation grants read-only access to explicitly selected repositories, with server-side verification immediately before every scan.
 - **Semgrep Ruleset** (`backend/scanners/semgrep/firecrow-sast.yml`): 22 deterministic rules across 7 languages (`rust`, `typescript`, `javascript`, `python`, `go`, `dockerfile`, `yaml`).
 - **Analysis & Intelligence** (`backend/src/services/`):
   - `evidence_normalizer.rs` — stable fingerprints, deterministic severity/confidence rubrics.
@@ -125,20 +127,30 @@ rate, reachability noise reduction) and reproduction steps: [Phase 12 Benchmark]
 | `DELETE` | `/api/v1/audit/job/:job_id` | Yes | Request cancellation |
 | `POST` | `/api/v1/audit/job/:job_id/retry` | Yes | Retry as a new immutable execution attempt |
 | `GET` | `/api/v1/audit/job/:job_id/phases` | Yes | Phase ledger rows |
+| `GET` | `/api/v1/audit/job/:job_id/progress` | Yes | Backend-owned overall and per-scanner execution progress |
 | `GET` | `/api/v1/audit/job/:job_id/executions` | Yes | Execution attempt history |
 | `GET` | `/api/v1/audit/job/:job_id/report?format=sarif\|json\|markdown\|html` | Yes | Latest finalized report |
 | `GET` | `/api/v1/audit/job/:job_id/execution/:execution_id/report?format=...` | Yes | Execution-scoped report (`sarif`, `json`, `markdown`, `html`) |
 | `GET` | `/api/v1/audit/job/:job_id/execution/:execution_id/graph` | Yes | Deterministic cross-scanner attack/correlation graph |
 | `GET` / `POST` | `/api/v1/audit/job/:job_id/execution/:execution_id/narrative` | Yes | Read or generate optional AI narrative (returns 503 when disabled) |
 | `POST` | `/api/v1/audit/job/:job_id/execution/:execution_id/email` | Yes | Email finalized report to account email |
-| `GET` | `/api/v1/sse/job/:job_id` | Yes | Live SSE progress stream |
+| `GET` | `/api/v1/sse/job/:job_id` | Yes | Live SSE stream (`update`, `scanner_*`, `done`, `audit_completed`) with persisted-state rehydration |
+| `GET` | `/api/v1/github/app/install` | Yes | Start GitHub App installation (single-use state) |
+| `GET` | `/api/v1/github/app/callback` | State-bound | Verify and persist installation + authorized repositories |
+| `GET` | `/api/v1/github/installations` | Yes | List owned GitHub installations and status |
+| `DELETE` | `/api/v1/github/installations/:id` | Yes (owner) | Disconnect an installation |
+| `GET` | `/api/v1/github/installations/:id/repositories` | Yes (owner) | List authorized repositories for an installation |
+| `POST` | `/api/v1/github/installations/:id/verify` | Yes (owner) | Re-verify installation access |
+| `GET` | `/api/v1/github/repositories` | Yes | All backend-verified authorized repositories |
 
 ---
 
 ## Documentation Index
 - [Architecture Overview](docs/architecture/overview.md)
 - [API Reference](docs/api/README.md)
+- [Scanner Agents, Progress & GitHub App Authorization](docs/architecture/scanner-agents.md)
 - [Environment Configuration](docs/configuration/environment.md)
+- [Native Scanning & Deployment Limits](docs/deployment/native-scanning.md)
 - [Threat Model](docs/security/threat-model.md)
 - [Database Migrations](backend/migrations/README.md)
 - [V1 Readiness Report](V1_READINESS_REPORT.md)

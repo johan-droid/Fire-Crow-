@@ -86,7 +86,11 @@ GitHub OAuth credentials.
 | `AUTH_COOKIE_SECURE` | `true` | Required by browsers when `SameSite=none` |
 | `GITHUB_CLIENT_ID` | `Ov23...` / `Iv1...` | GitHub OAuth App client ID for `/api/v1/auth/github` |
 | `GITHUB_CLIENT_SECRET` | *(GitHub OAuth App secret)* | GitHub OAuth App client secret |
-| `SCANNER_EXECUTION_MODE` | `container` | Fail-closed default; Render Free has no Docker daemon |
+| `SCANNER_EXECUTION_MODE` | `container` | Fail-closed default; Render Free has no Docker daemon. Native mode is refused when `RENDER` is set. |
+| `GITHUB_APP_ID` | *(GitHub App numeric ID)* | GitHub App for repository authorization (not login) |
+| `GITHUB_APP_PRIVATE_KEY` | *(PEM private key)* | App JWT signing key; deployment secret only |
+| `GITHUB_APP_WEBHOOK_SECRET` | *(random secret)* | Verifies `POST /api/v1/github/webhook` HMAC signatures |
+| `GITHUB_APP_SLUG` | *(app slug)* | Builds the official installation URL; callback must be `https://<backend>/api/v1/github/app/callback` |
 
 Do **not** set `PORT`: Render injects it and the backend reads it automatically.
 `RENDER_EXTERNAL_URL` is also injected by Render and automatically used for the

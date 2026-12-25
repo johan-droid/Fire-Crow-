@@ -206,7 +206,9 @@ pub fn derive_coverage_state(audit: &CanonicalAudit) -> CoverageState {
     let unsuccessful: Vec<&CanonicalScannerStatus> = audit
         .scanner_runs
         .iter()
-        .filter(|run| !run.coverage_known)
+        .filter(|run| {
+            !run.coverage_known && !matches!(run.status, CanonicalScannerStatus::Skipped { .. })
+        })
         .map(|run| &run.status)
         .collect();
     if !unsuccessful.is_empty()

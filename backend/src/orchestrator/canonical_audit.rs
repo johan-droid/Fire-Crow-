@@ -158,6 +158,14 @@ fn canonical_status(result: &ScannerResult) -> CanonicalScannerStatus {
             limit_secs: *limit_secs,
         },
         ScannerOutcome::Cancelled => CanonicalScannerStatus::Cancelled,
+        ScannerOutcome::Skipped => CanonicalScannerStatus::Skipped {
+            reason: result
+                .execution_record
+                .get("reason")
+                .and_then(|value| value.as_str())
+                .unwrap_or("scanner is not applicable to this repository")
+                .to_string(),
+        },
     }
 }
 
@@ -207,7 +215,8 @@ fn canonical_scanner_runs(results: &[&ScannerResult]) -> Vec<CanonicalScannerRun
                 coverage_known: status.coverage_known(),
                 detail: match &status {
                     CanonicalScannerStatus::Failed { reason }
-                    | CanonicalScannerStatus::NoFilesAnalyzed { reason } => Some(reason.clone()),
+                    | CanonicalScannerStatus::NoFilesAnalyzed { reason }
+                    | CanonicalScannerStatus::Skipped { reason } => Some(reason.clone()),
                     CanonicalScannerStatus::Timeout { limit_secs } => {
                         Some(format!("timeout after {limit_secs}s"))
                     }
@@ -228,6 +237,15 @@ fn canonical_coverage(runs: &[CanonicalScannerRun]) -> CanonicalCoverage {
     let mut unsuccessful = BTreeMap::new();
     let mut limitations = BTreeSet::new();
     for run in runs {
+        if matches!(run.status, CanonicalScannerStatus::Skipped { .. }) {
+            // Genuinely inapplicable scanners are excluded from the coverage
+            // denominator: they are neither successful nor failed.
+            limitations.insert(format!(
+                "scanner {} skipped (not applicable to this repository)",
+                run.scanner
+            ));
+            continue;
+        }
         if run.coverage_known {
             successful.push(run.scanner.clone());
         } else {
@@ -238,7 +256,11 @@ fn canonical_coverage(runs: &[CanonicalScannerRun]) -> CanonicalCoverage {
         }
     }
     successful.sort();
-    let status = if successful.len() == runs.len() {
+    let applicable = runs
+        .iter()
+        .filter(|run| !matches!(run.status, CanonicalScannerStatus::Skipped { .. }))
+        .count();
+    let status = if applicable > 0 && successful.len() == applicable {
         CoverageStatus::Complete
     } else if successful.is_empty() {
         CoverageStatus::Absent

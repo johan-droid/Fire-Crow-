@@ -92,6 +92,9 @@ pub async fn github_webhook(
     let outcome = match event {
         "ping" => ping_outcome(),
         "installation" => handle_installation_event(state.pool(), &payload).await,
+        "installation_repositories" => {
+            handle_installation_repositories_event(state.pool(), &payload).await
+        }
         // 19B.6: a verified push becomes an audit through the one submission
         // path — never a second pipeline. 19B.7: a PR event pins the PR head
         // and queues through the same door.
@@ -490,4 +493,59 @@ async fn handle_installation_event(
             "ignored",
         )),
     }
+}
+
+/// Route `installation_repositories` add/remove events to the persisted
+/// authorization table. A removed repository is marked unauthorized at once,
+/// so new scans are refused even before the next dashboard refresh.
+async fn handle_installation_repositories_event(
+    pool: &sqlx::PgPool,
+    payload: &serde_json::Value,
+) -> Result<(Json<serde_json::Value>, &'static str)> {
+    let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(action, "added" | "removed") {
+        return Ok((
+            Json(serde_json::json!({"status": "ignored", "action": action})),
+            "ignored",
+        ));
+    }
+    let installation_id = payload
+        .get("installation")
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_i64())
+        .filter(|id| *id > 0)
+        .ok_or_else(|| {
+            AppError::BadRequest("installation_repositories event has no installation ID".into())
+        })?;
+    let key = if action == "removed" {
+        "repositories_removed"
+    } else {
+        "repositories_added"
+    };
+    let repositories = payload
+        .get(key)
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if repositories.is_empty() {
+        return Ok((
+            Json(serde_json::json!({"status": "ignored", "action": action})),
+            "ignored",
+        ));
+    }
+    crate::services::github_app::apply_installation_repo_event(
+        pool,
+        installation_id,
+        action,
+        &repositories,
+    )
+    .await?;
+    Ok((
+        Json(serde_json::json!({
+            "status": "repositories_updated",
+            "action": action,
+            "count": repositories.len(),
+        })),
+        "processed",
+    ))
 }

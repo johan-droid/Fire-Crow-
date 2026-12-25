@@ -685,7 +685,10 @@ impl ScannerAdapter for SemgrepScanner {
                     scanner: "semgrep".into(),
                     status: ScannerStatus::Unavailable,
                     finding_count: 0,
-                    detail: Some("pinned local semgrep ruleset not found (refusing remote auto config)".into()),
+                    detail: Some(
+                        "pinned local semgrep ruleset not found (refusing remote auto config)"
+                            .into(),
+                    ),
                 },
                 findings: Vec::new(),
             };
@@ -853,16 +856,30 @@ mod tests {
         apply_safe_subprocess_env(&mut cmd, &scratch_path);
         let envs: BTreeMap<_, _> = cmd
             .get_envs()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|x| x.to_string_lossy().into_owned()),
+                )
+            })
             .collect();
-        assert_eq!(envs.get("LC_ALL").and_then(|v| v.as_deref()), Some("C.UTF-8"));
-        assert_eq!(envs.get("GIT_TERMINAL_PROMPT").and_then(|v| v.as_deref()), Some("0"));
+        assert_eq!(
+            envs.get("LC_ALL").and_then(|v| v.as_deref()),
+            Some("C.UTF-8")
+        );
+        assert_eq!(
+            envs.get("GIT_TERMINAL_PROMPT").and_then(|v| v.as_deref()),
+            Some("0")
+        );
         assert!(envs.contains_key("PATH"));
         assert!(envs.contains_key("HOME"));
         assert!(envs.contains_key("TMPDIR"));
         assert!(!envs.contains_key("DATABASE_URL"));
         assert!(!envs.contains_key("SECRET_KEY"));
         drop(scratch);
-        assert!(!scratch_path.exists(), "RAII scratch dir must be deleted on drop");
+        assert!(
+            !scratch_path.exists(),
+            "RAII scratch dir must be deleted on drop"
+        );
     }
 }

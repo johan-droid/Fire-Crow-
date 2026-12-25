@@ -163,6 +163,18 @@ pub(crate) async fn log_phase_completed(
 }
 
 pub async fn broadcast_job_progress(pool: &PgPool, job_id: &str) {
+    broadcast_job_progress_named(pool, job_id, None).await;
+}
+
+/// Broadcast a named scanner lifecycle event (scanner_queued, scanner_started,
+/// scanner_stage_changed, scanner_progress_changed, scanner_completed,
+/// scanner_failed, scanner_unavailable, scanner_cancelled, scanner_skipped).
+/// The event is published only after the state change was persisted.
+pub async fn broadcast_scanner_progress(pool: &PgPool, job_id: &str, event_name: &str) {
+    broadcast_job_progress_named(pool, job_id, Some(event_name)).await;
+}
+
+async fn broadcast_job_progress_named(pool: &PgPool, job_id: &str, event_name: Option<&str>) {
     let job: Option<crate::models::AuditJob> =
         match sqlx::query_as::<_, crate::models::AuditJob>("SELECT * FROM audit_jobs WHERE id=$1")
             .bind(job_id)
@@ -189,7 +201,13 @@ pub async fn broadcast_job_progress(pool: &PgPool, job_id: &str) {
         .await
         .unwrap_or_default();
 
+    let progress = crate::scanners::agent::load_progress(pool, job_id, job.status.as_str())
+        .await
+        .ok();
     let is_terminal = job.status.is_terminal();
+    let event_name = event_name
+        .map(str::to_string)
+        .unwrap_or_else(|| "update".to_string());
 
     let event = crate::state::JobBroadcastEvent {
         job_id: job.id.clone(),
@@ -198,6 +216,9 @@ pub async fn broadcast_job_progress(pool: &PgPool, job_id: &str) {
         job: Some(crate::schemas::audit_api::JobResponse::from(job)),
         phases: Some(phases),
         is_terminal,
+        event: event_name,
+        scanners: progress.as_ref().map(|p| p.scanners.clone()),
+        progress,
     };
 
     let _ = crate::state::broadcast_job_event(event);

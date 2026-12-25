@@ -13,6 +13,16 @@ pub struct JobBroadcastEvent {
     pub job: Option<crate::schemas::audit_api::JobResponse>,
     pub phases: Option<Vec<crate::models::PhaseLedgerModel>>,
     pub is_terminal: bool,
+    /// Named event for the SSE frame: `update`, `audit_completed`, or one of
+    /// the `scanner_*` lifecycle events.
+    #[serde(default)]
+    pub event: String,
+    /// Latest persisted per-scanner progress rows for the job's latest attempt.
+    #[serde(default)]
+    pub scanners: Option<Vec<crate::scanners::agent::ScannerProgress>>,
+    /// Backend-owned overall progress snapshot (never frontend-computed).
+    #[serde(default)]
+    pub progress: Option<crate::scanners::agent::AuditProgress>,
 }
 
 static GLOBAL_JOB_TX: std::sync::OnceLock<broadcast::Sender<JobBroadcastEvent>> =

@@ -1,7 +1,13 @@
 // Live-stream helpers, extracted from App.tsx so they are unit-testable.
 // The SSE contract lives in backend/src/api/routes_sse.rs:
 // events `update`/`done` carry {job, phases}, `error` carries {error}.
-import type { JobResponse, PhaseLedgerEntry, SseJobPayload } from './types.js';
+import type {
+  AuditProgress,
+  JobResponse,
+  PhaseLedgerEntry,
+  ScannerProgress,
+  SseJobPayload,
+} from './types.js';
 
 /**
  * Guarded SSE payload parser: stream data is untrusted, never blind-cast.
@@ -20,6 +26,28 @@ export function parseSsePayload(data: unknown): SseJobPayload | null {
   const out: SseJobPayload = {};
   const rec = p as Record<string, unknown>;
   if (Array.isArray(rec.phases)) out.phases = rec.phases as PhaseLedgerEntry[];
+  if (Array.isArray(rec.scanners)) {
+    out.scanners = rec.scanners.filter(
+      (row): row is ScannerProgress =>
+        Boolean(row) &&
+        typeof row === 'object' &&
+        typeof (row as ScannerProgress).scanner_execution_id === 'string' &&
+        typeof (row as ScannerProgress).scanner_name === 'string' &&
+        typeof (row as ScannerProgress).status === 'string',
+    );
+  }
+  const progress = rec.progress;
+  if (
+    progress &&
+    typeof progress === 'object' &&
+    !Array.isArray(progress) &&
+    typeof (progress as AuditProgress).job_id === 'string' &&
+    typeof (progress as AuditProgress).progress_percent === 'number' &&
+    Array.isArray((progress as AuditProgress).scanners)
+  ) {
+    out.progress = progress as AuditProgress;
+  }
+  if (typeof rec.event === 'string') out.event = rec.event;
   const job = rec.job;
   if (job && typeof job === 'object' && typeof (job as JobResponse).id === 'string') {
     out.job = job as JobResponse;

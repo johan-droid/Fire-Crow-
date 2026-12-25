@@ -7,6 +7,7 @@ import {
   auditPaths,
   authPaths,
   dashboardPaths,
+  githubPaths,
   ssePaths,
   userPaths,
 } from './routes.js';
@@ -17,7 +18,10 @@ import type {
   DeliveryResponse,
   ExchangeResponse,
   ExecutionHistoryEntry,
+  AuditProgress,
   FindingResponse,
+  GithubAuthorizedReposResponse,
+  GithubInstallationsResponse,
   GithubReposResponse,
   JobDetailResponse,
   JobResponse,
@@ -155,6 +159,24 @@ export const api = {
   refresh: () => requestJson<unknown>(authPaths.refresh(), { method: 'POST' }),
   repos: () => requestJson<GithubReposResponse>(userPaths.repos()),
 
+  // --- GitHub App repository authorization (installations) ---
+  githubInstallations: () =>
+    requestJson<GithubInstallationsResponse>(githubPaths.installations()),
+  githubAuthorizedRepositories: () =>
+    requestJson<GithubAuthorizedReposResponse>(githubPaths.authorizedRepositories()),
+  githubVerifyInstallation: (installationId: number) =>
+    requestJson<{ status: string; installation_id: number; authorized_repository_count: number }>(
+      githubPaths.verifyInstallation(installationId),
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  githubDisconnectInstallation: (installationId: number) =>
+    requestJson<{ status: string; installation_id: number; removed: boolean }>(
+      githubPaths.installation(installationId),
+      { method: 'DELETE' },
+    ),
+  githubInstallUrl: (returnTo = '/console/repositories') =>
+    `${getApiBase()}${githubPaths.install()}?return_to=${encodeURIComponent(returnTo)}`,
+
   // --- jobs ---
   submitJob: (req: SubmitJobRequest) =>
     requestJson<JobResponse>(auditPaths.submit(), {
@@ -171,6 +193,8 @@ export const api = {
     requestJson<StatusResponse>(auditPaths.retry(jobId), { method: 'POST' }),
   jobPhases: (jobId: string, signal?: AbortSignal) =>
     requestJson<PhaseLedgerEntry[]>(auditPaths.phases(jobId), { signal }),
+  jobProgress: (jobId: string, signal?: AbortSignal) =>
+    requestJson<AuditProgress>(auditPaths.progress(jobId), { signal }),
   jobExecutions: (jobId: string, signal?: AbortSignal) =>
     requestJson<ExecutionHistoryEntry[]>(auditPaths.executions(jobId), { signal }),
   jobFindings: async (jobId: string, signal?: AbortSignal): Promise<FindingResponse[]> => {

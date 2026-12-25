@@ -4,6 +4,7 @@ pub mod routes_audit;
 pub mod routes_auth;
 pub mod routes_dashboard;
 pub mod routes_github;
+pub mod routes_github_app;
 pub mod routes_health;
 pub mod routes_mfa;
 pub mod routes_sse;

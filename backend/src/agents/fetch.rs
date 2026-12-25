@@ -487,6 +487,31 @@ pub fn parse_repository_metadata(
     })
 }
 
+/// Read-only visibility probe used before queueing a user-submitted scan.
+/// Returns an error when GitHub cannot be reached or the token cannot see the
+/// repository; callers must fail closed in that case.
+pub async fn check_repository_visibility(
+    token: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<Visibility> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| AppError::HttpClientError("GitHub access check is unavailable".into()))?;
+    let metadata = fetch_repository_metadata(
+        &client,
+        owner,
+        repo,
+        &format!("https://github.com/{owner}/{repo}"),
+        token,
+    )
+    .await?;
+    Ok(metadata.visibility)
+}
+
 /// Validate the token against the repository and capture its metadata.
 ///
 /// This is the permission gate: it runs before any download, and its errors

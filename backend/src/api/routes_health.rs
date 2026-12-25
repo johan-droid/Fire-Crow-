@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// the probe returns `false` rather than falling back to the default unix
 /// socket — a set-but-malformed endpoint must not silently probe an
 /// unintended daemon.
-async fn docker_daemon_reachable() -> bool {
+pub(crate) async fn docker_daemon_reachable() -> bool {
     // `docker version` exits non-zero when the daemon is unreachable, the CLI
     // is too old, or TLS verification fails. All of those mean "not ready".
     // We discard stdout/stderr and only inspect the exit status, so no daemon

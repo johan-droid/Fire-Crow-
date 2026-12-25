@@ -239,12 +239,20 @@ fn apply_resource_limits() -> std::io::Result<()> {
     }
     // 300s CPU time ceiling (matches documented contract).
     set_rlimit(libc::RLIMIT_CPU, 300)?;
-    // 2 GiB address space: enough for semgrep on a normal repo, still bounded.
-    set_rlimit(libc::RLIMIT_AS, 2 * 1024 * 1024 * 1024)?;
+    // 6 GiB virtual address space. Gitleaks 8.30 embeds a WebAssembly regex
+    // engine (wazero/go-re2) that reserves a 4 GiB virtual arena at startup;
+    // a 2 GiB RLIMIT_AS made the real binary abort before scanning. The
+    // reservation is virtual only (real RSS is ~65 MiB on a small fixture), so
+    // this keeps runaway allocation bounded while letting the real tool run.
+    // Physical memory is still bounded by the host/container memory limit.
+    set_rlimit(libc::RLIMIT_AS, 6 * 1024 * 1024 * 1024)?;
     // 1 GiB file size: a scanner must not write an unbounded file to disk.
     set_rlimit(libc::RLIMIT_FSIZE, 1024 * 1024 * 1024)?;
-    // 1024 processes/threads: blocks fork bombs.
-    set_rlimit(libc::RLIMIT_NPROC, 1024)?;
+    // 4096 processes/threads: blocks fork bombs. RLIMIT_NPROC is a per-UID
+    // total on Linux, so it must leave headroom above the backend/worker's own
+    // threads (a 1024 cap made the real Go-based gitleaks binary fail to spawn
+    // its runtime threads on a busy host — observed in the real-tool test).
+    set_rlimit(libc::RLIMIT_NPROC, 4096)?;
     Ok(())
 }
 
@@ -591,10 +599,18 @@ mod tests {
         let scratch = PathBuf::from("/tmp/firecrow-test-scratch");
         let env = native_env(&scanner, &scratch);
         assert!(env.iter().any(|(k, v)| k == "PATH" && !v.is_empty()));
-        assert!(env.iter().any(|(k, v)| k == "HOME" && v == "/tmp/firecrow-test-scratch"));
-        assert!(env.iter().any(|(k, v)| k == "TMPDIR" && v == "/tmp/firecrow-test-scratch"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "HOME" && v == "/tmp/firecrow-test-scratch"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "TMPDIR" && v == "/tmp/firecrow-test-scratch"));
         assert!(env.iter().any(|(k, v)| k == "LC_ALL" && v == "C.UTF-8"));
-        assert!(env.iter().any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v == "0"));
-        assert!(!env.iter().any(|(k, _)| k == "DATABASE_URL" || k == "SECRET_KEY"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v == "0"));
+        assert!(!env
+            .iter()
+            .any(|(k, _)| k == "DATABASE_URL" || k == "SECRET_KEY"));
     }
 }

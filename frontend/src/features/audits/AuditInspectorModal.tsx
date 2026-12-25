@@ -4,11 +4,13 @@ import { api } from '../../api/client';
 import { fromDetailFindings, fromReportFindings } from '../../api/explorer';
 import type { ToastTone } from '../../api/toast';
 import type {
+  AuditProgress,
   ExecutionHistoryEntry,
   GraphNode,
   JobDetailResponse,
   JobResponse,
   PhaseLedgerEntry,
+  ScannerProgress,
 } from '../../api/types';
 import { useAuditReport } from '../../hooks/useAuditReport';
 import { useAuditStream } from '../../hooks/useAuditStream';
@@ -18,8 +20,9 @@ import { ReportExportBar } from './ReportExportBar';
 import { AiSummaryPanel } from './AiSummaryPanel';
 import { FindingsInspector } from '../findings/FindingsInspector';
 import { AttackGraphView } from '../findings/AttackGraphView';
+import { ScannerProgressPanel } from './ScannerProgressPanel';
 
-type InspectorTab = 'findings' | 'timeline' | 'graph';
+type InspectorTab = 'findings' | 'scanners' | 'timeline' | 'graph';
 
 interface AuditInspectorModalProps {
   job: JobResponse | null;
@@ -32,6 +35,8 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
   const [detail, setDetail] = useState<JobDetailResponse | null>(null);
   const [executions, setExecutions] = useState<ExecutionHistoryEntry[]>([]);
   const [phases, setPhases] = useState<PhaseLedgerEntry[]>([]);
+  const [initialProgress, setInitialProgress] = useState<AuditProgress | null>(null);
+  const [initialScanners, setInitialScanners] = useState<ScannerProgress[]>([]);
   const [selectedExecId, setSelectedExecId] = useState<string | null>(null);
   const [tab, setTab] = useState<InspectorTab>('findings');
   const [loading, setLoading] = useState(false);
@@ -86,25 +91,32 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
       setDetail(null);
       setExecutions([]);
       setPhases([]);
+      setInitialProgress(null);
+      setInitialScanners([]);
       setSelectedExecId(null);
       return;
     }
 
     let cancelled = false;
     setLoading(true);
-    setTab('findings');
+    setInitialProgress(null);
+    setInitialScanners([]);
+    setTab(job.status === 'queued' || job.status === 'running' ? 'scanners' : 'findings');
     setGraphFocus(null);
 
     Promise.all([
       api.jobDetail(job.id),
       api.jobExecutions(job.id).catch(() => [] as ExecutionHistoryEntry[]),
       api.jobPhases(job.id).catch(() => [] as PhaseLedgerEntry[]),
+      api.jobProgress(job.id).catch(() => null),
     ])
-      .then(([d, execs, phaseRows]) => {
+      .then(([d, execs, phaseRows, progressRow]) => {
         if (cancelled) return;
         setDetail(d);
         setExecutions(execs);
         setPhases(phaseRows);
+        setInitialProgress(progressRow);
+        setInitialScanners(progressRow?.scanners ?? []);
         const latestExec =
           execs.length > 0
             ? execs[execs.length - 1].execution_id
@@ -129,6 +141,11 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
 
   const effectiveJob = stream.job ?? detail?.job ?? job;
   const effectivePhases = stream.phases.length > 0 ? stream.phases : phases;
+  const effectiveProgress = stream.progress ?? initialProgress;
+  const effectiveScanners =
+    stream.scanners.length > 0
+      ? stream.scanners
+      : effectiveProgress?.scanners ?? initialScanners;
 
   const explorerRows = useMemo(() => {
     if (reportState.report) return fromReportFindings(reportState.report.findings);
@@ -283,6 +300,15 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'scanners'}
+              className={`fc-filter-tab ${tab === 'scanners' ? 'active' : ''}`}
+              onClick={() => setTab('scanners')}
+            >
+              Scanners &amp; progress{effectiveProgress ? ` (${Math.round(effectiveProgress.progress_percent)}%)` : ''}
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === 'timeline'}
               className={`fc-filter-tab ${tab === 'timeline' ? 'active' : ''}`}
               onClick={() => setTab('timeline')}
@@ -313,6 +339,13 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
               focusKey={tab === 'findings' ? graphFocus?.id ?? null : null}
               focusLabel={tab === 'findings' ? graphFocus?.label ?? null : null}
               onClearFocus={() => setGraphFocus(null)}
+            />
+          ) : tab === 'scanners' ? (
+            <ScannerProgressPanel
+              scanners={effectiveScanners}
+              progress={effectiveProgress}
+              transport={stream.transport}
+              streamError={stream.streamError}
             />
           ) : tab === 'timeline' ? (
             <ExecutionTimeline

@@ -259,6 +259,21 @@ pub async fn reap_abandoned_execution(
     .execute(&mut *tx)
     .await
     .map_err(AppError::Database)?;
+    // A dead worker's in-flight scanner rows must not stay `running` forever.
+    sqlx::query(
+        "UPDATE scanner_executions
+            SET status='failed', completed_at=COALESCE(completed_at, NOW()),
+                duration_ms=COALESCE(duration_ms, GREATEST(0, (EXTRACT(EPOCH FROM (NOW() - COALESCE(started_at, created_at))) * 1000)::bigint)),
+                error_code=COALESCE(error_code, 'worker_lost'),
+                sanitized_error_message=COALESCE(sanitized_error_message, 'execution owner stopped heartbeating (recovered by reaper)'),
+                coverage_status=CASE WHEN coverage_status='known' THEN coverage_status ELSE 'unknown' END,
+                updated_at=NOW()
+          WHERE audit_execution_id=$1 AND status IN ('pending','queued','running')",
+    )
+    .bind(execution_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::Database)?;
     let live: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM audit_executions WHERE job_id=$1 AND status='running'",
     )
@@ -925,6 +940,33 @@ pub async fn finalize_without_findings(
         "UPDATE audit_jobs SET cancel_requested=false, cancel_requested_at=NULL WHERE id=$1",
     )
     .bind(&lease.job_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::Database)?;
+    // Close any scanner rows still open on this attempt, in the same
+    // transaction as the audit terminal state, so an early failure or
+    // cancellation never leaves a scanner shown as running forever.
+    let closed_scanner_status = if status == "cancelled" {
+        "cancelled"
+    } else {
+        "failed"
+    };
+    sqlx::query(
+        "UPDATE scanner_executions
+            SET status = $2,
+                completed_at = COALESCE(completed_at, NOW()),
+                duration_ms = COALESCE(duration_ms, GREATEST(0, (EXTRACT(EPOCH FROM (NOW() - COALESCE(started_at, created_at))) * 1000)::bigint)),
+                error_code = COALESCE(error_code, $3),
+                sanitized_error_message = COALESCE(sanitized_error_message, $4),
+                coverage_status = CASE WHEN coverage_status = 'known' THEN coverage_status ELSE 'unknown' END,
+                updated_at = NOW()
+          WHERE audit_execution_id = $1
+            AND status NOT IN ('completed','failed','timed_out','cancelled','unavailable','skipped')",
+    )
+    .bind(&lease.execution_id)
+    .bind(closed_scanner_status)
+    .bind(if closed_scanner_status == "cancelled" { "audit_cancelled" } else { "audit_failed" })
+    .bind(reason)
     .execute(&mut *tx)
     .await
     .map_err(AppError::Database)?;
