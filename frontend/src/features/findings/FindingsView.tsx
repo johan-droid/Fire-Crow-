@@ -9,7 +9,7 @@ interface FindingsViewProps {
 
 export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps) {
   return (
-    <section className="panel" aria-labelledby="findings-workspace-heading">
+    <section className="panel" aria-labelledby="findings-workspace-heading" data-tour="findings-graph">
       <div className="panel-head">
         <div>
           <h2 id="findings-workspace-heading" className="panel-title">Investigate an audit</h2>

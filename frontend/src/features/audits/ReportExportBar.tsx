@@ -17,7 +17,7 @@ export function ReportExportBar({
   emailBusy,
 }: ReportExportBarProps) {
   return (
-    <div className="sv-export-bar" data-testid="report-export-bar">
+    <div className="sv-export-bar" data-testid="report-export-bar" data-tour="report-export">
       <button
         type="button"
         className="fc-btn fc-btn-secondary fc-btn-sm"

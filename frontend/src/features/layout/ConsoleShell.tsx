@@ -1,4 +1,4 @@
-import { type ReactNode } from 'react';
+import { type ReactNode, useCallback } from 'react';
 import {
   LayoutDashboard,
   FolderGit2,
@@ -8,10 +8,14 @@ import {
   Plus,
   LogOut,
   RefreshCw,
+  HelpCircle,
 } from 'lucide-react';
 import { BrandMark } from '../../BrandMark';
 import { Dropdown, DropdownItem } from '../../dashboard';
+import { BackendStatusIndicator } from '../../api/BackendStatusIndicator';
 import type { UserProfile } from '../../hooks/useSession';
+import { useOnboardingTour } from '../../hooks/useOnboardingTour';
+import { ProductTour } from '../onboarding/ProductTour';
 
 export type ConsoleWindow = 'overview' | 'repositories' | 'audits' | 'findings' | 'settings';
 
@@ -58,16 +62,42 @@ export function ConsoleShell({
   children,
 }: ConsoleShellProps) {
   const meta = CONSOLE_NAV.find((n) => n.id === activeWindow) ?? CONSOLE_NAV[0];
+  
+  const { isRunning, startTour, endTour, steps } = useOnboardingTour();
+  
+  const handleStartTour = useCallback(() => {
+    startTour();
+  }, [startTour]);
+  
+  const handleEndTour = useCallback(() => {
+    endTour(false);
+  }, [endTour]);
+  
+  const handleCompleteTour = useCallback(() => {
+    endTour(true);
+  }, [endTour]);
 
   return (
     <div className="shell">
-      <nav className="dyn-island" aria-label="Workspace navigation">
+      <ProductTour
+        isRunning={isRunning}
+        steps={steps}
+        onComplete={handleCompleteTour}
+        onDismiss={handleEndTour}
+      />
+      
+      <nav className="dyn-island" aria-label="Workspace navigation" data-tour="sidebar-nav">
         <div className="dyn-brand">
           <BrandMark size={26} />
           <span className="dyn-brand-name">Fire Crow</span>
         </div>
 
-        <button type="button" className="dyn-audit fc-btn fc-btn-sm" onClick={onNewAudit}>
+        <button 
+          type="button" 
+          className="dyn-audit fc-btn fc-btn-sm" 
+          onClick={onNewAudit}
+          data-tour="new-audit-btn"
+        >
           <Plus size={15} aria-hidden="true" />
           <span className="dyn-audit-label">Start an audit</span>
         </button>
@@ -108,6 +138,9 @@ export function ConsoleShell({
             <DropdownItem onSelect={() => onSelectWindow('settings')} icon={<Settings size={14} />}>
               Settings
             </DropdownItem>
+            <DropdownItem onSelect={handleStartTour} icon={<HelpCircle size={14} />}>
+              Replay Product Tour
+            </DropdownItem>
             <DropdownItem onSelect={onLogout} icon={<LogOut size={14} />}>
               Sign out
             </DropdownItem>
@@ -124,6 +157,9 @@ export function ConsoleShell({
               <p className="fc-muted-sm">{meta.subtitle}</p>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <div data-tour="backend-status">
+                <BackendStatusIndicator />
+              </div>
               <button
                 type="button"
                 className="fc-btn fc-btn-secondary fc-btn-sm"
@@ -133,6 +169,15 @@ export function ConsoleShell({
               >
                 <RefreshCw size={14} aria-hidden="true" />
                 {refreshing ? 'Refreshing…' : 'Refresh'}
+              </button>
+              <button
+                type="button"
+                className="fc-btn fc-btn-ghost fc-btn-sm"
+                onClick={handleStartTour}
+                aria-label="Help"
+                title="Show product tour"
+              >
+                <HelpCircle size={14} aria-hidden="true" />
               </button>
             </div>
           </header>

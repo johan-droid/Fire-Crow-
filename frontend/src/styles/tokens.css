@@ -4,7 +4,7 @@
    ========================================================================== */
 
 :root {
-  /* Core surfaces */
+  /* ─── Core Surfaces ─────────────────────────────────────────── */
   --dash-bg: #0a0e14;
   --dash-surface: #111620;
   --dash-card: #111620;
@@ -13,12 +13,24 @@
   --dash-border-soft: #191f29;
   --dash-hairline: #191f29;
 
-  /* Foreground text */
+  /* ─── Foreground Text ───────────────────────────────────────── */
   --dash-text: #f1f5f9;
   --dash-text-2: #94a3b8;
   --dash-text-3: #64748b;
 
-  /* Brand & severity semantics */
+  /* ─── Severity Semantics ────────────────────────────────────── */
+  --sev-critical: #EF4444;
+  --sev-high: #FF7849;
+  --sev-medium: #F59E0B;
+  --sev-low: #38BDF8;
+  --sev-info: #A1A1AA;
+  
+  /* ─── Status Colors ─────────────────────────────────────────── */
+  --status-reachable: #EF4444;
+  --status-unreachable: #64748b;
+  --status-fixed: #10b981;
+
+  /* ─── Brand & Action ────────────────────────────────────────── */
   --dash-accent: #ea580c;
   --dash-accent-hover: #f59e0b;
   --dash-accent-dim: rgba(234, 88, 12, 0.14);
@@ -28,40 +40,62 @@
   --dash-crit: #ef4444;
   --dash-info: #38bdf8;
 
-  /* Legacy aliases retained for existing console components */
-  --accent: #e5484d;
-  --accent-dim: rgba(229, 72, 77, 0.12);
-  --accent-border: rgba(229, 72, 77, 0.35);
-  --bg-primary: #070709;
-  --bg-secondary: #0f1015;
-  --bg-tertiary: #161822;
-  --bg-card: rgba(255, 255, 255, 0.035);
-  --bg-card-hover: rgba(255, 255, 255, 0.07);
+  /* ─── Legacy Aliases (backward compatibility) ───────────────── */
+  --accent: var(--dash-accent);
+  --accent-dim: var(--dash-accent-dim);
+  --accent-border: var(--dash-accent-border);
+  --bg-primary: var(--dash-bg);
+  --bg-secondary: var(--dash-surface);
+  --bg-tertiary: var(--dash-elev);
+  --bg-card: var(--dash-card);
+  --bg-card-hover: var(--dash-elev);
   --bg-sidebar: rgba(10, 11, 15, 0.95);
-  --border: rgba(255, 255, 255, 0.08);
+  --border: var(--dash-border);
   --border-hover: rgba(255, 255, 255, 0.16);
   --border-active: rgba(255, 255, 255, 0.24);
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
-  --text-link: #38bdf8;
-  --green: #10b981;
+  --text-primary: var(--dash-text);
+  --text-secondary: var(--dash-text-2);
+  --text-muted: var(--dash-text-3);
+  --text-link: var(--dash-info);
+  --green: var(--dash-health);
   --green-dim: rgba(16, 185, 129, 0.14);
-  --yellow: #eab308;
+  --yellow: var(--dash-warn);
   --yellow-dim: rgba(234, 179, 8, 0.14);
-  --red: #ef4444;
+  --red: var(--dash-crit);
   --red-dim: rgba(239, 68, 68, 0.14);
-  --blue: #38bdf8;
+  --blue: var(--dash-info);
   --blue-dim: rgba(56, 189, 248, 0.14);
   --purple: #a78bfa;
   --purple-dim: rgba(167, 139, 250, 0.14);
+  
+  /* ─── FC Prefixed Tokens (dashboard.css compatibility) ───────── */
+  --fc-canvas: var(--dash-bg);
+  --fc-surface: var(--dash-surface);
+  --fc-surface-elevated: var(--dash-elev);
+  --fc-border: var(--dash-border);
+  --fc-border-hover: var(--dash-accent-border);
+  --fc-text-primary: var(--dash-text);
+  --fc-text-secondary: var(--dash-text-2);
+  --fc-text-muted: var(--dash-text-3);
+  --fc-accent: var(--dash-accent);
+  --fc-accent-hover: var(--dash-accent-hover);
+  --fc-accent-dim: var(--dash-accent-dim);
+  --fc-critical: var(--sev-critical);
+  --fc-high: var(--sev-high);
+  --fc-medium: var(--sev-medium);
+  --fc-low: var(--sev-low);
+  --fc-radius: var(--dash-radius);
+  --fc-radius-card: var(--dash-radius);
+  --fc-ease: var(--ease-standard);
+  --fc-shadow-card: var(--shadow-card);
+  --fc-shadow-card-hover: var(--shadow-elevated);
 
-  /* Typography */
+  /* ─── Typography ────────────────────────────────────────────── */
   --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
   --console-display: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
 
-  /* Geometry & layout */
+  /* ─── Geometry & Layout ─────────────────────────────────────── */
   --radius-xs: 6px;
   --radius-sm: 8px;
   --radius-md: 12px;
@@ -70,15 +104,37 @@
   --radius-pill: 9999px;
   --dash-radius: 8px;
   --console-rail: 232px;
+  
+  /* ─── Spacing Scale (4px base) ──────────────────────────────── */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
 
-  /* Elevation */
+  /* ─── Z-Index Layers ────────────────────────────────────────── */
+  --z-base: 0;
+  --z-dropdown: 100;
+  --z-modal: 200;
+  --z-toast: 300;
+  --z-tour: 400;
+
+  /* ─── Elevation ─────────────────────────────────────────────── */
   --shadow-subtle: 0 4px 20px rgba(0, 0, 0, 0.4);
   --shadow-elevated: 0 20px 50px rgba(0, 0, 0, 0.7);
-  --shadow-card: 0 8px 30px rgba(0, 0, 0, 0.5);
+  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.4);
   --shadow-modal: 0 24px 64px -8px rgba(0, 0, 0, 0.85);
 
-  /* Motion */
+  /* ─── Motion ────────────────────────────────────────────────── */
   --ease-standard: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-fast: 0.14s;
+  --duration-normal: 0.2s;
+  --duration-slow: 0.3s;
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;

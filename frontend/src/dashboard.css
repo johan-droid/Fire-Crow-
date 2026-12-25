@@ -1,56 +1,38 @@
 /* ════════════════════════════════════════════════════════════════
    FIRE CROW — EMBER GRAPHITE ENTERPRISE DASHBOARD DESIGN SYSTEM
-   Colors:
-     Canvas:           #000000
-     Surface:          #000000
-     Elevated surface: #0F0F12
-     Border:           rgba(255, 255, 255, 0.08)
-     Border hover:     rgba(229, 72, 77, 0.35)
-     Text primary:     #FFFFFF
-     Text secondary:   #A1A1AA
-     Text muted:       #71717A
-     Brand accent:     #E5484D
-     Critical:         #EF4444
-     High:             #FF7849
-     Medium:           #F59E0B
-     Low:              #38BDF8
+   All colors now reference unified tokens from styles/tokens.css
    ════════════════════════════════════════════════════════════════ */
 
-:root {
-  --fc-canvas: #000000;
-  --fc-surface: #000000;
-  --fc-surface-elevated: #0F0F12;
-  --fc-border: rgba(255, 255, 255, 0.08);
-  --fc-border-hover: rgba(229, 72, 77, 0.35);
-
-  --fc-text-primary: #FFFFFF;
-  --fc-text-secondary: #A1A1AA;
-  --fc-text-muted: #71717A;
-
-  --fc-accent: #E5484D;
-  --fc-accent-hover: #F2555A;
-  --fc-accent-dim: rgba(229, 72, 77, 0.12);
-
-  --fc-critical: #EF4444;
-  --fc-high: #FF7849;
-  --fc-medium: #F59E0B;
-  --fc-low: #38BDF8;
-
-  --fc-radius: 8px;
-  --fc-radius-card: 10px;
-
-  --fc-ease: cubic-bezier(0.16, 1, 0.3, 1);
-  --fc-shadow-card: 0 2px 8px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.4);
-  --fc-shadow-card-hover: 0 8px 24px rgba(0, 0, 0, 0.7), 0 0 20px rgba(229, 72, 77, 0.08);
+/* ─── Chart Styles ───────────────────────────────────────────── */
+.fc-chart-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 160px;
+  background: var(--dash-bg);
+  border: 1px dashed var(--dash-border);
+  border-radius: var(--dash-radius);
+  color: var(--dash-text-3);
+  text-align: center;
+  padding: 20px;
 }
 
-/* Fallback / dark token support for compatibility */
-[data-theme="dark"] {
-  --fc-canvas: #000000;
-  --fc-surface: #000000;
-  --fc-surface-elevated: #0F0F12;
-  --fc-border: rgba(255, 255, 255, 0.08);
-  --fc-accent: #E5484D;
+.fc-chart-empty p {
+  margin: 0;
+}
+
+.fc-chart-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: var(--dash-bg);
+  border: 1px dashed var(--dash-border);
+  border-radius: var(--dash-radius);
+  color: var(--dash-text-3);
+  text-align: center;
+  padding: 20px;
 }
 
 /* ─── Standard Buttons ────────────────────────── */
