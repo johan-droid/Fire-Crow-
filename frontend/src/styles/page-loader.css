@@ -1,0 +1,256 @@
+/* ==========================================================================
+   Fire Crow — Smooth Page & Route Loaders (Obsidian Blue / Glass System)
+   Uses native indeterminate <progress> styled with conic-gradient arc,
+   compositor-only entrance/rotation, forced-colors & reduced-motion support.
+   ========================================================================== */
+
+@property --arc-start {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --arc-end {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --progress-dash-animation {
+  syntax: '*';
+  inherits: false;
+  initial-value: , fcProgressDash 2.6s ease-in-out infinite;
+}
+
+/* Hide native browser progress bars */
+progress.fc-spinner:indeterminate::-webkit-progress-bar {
+  display: none;
+  background: none;
+}
+progress.fc-spinner:indeterminate::-webkit-progress-value {
+  display: none;
+  background: none;
+}
+progress.fc-spinner:indeterminate::-moz-progress-bar {
+  display: none;
+  background: none;
+}
+progress.fc-spinner:indeterminate::slider-fill {
+  display: none;
+  background: none;
+}
+
+progress.fc-spinner:indeterminate {
+  --_from: calc(90deg + var(--arc-start, 0deg));
+  --_to: calc(90deg + var(--arc-end, 158deg));
+  --size: 36px;
+  --thickness: 2.5px;
+  --spinner-color: var(--dash-accent, #38bdf8);
+  --track-color: rgba(148, 163, 184, 0.16);
+  --spinner-duration: 1.25s;
+  --_used-spinner-duration: var(--spinner-duration);
+
+  position: relative;
+  display: block;
+  flex: none;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  appearance: none;
+  background: conic-gradient(
+      from var(--_from),
+      var(--spinner-color) calc(var(--_to) - var(--_from)),
+      transparent 0
+    )
+    var(--track-color);
+
+  animation:
+    fcProgressSpin var(--_used-spinner-duration) linear infinite
+    var(--progress-dash-animation, );
+}
+
+@supports (background-clip: border-area) {
+  progress.fc-spinner:indeterminate {
+    background-clip: border-area;
+    border: var(--thickness) solid transparent;
+    background-origin: border-box;
+  }
+}
+
+@supports not (background-clip: border-area) {
+  progress.fc-spinner:indeterminate {
+    --clip-boundary: calc(100% - var(--thickness));
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent var(--clip-boundary),
+      #000 var(--clip-boundary)
+    );
+    border: 0;
+  }
+}
+
+@media (forced-colors: active) {
+  progress.fc-spinner:indeterminate {
+    forced-color-adjust: none;
+    --spinner-color: CanvasText;
+    --track-color: Canvas;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.fc-spinner:indeterminate {
+    /* Slow down rather than freeze so active loading remains unmistakable. */
+    --_used-spinner-duration: 6s;
+    --progress-dash-animation: ;
+    --arc-end: 158deg;
+  }
+}
+
+progress.fc-spinner.is-sm:indeterminate {
+  --size: 20px;
+  --thickness: 2px;
+}
+
+progress.fc-spinner.is-md:indeterminate {
+  --size: 28px;
+  --thickness: 2.25px;
+}
+
+@keyframes fcProgressSpin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+@keyframes fcProgressDash {
+  from {
+    --arc-start: 0deg;
+    --arc-end: 8deg;
+  }
+  50% {
+    --arc-start: 100deg;
+    --arc-end: 356deg;
+  }
+  to {
+    --arc-start: 360deg;
+    --arc-end: 368deg;
+  }
+}
+
+@keyframes fcLoaderIn {
+  from {
+    opacity: 0;
+    translate: 0 6px;
+    scale: 0.985;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+/* ─── Layout variants ─────────────────────────────────────────────────────── */
+
+.shell.fc-page-loader-screen {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: var(--space-6, 24px);
+  background:
+    radial-gradient(
+      640px circle at 50% 48%,
+      rgba(56, 189, 248, 0.08),
+      transparent 68%
+    ),
+    var(--dash-bg, #0a0e14);
+}
+
+.fc-page-loader-overlay {
+  display: grid;
+  place-items: center;
+  background: rgba(10, 14, 20, 0.62);
+  backdrop-filter: blur(8px);
+}
+
+.fc-page-loader-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  min-width: 210px;
+  padding: 28px 34px;
+  border-radius: var(--radius-xl, 20px);
+  border: 1px solid var(--dash-border-soft, rgba(148, 163, 184, 0.12));
+  background: color-mix(in oklab, var(--dash-surface, #111620) 82%, transparent);
+  backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-elevated, 0 12px 32px rgba(0, 0, 0, 0.55));
+}
+
+.fc-page-loader-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px;
+  border-radius: var(--radius-pill, 9999px);
+  border: 1px solid var(--dash-border-soft, rgba(148, 163, 184, 0.12));
+  background: color-mix(in oklab, var(--dash-surface, #111620) 90%, transparent);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-elevated, 0 12px 32px rgba(0, 0, 0, 0.55));
+}
+
+.fc-page-loader-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 2px;
+  font-family: var(--font-sans, 'Inter', system-ui, sans-serif);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--dash-text, #f1f5f9);
+}
+
+.fc-page-loader-inline {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 220px;
+  padding: var(--space-8, 32px) var(--space-4, 16px);
+  border-radius: var(--dash-radius-panel, 18px);
+  border: 1px solid var(--dash-border-soft, rgba(148, 163, 184, 0.12));
+  background: color-mix(in oklab, var(--dash-surface, #111620) 64%, transparent);
+}
+
+.fc-page-loader-compact {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.fc-page-loader-label {
+  font-family: var(--font-sans, 'Inter', system-ui, sans-serif);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  color: var(--dash-text-2, #94a3b8);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fc-page-loader-card,
+  .fc-page-loader-pill,
+  .fc-page-loader-inline,
+  .fc-page-loader-compact {
+    animation: fcLoaderIn var(--duration-fluid, 0.42s) var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1)) 60ms both;
+  }
+}
+
+.fc-chart-loading {
+  min-height: 168px;
+}

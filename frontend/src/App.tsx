@@ -13,6 +13,7 @@ import { useSession } from './hooks/useSession';
 import { AccountDeletionCancel, AccountDeletionRequest, LandingPage } from './features/auth';
 import { LoginContainer } from './features/auth/LoginContainer';
 import type { ConsoleWindow } from './features/layout/ConsoleShell';
+import { PageLoader } from './features/layout/PageLoader';
 import { ToastStack } from './features/layout/ToastStack';
 
 // The public landing/login surfaces ship without console code. Every console
@@ -182,9 +183,7 @@ export default function App() {
   if (exchanging) {
     return (
       <>
-        <div className="shell" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', background: 'var(--dash-bg)' }}>
-          <div className="fc-muted-sm" role="status">Completing sign-in…</div>
-        </div>
+        <PageLoader variant="fullscreen" label="Completing sign-in…" />
         <ToastStack toasts={toasts} onDismiss={dismiss} />
       </>
     );
@@ -210,7 +209,7 @@ export default function App() {
     );
   }
   if (!sessionChecked) {
-    return <div className="shell" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh' }}><div className="fc-muted-sm">Checking session…</div></div>;
+    return <PageLoader variant="fullscreen" label="Checking session…" />;
   }
   if (!user) {
     return <Navigate to="/login" replace state={{ returnTo: location.pathname }} />;
@@ -220,15 +219,9 @@ export default function App() {
   const openNewAudit = (url = '', branch = 'main') => setNewAuditPreset({ url, branch });
 
   return (
-    <Suspense
-      fallback={(
-        <div className="shell" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', background: 'var(--dash-bg)' }}>
-          <div className="fc-muted-sm" role="status">Loading console…</div>
-        </div>
-      )}
-    >
+    <Suspense fallback={<PageLoader variant="fullscreen" label="Loading console…" />}>
       <ConsoleShell activeWindow={activeWindow} user={user} refreshing={refreshing} onSelectWindow={openWindow} onNewAudit={() => openNewAudit()} onRefresh={() => void fetchDashboardData(true)} onLogout={handleLogout}>
-        <Suspense fallback={<div className="fc-muted-sm" role="status">Loading workspace…</div>}>
+        <Suspense fallback={<PageLoader variant="inline" label="Loading workspace…" />}>
           {activeWindow === 'overview' && <OverviewView jobs={jobs} loadState={loadState} error={loadError} onRetry={() => void fetchDashboardData(true)} onNewAudit={() => openNewAudit()} onInspect={setInspectedJob} onOpenWindow={openWindow} />}
           {activeWindow === 'repositories' && <ReposView jobs={jobs} installations={githubInstallations} authorized={authorizedRepos} onChanged={() => void fetchDashboardData(true)} onInspect={setInspectedJob} onAuditRepo={openNewAudit} onNewAudit={() => openNewAudit()} onNotify={notify} />}
           {activeWindow === 'audits' && <AuditsView jobs={jobs} loadState={loadState} error={loadError} onRetry={() => void fetchDashboardData(true)} onNewAudit={() => openNewAudit()} onInspect={setInspectedJob} />}
@@ -236,12 +229,12 @@ export default function App() {
           {activeWindow === 'settings' && <SettingsView user={user} onLogout={handleLogout} />}
         </Suspense>
         {newAuditPreset !== null && (
-          <Suspense fallback={null}>
+          <Suspense fallback={<PageLoader variant="overlay" label="Opening audit form…" />}>
             <NewAuditModal open repos={pickerRepos} initialRepoUrl={newAuditPreset.url} initialBranch={newAuditPreset.branch} onClose={() => setNewAuditPreset(null)} onNotify={notify} onSubmitted={(created) => { setJobs((prev) => [created, ...prev]); setInspectedJob(created); }} />
           </Suspense>
         )}
         {inspectedJob && (
-          <Suspense fallback={null}>
+          <Suspense fallback={<PageLoader variant="overlay" label="Loading audit inspector…" />}>
             <AuditInspectorModal job={inspectedJob} onClose={() => setInspectedJob(null)} onMutated={() => void fetchDashboardData(true)} onNotify={notify} />
           </Suspense>
         )}

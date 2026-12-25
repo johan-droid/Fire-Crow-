@@ -4,6 +4,7 @@ import { api } from '../../api/client';
 import type { FindingResponse, JobResponse, ScannerProgress } from '../../api/types';
 import { EmptyState, PanelState, StatusPill, repoLabel, type LoadState } from '../../dash';
 import { AuditTable, MetricCard } from '../../dashboard';
+import { PageLoader } from '../layout/PageLoader';
 import type { FindingsTimePoint } from './Charts';
 
 // Charts carry Recharts (~300 kB). Load them on demand so metrics paint first.
@@ -13,8 +14,8 @@ const ScannerExecutionChart = lazy(() => import('./Charts').then((m) => ({ defau
 const SeverityDonut = lazy(() => import('./Charts').then((m) => ({ default: m.SeverityDonut })));
 
 const CHART_FALLBACK = (
-  <div className="fc-chart-empty" aria-busy="true">
-    <p>Loading chart…</p>
+  <div className="fc-chart-empty fc-chart-loading" aria-busy="true">
+    <PageLoader variant="compact" label="Loading chart…" />
   </div>
 );
 
@@ -271,7 +272,7 @@ export function OverviewView({
                   <h3 className="fc-chart-title">Findings over time</h3>
                   <p className="fc-chart-sub">Critical, high, medium, and low across recent completed scans</p>
                   {telemetryState === 'loading' ? (
-                    <div className="fc-chart-empty" aria-busy="true"><p>Loading history…</p></div>
+                    <div className="fc-chart-empty fc-chart-loading" aria-busy="true"><PageLoader variant="compact" label="Loading history…" /></div>
                   ) : (
                     <Suspense fallback={CHART_FALLBACK}><FindingsOverTimeChart points={trendPoints} /></Suspense>
                   )}
@@ -285,7 +286,7 @@ export function OverviewView({
                       : 'Counts and percentages from persisted findings'}
                   </p>
                   {telemetryState === 'loading' ? (
-                    <div className="fc-chart-empty" aria-busy="true"><p>Loading findings…</p></div>
+                    <div className="fc-chart-empty fc-chart-loading" aria-busy="true"><PageLoader variant="compact" label="Loading findings…" /></div>
                   ) : (
                     <Suspense fallback={CHART_FALLBACK}><SeverityDonut findings={latestFindings} /></Suspense>
                   )}
@@ -295,7 +296,7 @@ export function OverviewView({
                   <h3 className="fc-chart-title">Scanner execution overview</h3>
                   <p className="fc-chart-sub">Actual outcomes across recent terminal scans</p>
                   {telemetryState === 'loading' ? (
-                    <div className="fc-chart-empty" aria-busy="true"><p>Loading scanner runs…</p></div>
+                    <div className="fc-chart-empty fc-chart-loading" aria-busy="true"><PageLoader variant="compact" label="Loading scanner runs…" /></div>
                   ) : (
                     <Suspense fallback={CHART_FALLBACK}><ScannerExecutionChart rows={scannerRows} /></Suspense>
                   )}
