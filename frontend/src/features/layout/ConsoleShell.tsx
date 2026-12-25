@@ -210,7 +210,7 @@ export function ConsoleShell({
 
         <div className="dyn-user">
           <Dropdown
-            align="end"
+            align="start"
             label="Account menu"
             triggerLabel="Account menu"
             trigger={
