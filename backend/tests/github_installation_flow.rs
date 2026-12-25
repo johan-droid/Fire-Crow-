@@ -14,7 +14,8 @@ use firecrow_backend::services::github_app::{
     find_authorized_repository, list_installation_repositories_for_user,
     list_user_authorized_repositories, list_user_installations, register_installation,
     remove_installation, set_installation_suspended, sync_installation_repositories,
-    GithubRepoInfo,
+    verify_installation_access_for_user, GithubInstallationInfo, GithubRepoInfo,
+    InstallationAccessProof,
 };
 use sqlx::PgPool;
 
@@ -325,4 +326,188 @@ async fn github_installation_routes_require_auth_and_never_leak_tokens(pool: PgP
         .await;
     let body: serde_json::Value = after.json();
     assert_eq!(body["status"], "not_connected");
+}
+
+/// DEF-13 regression tests: personal and organization installation ownership
+/// without broadening OAuth scopes beyond `read:user,user:email`.
+#[sqlx::test(migrations = "./migrations")]
+async fn def13_personal_and_org_installation_discovery_enforces_ownership(pool: PgPool) {
+    let alice = support::seed_user(&pool, "def13-alice").await;
+    let bob = support::seed_user(&pool, "def13-bob").await;
+
+    let personal_info = GithubInstallationInfo {
+        installation_id: 7001,
+        account_id: 11111,
+        account_login: "alice".to_string(),
+        account_type: "User".to_string(),
+        suspended: false,
+    };
+    let org_info = GithubInstallationInfo {
+        installation_id: 7002,
+        account_id: 22222,
+        account_login: "acme-sec".to_string(),
+        account_type: "Organization".to_string(),
+        suspended: false,
+    };
+
+    // Classic identity-only OAuth token (`gho_...`):
+    // 1. Personal installation succeeds ONLY when account.id == users.github_id.
+    let proof = verify_installation_access_for_user(
+        &pool,
+        "http://127.0.0.1:9",
+        &alice.id,
+        Some(11111),
+        "gho_identity_only_token",
+        &personal_info,
+    )
+    .await
+    .expect("personal account id match must succeed");
+    assert_eq!(proof, InstallationAccessProof::PersonalAccountId);
+
+    let mismatch = verify_installation_access_for_user(
+        &pool,
+        "http://127.0.0.1:9",
+        &bob.id,
+        Some(99999),
+        "gho_identity_only_token",
+        &personal_info,
+    )
+    .await;
+    assert!(mismatch.is_err(), "personal account id mismatch must fail");
+
+    // 2. Org installation without signed webhook provenance MUST be rejected.
+    let unverified_org = verify_installation_access_for_user(
+        &pool,
+        "http://127.0.0.1:9",
+        &alice.id,
+        Some(11111),
+        "gho_identity_only_token",
+        &org_info,
+    )
+    .await;
+    assert!(
+        unverified_org.is_err(),
+        "attacker must not claim an org installation by ID alone"
+    );
+
+    // 3. Once GitHub's signed installation webhook binds the org to Alice,
+    // Alice can complete linking while Bob is still rejected.
+    register_installation(&pool, 7002, 22222, "acme-sec", "Organization", &alice.id)
+        .await
+        .expect("webhook-bound org installation");
+    let webhook_proof = verify_installation_access_for_user(
+        &pool,
+        "http://127.0.0.1:9",
+        &alice.id,
+        Some(11111),
+        "gho_identity_only_token",
+        &org_info,
+    )
+    .await
+    .expect("webhook-proven org owner must succeed");
+    assert_eq!(
+        webhook_proof,
+        InstallationAccessProof::SignedWebhookOwnership
+    );
+
+    let bob_org = verify_installation_access_for_user(
+        &pool,
+        "http://127.0.0.1:9",
+        &bob.id,
+        Some(99999),
+        "gho_identity_only_token",
+        &org_info,
+    )
+    .await;
+    assert!(
+        bob_org.is_err(),
+        "other user must not claim Alice's webhook-bound org installation"
+    );
+
+    // 4. GitHub App user-to-server token (`ghu_...`): GET /user/installations
+    // proves live org membership when present, and rejects when absent.
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock github");
+    let addr = app_listener.local_addr().expect("addr");
+    let mock_router = axum::Router::new().route(
+        "/user/installations",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "Bearer ghu_member_token" {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "total_count": 1,
+                        "installations": [{ "id": 7002 }]
+                    })),
+                )
+            } else if auth == "Bearer ghu_nonmember_token" {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "total_count": 0,
+                        "installations": []
+                    })),
+                )
+            } else {
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "message": "You must authenticate with an access token authorized to a GitHub App"
+                    })),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(app_listener, mock_router).await;
+    });
+    let base = format!("http://{addr}");
+
+    let member_proof = verify_installation_access_for_user(
+        &pool,
+        &base,
+        &bob.id,
+        Some(99999),
+        "ghu_member_token",
+        &org_info,
+    )
+    .await
+    .expect("live member with ghu token must succeed");
+    assert_eq!(member_proof, InstallationAccessProof::UserInstallationsApi);
+
+    let nonmember = verify_installation_access_for_user(
+        &pool,
+        &base,
+        &bob.id,
+        Some(99999),
+        "ghu_nonmember_token",
+        &org_info,
+    )
+    .await;
+    assert!(
+        nonmember.is_err(),
+        "non-member with ghu token must be rejected"
+    );
+
+    // Classic token returning 403 "authorized to a GitHub App" still rejects Bob for Alice's org.
+    let app_token_403_bob = verify_installation_access_for_user(
+        &pool,
+        &base,
+        &bob.id,
+        Some(99999),
+        "legacy_token_without_prefix",
+        &org_info,
+    )
+    .await;
+    assert!(
+        app_token_403_bob.is_err(),
+        "403 fallback must never allow claiming another user's org"
+    );
+
+    server.abort();
 }

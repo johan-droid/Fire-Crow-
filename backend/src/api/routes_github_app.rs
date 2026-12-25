@@ -24,7 +24,7 @@ use crate::services::github_app::{
     fetch_installation_info, fetch_installation_repositories,
     list_installation_repositories_for_user, list_user_authorized_repositories,
     list_user_installations, remove_installation, set_installation_suspended,
-    sync_installation_repositories, verify_user_installation_membership, AppIdentity,
+    sync_installation_repositories, verify_installation_access_for_user, AppIdentity,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -258,33 +258,43 @@ pub async fn app_install_callback(
             .map_err(|_| "GitHub App is not configured correctly on this server.".to_string())?
             .ok_or_else(|| "GitHub App is not configured on this server.".to_string())?;
 
-        let user_token_row: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT github_access_token FROM users WHERE id = $1")
+        let user_token_row: Option<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT github_access_token, github_id FROM users WHERE id = $1")
                 .bind(&user_id)
                 .fetch_optional(state.pool())
                 .await
                 .map_err(|_| "Could not load your GitHub connection status.".to_string())?;
-        let user_token = user_token_row
-            .and_then(|(token,)| token)
+        let (encrypted_token, github_id_raw) = user_token_row.unwrap_or((None, None));
+        let user_token = encrypted_token
             .and_then(|encrypted| state.crypto().decrypt_secret(&encrypted).ok())
             .filter(|token| !token.trim().is_empty())
             .ok_or_else(|| {
                 "Sign in with GitHub once to link your GitHub account before connecting repositories."
                     .to_string()
             })?;
+        let user_github_id = github_id_raw
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .filter(|id| *id > 0);
 
         let api_base = crate::agents::fetch::github_api_base();
-        verify_user_installation_membership(&api_base, &user_token, installation_id)
-            .await
-            .map_err(|error| match error {
-                AppError::Forbidden(_) | AppError::Unauthorized(_) => error.to_string(),
-                _ => "Could not verify your access to this GitHub installation. Please try again."
-                    .to_string(),
-            })?;
-
         let info = fetch_installation_info(&api_base, &identity, installation_id)
             .await
             .map_err(|_| "GitHub could not verify this installation. Please try again.".to_string())?;
+        verify_installation_access_for_user(
+            state.pool(),
+            &api_base,
+            &user_id,
+            user_github_id,
+            &user_token,
+            &info,
+        )
+        .await
+        .map_err(|error| match error {
+            AppError::Forbidden(_) | AppError::Unauthorized(_) => error.to_string(),
+            _ => "Could not verify your access to this GitHub installation. Please try again."
+                .to_string(),
+        })?;
         crate::services::github_app::register_installation(
             state.pool(),
             installation_id,

@@ -108,8 +108,8 @@ async fn infra_migrations_are_idempotent_on_reapplication(pool: sqlx::PgPool) {
         .expect("read applied migrations");
     assert_eq!(
         applied.len(),
-        6,
-        "expected the consolidated v1 baseline plus scanner/GitHub App migration chain (6 files), found {}",
+        7,
+        "expected the consolidated v1 baseline plus scanner/GitHub App/immutability migration chain (7 files), found {}",
         applied.len()
     );
 }

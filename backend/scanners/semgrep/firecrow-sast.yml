@@ -322,13 +322,14 @@ rules:
     languages: [javascript, typescript]
     severity: ERROR
     message: Shell command execution via exec/execSync risks command injection; use execFile/spawn with argv array.
-    pattern-either:
-      - pattern: child_process.exec($CMD, ...)
-      - pattern: child_process.execSync($CMD, ...)
-      - pattern: exec($CMD, ...)
-      - pattern: execSync($CMD, ...)
-    pattern-not: child_process.exec("...", ...)
-    pattern-not: child_process.execSync("...", ...)
+    patterns:
+      - pattern-either:
+          - pattern: child_process.exec($CMD, ...)
+          - pattern: child_process.execSync($CMD, ...)
+          - pattern: exec($CMD, ...)
+          - pattern: execSync($CMD, ...)
+      - pattern-not: child_process.exec("...", ...)
+      - pattern-not: child_process.execSync("...", ...)
     metadata:
       category: security
       cwe: ["CWE-78: OS Command Injection"]
