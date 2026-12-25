@@ -45,12 +45,33 @@ const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 // Captured from backend `X-CSRF-Token` response headers / JSON body and
 // attached to mutating cross-origin requests.
 let csrfToken: string | null = null;
+let csrfBootstrapInFlight: Promise<void> | null = null;
 
 function captureCsrfHeader(res: Response): void {
   const tok = res.headers?.get?.('x-csrf-token');
   if (tok && tok.trim()) {
     csrfToken = tok.trim();
   }
+}
+
+/**
+ * Bootstrap the session-bound CSRF token before pre-auth mutations on a fresh
+ * page load (especially right after GitHub OAuth redirects back with `?code=`).
+ * If the browser still carries any stale/expired/legacy auth cookie, the
+ * SameSite=None CSRF gate rejects cookie-bearing mutations without X-CSRF-Token
+ * with 403. When no auth cookie exists, GET /auth/csrf returns null and the
+ * mutation proceeds cookie-less.
+ */
+async function ensureCsrfToken(): Promise<void> {
+  if (csrfToken) return;
+  if (!csrfBootstrapInFlight) {
+    csrfBootstrapInFlight = requestJson<{ csrf_token?: string | null }>(authPaths.csrf())
+      .then(() => undefined)
+      .finally(() => {
+        csrfBootstrapInFlight = null;
+      });
+  }
+  await csrfBootstrapInFlight;
 }
 
 async function requestJson<T>(path: string, init: RequestInit = {}, opts: { timeoutMs?: number } = {}): Promise<T> {
@@ -123,22 +144,30 @@ async function requestText(path: string, accept: string): Promise<string> {
 
 export const api = {
   // --- auth / user ---
-  login: (username: string, password: string) =>
-    requestJson<LoginResponse>(authPaths.login(), {
+  csrf: () => requestJson<{ csrf_token: string | null }>(authPaths.csrf()),
+  login: async (username: string, password: string) => {
+    await ensureCsrfToken();
+    return requestJson<LoginResponse>(authPaths.login(), {
       method: 'POST',
       body: JSON.stringify({ username, password }),
-    }),
-  loginMfa: (mfaToken: string, code: string) =>
-    requestJson<LoginResponse>(authPaths.loginMfa(), {
+    });
+  },
+  loginMfa: async (mfaToken: string, code: string) => {
+    await ensureCsrfToken();
+    return requestJson<LoginResponse>(authPaths.loginMfa(), {
       method: 'POST',
       body: JSON.stringify({ mfa_token: mfaToken, code }),
-    }),
-  register: (username: string, email: string, password: string) =>
-    requestJson<unknown>(authPaths.register(), {
+    });
+  },
+  register: async (username: string, email: string, password: string) => {
+    await ensureCsrfToken();
+    return requestJson<unknown>(authPaths.register(), {
       method: 'POST',
       body: JSON.stringify({ username, email, password }),
-    }),
+    });
+  },
   logout: async () => {
+    await ensureCsrfToken();
     const out = await requestJson<unknown>(authPaths.logout(), { method: 'POST' });
     csrfToken = null;
     return out;
@@ -150,13 +179,18 @@ export const api = {
       'Session verification',
       'proceeding as signed out.',
     ),
-  exchangeCode: (code: string) =>
-    requestJson<ExchangeResponse>(authPaths.exchange(), {
+  exchangeCode: async (code: string) => {
+    await ensureCsrfToken();
+    return requestJson<ExchangeResponse>(authPaths.exchange(), {
       method: 'POST',
       body: JSON.stringify({ code }),
-    }),
+    });
+  },
   session: () => requestJson<unknown>(authPaths.session()),
-  refresh: () => requestJson<unknown>(authPaths.refresh(), { method: 'POST' }),
+  refresh: async () => {
+    await ensureCsrfToken();
+    return requestJson<unknown>(authPaths.refresh(), { method: 'POST' });
+  },
   repos: () => requestJson<GithubReposResponse>(userPaths.repos()),
 
   // --- GitHub App repository authorization (installations) ---

@@ -257,3 +257,65 @@ async fn security_check02_samesite_none_requires_valid_csrf_token(pool: PgPool) 
         "valid X-CSRF-Token with allowed Referer must reach handler"
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn security_oauth_exchange_with_legacy_refresh_cookie_bootstraps_via_csrf_endpoint(
+    pool: PgPool,
+) {
+    let settings = Settings {
+        csrf_enabled: true,
+        auth_cookie_samesite: "none".into(),
+        auth_cookie_secure: true,
+        ..support::test_settings()
+    };
+    let state = build_state(settings, pool, None)
+        .await
+        .expect("state must build");
+    let app = TestServer::new(build_app(state.clone(), false)).expect("test server");
+
+    // Without bootstrapping X-CSRF-Token, a stale legacy refresh_token cookie
+    // causes POST /auth/exchange to fail with 403 (exact production symptom).
+    let blocked = app
+        .post("/api/v1/auth/exchange")
+        .add_header("origin", ALLOWED_ORIGIN)
+        .add_header("cookie", "refresh_token=stale-legacy-cookie")
+        .json(&serde_json::json!({}))
+        .await;
+    assert_eq!(blocked.status_code(), 403);
+
+    // Bootstrapping via GET /auth/csrf returns the matching token in BOTH
+    // the JSON body and the x-csrf-token response header.
+    let csrf_res = app
+        .get("/api/v1/auth/csrf")
+        .add_header("origin", ALLOWED_ORIGIN)
+        .add_header("cookie", "refresh_token=stale-legacy-cookie")
+        .await;
+    assert_eq!(csrf_res.status_code(), 200);
+    let header_tok = csrf_res
+        .headers()
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-csrf-token header must be present")
+        .to_string();
+    let body_json: serde_json::Value = csrf_res.json();
+    let body_tok = body_json
+        .get("csrf_token")
+        .and_then(|v| v.as_str())
+        .expect("csrf_token JSON field must be populated for legacy refresh_token");
+    assert_eq!(header_tok, body_tok);
+
+    // Replaying POST /auth/exchange with that token passes CSRF and reaches
+    // the handler (400 Missing code).
+    let unblocked = app
+        .post("/api/v1/auth/exchange")
+        .add_header("origin", ALLOWED_ORIGIN)
+        .add_header("cookie", "refresh_token=stale-legacy-cookie")
+        .add_header("x-csrf-token", header_tok)
+        .json(&serde_json::json!({}))
+        .await;
+    assert_eq!(
+        unblocked.status_code(),
+        400,
+        "bootstrapped X-CSRF-Token must let exchange reach handler"
+    );
+}

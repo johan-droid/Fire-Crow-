@@ -73,6 +73,11 @@ describe('session hygiene', () => {
     const strips = (app.match(/window\.history\.replaceState/g) ?? []).length;
     assert.ok(strips >= 2, `expected error+success stripping, found ${strips}`);
   });
+  it('bootstraps CSRF token before cross-origin auth mutations', () => {
+    assert.ok(client.includes('authPaths.csrf()'), 'client must call GET /auth/csrf to bootstrap token');
+    const calls = (client.match(/await ensureCsrfToken\(\);/g) ?? []).length;
+    assert.ok(calls >= 6, `expected ensureCsrfToken before login/mfa/register/logout/exchange/refresh, found ${calls}`);
+  });
 });
 
 describe('untrusted content', () => {

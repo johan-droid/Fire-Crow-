@@ -81,6 +81,7 @@ pub async fn get_csrf_token(
     let token = jar
         .get(cookie_name)
         .or_else(|| jar.get(&format!("{cookie_name}_refresh")))
+        .or_else(|| jar.get("refresh_token"))
         .map(|c| crate::services::csrf::derive_csrf_token(&state.settings().secret_key, c.value()));
     Json(serde_json::json!({ "csrf_token": token }))
 }

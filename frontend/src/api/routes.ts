@@ -35,6 +35,7 @@ export const authPaths = {
   register: () => '/auth/register',
   logout: () => '/auth/logout',
   me: () => '/auth/me',
+  csrf: () => '/auth/csrf',
   session: () => '/auth/session',
   refresh: () => '/auth/refresh',
   exchange: () => '/auth/exchange',

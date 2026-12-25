@@ -48,6 +48,7 @@ describe('auth/user/dashboard paths', () => {
     assert.equal(authPaths.register(), '/auth/register');
     assert.equal(authPaths.logout(), '/auth/logout');
     assert.equal(authPaths.me(), '/auth/me');
+    assert.equal(authPaths.csrf(), '/auth/csrf');
     assert.equal(authPaths.session(), '/auth/session');
     assert.equal(authPaths.refresh(), '/auth/refresh');
     assert.equal(authPaths.exchange(), '/auth/exchange');
