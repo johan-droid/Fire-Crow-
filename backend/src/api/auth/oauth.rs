@@ -150,7 +150,7 @@ pub async fn github_callback(
         });
     let error_redirect = |msg: &str| {
         error!("GitHub OAuth error: {}", msg);
-        let url = format!("{}/?oauth_error={}", frontend_base, urlencoding(msg));
+        let url = format!("{}/login?oauth_error={}", frontend_base, urlencoding(msg));
         Redirect::temporary(&url)
     };
 
@@ -414,7 +414,7 @@ pub async fn github_callback(
     )
     .await;
 
-    let frontend_redirect = format!("{}/?code={}", frontend_base, exchange_code);
+    let frontend_redirect = format!("{}/login?code={}", frontend_base, exchange_code);
     info!(
         "GitHub OAuth success for user: {}, redirecting to frontend",
         user.username

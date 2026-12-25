@@ -21,6 +21,7 @@ export interface UseSessionResult {
   user: UserProfile | null;
   setUser: (u: UserProfile | null) => void;
   sessionChecked: boolean;
+  exchanging: boolean;
   sessionError: string | null;
   logout: () => Promise<void>;
   refreshSession: () => Promise<void>;
@@ -39,6 +40,13 @@ export function useSession(
 ): UseSessionResult {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [sessionChecked, setSessionChecked] = useState(false);
+  const [exchanging, setExchanging] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).has('code');
+    } catch {
+      return false;
+    }
+  });
   const [sessionError, setSessionError] = useState<string | null>(null);
   const bootstrappedRef = useRef(false);
   const callbacksRef = useRef({ onMfaChallenge, onSignedIn, onNotify });
@@ -87,10 +95,11 @@ export function useSession(
 
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
-    const authError = params.get('error');
+    const authError = params.get('oauth_error') ?? params.get('error');
 
     if (authError) {
       callbacksRef.current.onNotify?.('error', `Sign-in failed: ${authError}`);
+      params.delete('oauth_error');
       params.delete('error');
       const next = params.toString();
       window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
@@ -100,6 +109,7 @@ export function useSession(
 
     if (code) {
       // Remove the single-use code immediately so it never leaks via Referer or reloads.
+      setExchanging(true);
       params.delete('code');
       const next = params.toString();
       window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
@@ -135,6 +145,8 @@ export function useSession(
         } catch (err) {
           callbacksRef.current.onNotify?.('error', err instanceof Error ? err.message : 'GitHub sign-in failed.');
           setSessionChecked(true);
+        } finally {
+          setExchanging(false);
         }
       })();
       return;
@@ -154,5 +166,5 @@ export function useSession(
     }
   }, []);
 
-  return { user, setUser, sessionChecked, sessionError, logout, refreshSession };
+  return { user, setUser, sessionChecked, exchanging, sessionError, logout, refreshSession };
 }

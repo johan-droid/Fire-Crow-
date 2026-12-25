@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { api, getApiBase } from './api/client';
 import { useToasts } from './api/toast';
@@ -49,10 +49,13 @@ export default function App() {
   const location = useLocation();
   const { toasts, push: notify, dismiss } = useToasts();
   const [mfaToken, setMfaToken] = useState<string | null>(null);
-  const handleMfa = useCallback((token: string) => setMfaToken(token), []);
+  const handleMfa = useCallback((token: string) => {
+    setMfaToken(token);
+    navigate('/login', { replace: true });
+  }, [navigate]);
   const handleSignedInRedirect = useCallback(() => navigate('/console', { replace: true }), [navigate]);
 
-  const { user, setUser, sessionChecked, logout, refreshSession } = useSession(handleMfa, handleSignedInRedirect, notify);
+  const { user, setUser, sessionChecked, exchanging, logout, refreshSession } = useSession(handleMfa, handleSignedInRedirect, notify);
   const [jobs, setJobs] = useState<JobResponse[]>([]);
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -66,6 +69,8 @@ export default function App() {
   const activeWindow = resolveWindow(location.pathname);
 
   const userId = user?.user_id ?? null;
+  const fetchedForUserRef = useRef<string | null>(null);
+  const inConsole = location.pathname.startsWith('/console');
 
   const fetchDashboardData = useCallback(async (isRefresh = false) => {
     if (!userId) return;
@@ -91,8 +96,15 @@ export default function App() {
   }, [userId]);
 
   useEffect(() => {
-    if (userId && location.pathname.startsWith('/console')) void fetchDashboardData(false);
-  }, [userId, location.pathname, fetchDashboardData]);
+    if (!userId) {
+      fetchedForUserRef.current = null;
+      return;
+    }
+    if (inConsole && fetchedForUserRef.current !== userId) {
+      fetchedForUserRef.current = userId;
+      void fetchDashboardData(false);
+    }
+  }, [userId, inConsole, fetchDashboardData]);
 
   // Surface the result of the GitHub App installation callback redirect once,
   // then clean the query string so a refresh does not repeat the notice.
@@ -161,6 +173,16 @@ export default function App() {
       </>
     );
   }
+  if (exchanging) {
+    return (
+      <>
+        <div className="shell" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', background: 'var(--dash-bg)' }}>
+          <div className="fc-muted-sm" role="status">Completing sign-in…</div>
+        </div>
+        <ToastStack toasts={toasts} onDismiss={dismiss} />
+      </>
+    );
+  }
   if (isLogin) {
     if (sessionChecked && user) {
       const returnTo = (location.state as { returnTo?: string } | null)?.returnTo;
@@ -174,7 +196,12 @@ export default function App() {
     );
   }
   if (!location.pathname.startsWith('/console')) {
-    return <LandingPage user={user} onNavigateLogin={() => navigate('/login')} onNavigateConsole={() => navigate('/console')} />;
+    return (
+      <>
+        <LandingPage user={user} onNavigateLogin={() => navigate('/login')} onNavigateConsole={() => navigate('/console')} />
+        <ToastStack toasts={toasts} onDismiss={dismiss} />
+      </>
+    );
   }
   if (!sessionChecked) {
     return <div className="shell" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh' }}><div className="fc-muted-sm">Checking session…</div></div>;
