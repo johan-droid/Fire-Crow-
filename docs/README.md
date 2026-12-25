@@ -2,7 +2,7 @@
 
 Welcome to the comprehensive engineering documentation system for **FireCrow** (`johan-droid/Fire-Crow-`), an enterprise-grade repository security auditing platform developed by Next Lab.
 
-FireCrow executes deterministic, sandboxed multi-engine security scans (Gitleaks, Semgrep, OSV-Scanner) inside zero-privilege Docker containers, normalizes results into immutable Canonical Audit v1 records, derives reproducible risk scores (0–100), and provides an isolated AI narrative layer that is strictly prevented from altering findings or scores.
+FireCrow executes deterministic security scans with four independently managed scanner agents (Gitleaks, OSV-Scanner, Semgrep, and a native CI/CD configuration scanner), each with a durable execution record and truthful backend-owned progress. It normalizes results into immutable Canonical Audit v1 records, derives reproducible risk scores (0–100), and provides an isolated AI narrative layer that is strictly prevented from altering findings or scores. Scanners run in Docker containers when a verified Docker host is available, or in local-development native mode; an unavailable scanner is reported as such with partial coverage, never as clean.
 
 ---
 
@@ -13,6 +13,7 @@ docs/
 ├── README.md                               # This master navigation index
 ├── architecture/
 │   ├── overview.md                         # End-to-end architecture, lifecycle & boundaries
+│   ├── scanner-agents.md                   # Four scanner agents, durable execution, progress, SSE, GitHub App authorization
 │   ├── repository-map.md                   # Codebase layout & "Where do I make this change?" matrix
 │   └── adr/
 │       ├── 001-scanner-first-architecture.md

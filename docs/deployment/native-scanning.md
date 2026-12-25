@@ -12,7 +12,7 @@ one actually guarantees, how to enable native mode, and what is **not** verified
 | Filesystem boundary | Container FS, `--read-only`, `--cap-drop=ALL`, `--user=65534` | None — subprocess inherits the backend's uid (`10001`) |
 | Network boundary | `--network=none` / filtered proxy, kernel-enforced | **Not kernel-enforced** — flags/proxy only |
 | Resource ceilings | Container cgroups | `setrlimit` (AS/CPU/FSIZE/NPROC) + `PR_SET_NO_NEW_PRIVS` |
-| Suitable for Render free tier | No (no Docker-in-Docker) | Yes |
+| Suitable for Render free tier | No (no Docker-in-Docker) | No while `RENDER` is set (startup gate refuses native mode) |
 
 Select it with `SCANNER_EXECUTION_MODE` (`native` or `container`). Any other
 value **fails startup**; unset defaults to `container`, the strongest boundary.
@@ -81,11 +81,13 @@ availability in the `scanner` block:
 
 | Scanner | Native mode | Why |
 |---|---|---|
-| gitleaks 8.18.4 | **Installed** in the backend image | Single small Go binary |
+| gitleaks 8.18.4 | **Installed** in the backend image | Single Go binary; gitleaks 8.30+ needs >2 GiB virtual address space (wazero regex arena) — native limit is 6 GiB virtual, ~65 MiB RSS on a small fixture |
 | osv-scanner 2.2.4 | **Installed** in the backend image | Single small Go binary; needs egress to OSV (via `OSV_EGRESS_PROXY`) |
-| semgrep 1.96.0 | **Not installed** | Large Python toolchain; runtime memory exceeds the 512 MB free tier. Reported `unavailable` (partial coverage, never clean). |
+| semgrep 1.96.0 | **Not installed** | Large Python toolchain; if absent, recorded `unavailable` (partial coverage, never clean) |
+| cicd | **Always available** | In-process deterministic workflow/Dockerfile rules; no binary or network |
 
-Container mode runs all three as pinned images when a daemon is reachable.
+Container mode runs gitleaks, osv-scanner, and semgrep as pinned images when a
+daemon is reachable; the native CI/CD agent runs in both modes.
 
 ## Scanner installation & version verification
 
@@ -120,16 +122,25 @@ local disk when durable storage is required.
 ## Free-tier reality (Render free)
 
 - 512 MB RAM, ephemeral filesystem, spin-down/cold starts (~30–60 s wake).
-- **No Docker daemon / Docker-in-Docker** → container mode is unavailable there;
-  native mode is the supported path.
+- **No Docker daemon / Docker-in-Docker** → container mode is unavailable there.
+- **Native mode is refused when `RENDER` or `APP_ENV=production` is set** by
+  `Settings::validate` (it requires `DEBUG=true` or
+  `FIRECROW_LOCAL_DEV_NATIVE=true`, and is forbidden under `APP_ENV=production`
+  or `RENDER`). So Render Free currently starts the API/auth/dashboard but cannot
+  execute scanners; jobs finish as engine-unavailable/partial, never clean.
 - A long scan may not survive a spin-down or restart.
-- **semgrep is not available in native mode** on this tier (memory). Expect
-  partial coverage for SAST; secrets + dependency scanning run.
+- **semgrep is not available in native mode** on this host unless installed.
+  Expect partial coverage for SAST.
+- Real scanner execution requires a Docker-capable host (container mode) or a
+  local/development environment where native mode is explicitly permitted by
+  the operator.
 
 ## Deployment checklist (no paid infra)
 
-1. Set `SCANNER_EXECUTION_MODE=native` (Render) or leave `container` with a
-   reachable `DOCKER_HOST`.
+1. Leave `SCANNER_EXECUTION_MODE=container` with a reachable, plugin-secured
+   `DOCKER_HOST` for untrusted repositories. Native mode is for local
+   development only (requires `DEBUG=true` or `FIRECROW_LOCAL_DEV_NATIVE=true`;
+   refused when `APP_ENV=production` or `RENDER` is set).
 2. Confirm `GET /api/v1/health/deep` shows `scanner.mode` and each needed
    scanner `available`.
 3. Set **all four** `R2_*` values for durable artifacts, or accept ephemeral

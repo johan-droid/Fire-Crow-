@@ -51,6 +51,7 @@ Synced 1:1 with `backend/src/config.rs` and `backend/.env.example`.
 | `OSV_EGRESS_PROXY` | *(unset)* | Filtering HTTP proxy URL required for OSV dependency lookups |
 | `MAX_ACTIVE_JOBS_PER_USER` | `5` | Atomic per-user concurrent audit limit |
 | `GITLEAKS_BIN` / `OSV_SCANNER_BIN` / `SEMGREP_BIN` | *(PATH)* | Optional binary overrides for native dev mode |
+| `SCANNER_MAX_CONCURRENCY` | `2` | Bounded concurrent scanner agents per audit, clamped to `1..=4` |
 
 ### Optional AI Enrichment (`Settings::ai()`)
 | Variable | Default | Purpose |
@@ -65,7 +66,7 @@ Synced 1:1 with `backend/src/config.rs` and `backend/.env.example`.
 ### Optional Integrations
 - **Redis:** `REDIS_URL` (optional cache & revocation acceleration)
 - **GitHub OAuth:** `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_TOKEN`
-- **GitHub App:** `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_WEBHOOK_SECRET` (ID + PEM all-or-nothing)
+- **GitHub App:** `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_WEBHOOK_SECRET`, `GITHUB_APP_SLUG` (ID + PEM all-or-nothing). The App authorizes repository access separately from GitHub OAuth login (`read:user,user:email`). Set the GitHub App installation callback URL to `https://<backend-host>/api/v1/github/app/callback` and grant only repository metadata read + contents read.
 - **Email:** `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `SENDER_EMAIL`, `RESEND_WEBHOOK_SECRET`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`
 - **Turnstile (API-only):** `CF_TURNSTILE_ENABLED` (`false`), `CF_TURNSTILE_SITE_KEY`, `CF_TURNSTILE_SECRET_KEY`
 - **Object Storage (R2/S3):** `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT_URL`, `R2_BUCKET_NAME` (all 4 or none)
