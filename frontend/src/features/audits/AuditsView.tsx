@@ -33,28 +33,30 @@ export function AuditsView({
         </button>
       </div>
 
-      <PanelState state={loadState} error={error} onRetry={onRetry} rows={5}>
-        {jobs.length === 0 ? (
-          <EmptyState
-            title="No audits yet"
-            body="Submit a GitHub repository to run deterministic SAST, secret, and dependency scans."
-            action={
-              <button type="button" className="fc-btn fc-btn-primary" onClick={onNewAudit}>
-                Start an audit
-              </button>
-            }
-          />
-        ) : (
-          <AuditTable
-            jobs={jobs}
-            onSelectJob={(jobId) => {
-              const found = jobs.find((j) => j.id === jobId);
-              if (found) onInspect(found);
-            }}
-            onStartAudit={() => onNewAudit()}
-          />
-        )}
-      </PanelState>
+      <div className="panel-body">
+        <PanelState state={loadState} error={error} onRetry={onRetry} rows={5}>
+          {jobs.length === 0 ? (
+            <EmptyState
+              title="No audits yet"
+              body="Submit a GitHub repository to run deterministic SAST, secret, and dependency scans."
+              action={
+                <button type="button" className="fc-btn fc-btn-primary" onClick={onNewAudit}>
+                  Start an audit
+                </button>
+              }
+            />
+          ) : (
+            <AuditTable
+              jobs={jobs}
+              onSelectJob={(jobId) => {
+                const found = jobs.find((j) => j.id === jobId);
+                if (found) onInspect(found);
+              }}
+              onStartAudit={() => onNewAudit()}
+            />
+          )}
+        </PanelState>
+      </div>
     </section>
   );
 }

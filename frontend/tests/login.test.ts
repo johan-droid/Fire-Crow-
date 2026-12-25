@@ -58,10 +58,14 @@ describe('App.tsx integration with credentials & session routing', () => {
     assert.ok(app.includes('returnTo: location.pathname'), 'returnTo state navigation missing');
   });
 
-  it('redirects already-authenticated users away from /login', () => {
+  it('redirects already-authenticated users away from /login, honoring returnTo', () => {
     assert.ok(
-      app.includes('if (isLogin)') && app.includes('if (sessionChecked && user) return <Navigate to="/console" replace />;'),
+      app.includes('if (isLogin)') && app.includes('if (sessionChecked && user)'),
       'authenticated user redirect check missing',
+    );
+    assert.ok(
+      app.includes("returnTo && returnTo.startsWith('/console') ? returnTo : '/console'"),
+      'authenticated login redirect must honor a safe returnTo target',
     );
   });
 });

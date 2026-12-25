@@ -2022,3 +2022,67 @@
   color: var(--dash-text);
   font-size: 0.8125rem;
 }
+
+/* ════════════════════════════════════════════════════════════════
+   Console layout + panel compatibility (views use .panel-head)
+   ════════════════════════════════════════════════════════════════ */
+.shell .panel-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 1rem; flex-wrap: wrap;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--dash-hairline);
+  min-width: 0;
+}
+.shell .panel-head > div { min-width: 0; }
+.shell .panel-head .panel-title { min-width: 0; overflow-wrap: anywhere; }
+.shell .panel > .fc-calm-note { padding: 16px 20px; }
+.shell .panel > .fc-empty-state,
+.shell .panel > .state-empty { width: 100%; }
+.shell .panel > .state-skeleton { margin: 16px 20px; }
+.shell .panel > .state-error { margin: 16px 20px; }
+.shell .panel-body.fc-panel-stack { display: flex; flex-direction: column; gap: 16px; }
+.shell .panel > .panel-body > .fc-audits-panel {
+  border: 0; border-radius: 0; background: transparent; box-shadow: none; padding: 0;
+}
+
+/* Overview: charts column + side stack */
+.shell .fc-overview-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+@media (max-width: 1100px) {
+  .shell .fc-overview-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Repository / findings rows */
+.shell .fc-repo-row {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px 16px; flex-wrap: wrap;
+  padding: 14px 20px;
+  border-top: 1px solid var(--dash-hairline);
+  min-width: 0;
+}
+.shell .fc-repo-row:first-child { border-top: 0; }
+.shell .fc-repo-row > div:first-child { min-width: 0; flex: 1 1 240px; }
+.shell .fc-repo-row.is-selected { background: var(--dash-accent-dim); box-shadow: inset 3px 0 0 var(--dash-accent); }
+
+/* Findings workspace tabs */
+.shell .fc-filter-tabs {
+  display: flex; gap: 6px; flex-wrap: wrap;
+  padding: 12px 20px 0;
+  border-bottom: 1px solid var(--dash-hairline);
+}
+.shell .fc-filter-tab.active {
+  background: var(--dash-elev);
+  border-color: var(--dash-border);
+  color: var(--dash-text);
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .shell .panel-head { padding: 12px 16px; }
+  .shell .fc-repo-row { padding: 12px 16px; }
+  .shell .fc-filter-tabs { padding: 10px 16px 0; }
+  .shell .fc-findings-pane { padding: 12px 16px 16px; }
+}

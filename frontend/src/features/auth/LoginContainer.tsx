@@ -6,7 +6,7 @@ interface LoginContainerProps {
   mfaToken: string | null;
   onMfaChallenge: (token: string | null) => void;
   onNavigateLanding: () => void;
-  onSignedIn: () => Promise<void>;
+  onSignedIn: (profile?: { user_id?: string; username?: string; email?: string | null }) => Promise<void>;
 }
 
 export function LoginContainer({
@@ -37,7 +37,7 @@ export function LoginContainer({
         onMfaChallenge(res.mfa_token);
         return;
       }
-      await onSignedIn();
+      await onSignedIn(res);
     } catch (err) {
       setAuthFormError(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
@@ -55,7 +55,7 @@ export function LoginContainer({
         onMfaChallenge(res.mfa_token);
         return;
       }
-      await onSignedIn();
+      await onSignedIn(res);
     } catch (err) {
       setAuthFormError(err instanceof Error ? err.message : 'Registration failed.');
     } finally {
@@ -68,9 +68,9 @@ export function LoginContainer({
     clearErrors();
     setIsSubmitting(true);
     try {
-      await api.loginMfa(mfaToken, code);
+      const res = await api.loginMfa(mfaToken, code);
       onMfaChallenge(null);
-      await onSignedIn();
+      await onSignedIn(res);
     } catch (err) {
       setAuthFormError(err instanceof Error ? err.message : 'Invalid verification code.');
     } finally {

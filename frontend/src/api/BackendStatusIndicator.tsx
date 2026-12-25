@@ -136,6 +136,10 @@ export function BackendStatusIndicator({
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       alive = false;
+      // Release the single-flight lock: the aborted probe may never reach its
+      // finally before the next effect (React StrictMode double-invoke), which
+      // would otherwise leave every later run() returning early at 'checking'.
+      inFlight.current = false;
       if (timer) clearTimeout(timer);
       ctrlRef.current?.abort();
       document.removeEventListener('visibilitychange', onVisible);

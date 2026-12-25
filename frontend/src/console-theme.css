@@ -46,7 +46,11 @@
   .shell .dyn-audit .dyn-audit-label { display: inline; }
   .shell .dyn-user { margin-top: auto; justify-content: space-between; padding: 12px 8px 0; border-top: 1px solid var(--dash-border-soft); }
   .main-content { padding-top: 0; padding-left: var(--console-rail); max-height: none; }
-  .shell .page-body { max-width: 1120px; margin: 0; align-self: flex-start; padding: 40px 40px 64px; }
+  .shell .page-body { width: 100%; max-width: 1440px; margin: 0 auto; align-self: center; padding: 32px clamp(20px, 3vw, 40px) 64px; }
+  .main-content::-webkit-scrollbar { width: 10px; height: 10px; }
+  .main-content::-webkit-scrollbar-track { background: var(--dash-bg); }
+  .main-content::-webkit-scrollbar-thumb { background: var(--dash-border); border: 2px solid var(--dash-bg); border-radius: 999px; }
+  .main-content::-webkit-scrollbar-thumb:hover { background: var(--dash-border-hover); }
 }
 @media (max-width: 960px) { .shell .dyn-brand-name { display: none; } }
 

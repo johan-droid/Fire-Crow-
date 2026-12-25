@@ -142,7 +142,7 @@ export const api = {
   me: () =>
     withTimeout(
       (signal) => requestJson<AuthMeResponse>(authPaths.me(), { signal }),
-      4000,
+      12000,
       'Session verification',
       'proceeding as signed out.',
     ),

@@ -47,7 +47,7 @@ export default function App() {
   const handleMfa = useCallback((token: string) => setMfaToken(token), []);
   const handleSignedInRedirect = useCallback(() => navigate('/console', { replace: true }), [navigate]);
 
-  const { user, sessionChecked, logout, refreshSession } = useSession(handleMfa, handleSignedInRedirect, notify);
+  const { user, setUser, sessionChecked, logout, refreshSession } = useSession(handleMfa, handleSignedInRedirect, notify);
   const [jobs, setJobs] = useState<JobResponse[]>([]);
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -83,8 +83,19 @@ export default function App() {
     if (userId && location.pathname.startsWith('/console')) void fetchDashboardData(false);
   }, [userId, location.pathname, fetchDashboardData]);
 
-  const onSignedIn = async () => {
-    await refreshSession();
+  const onSignedIn = async (profile?: { user_id?: string; username?: string; email?: string | null }) => {
+    // Use the profile returned by the login/exchange response immediately so
+    // redirect to the console never depends on a second /auth/me round trip.
+    if (profile?.user_id) {
+      setUser({
+        user_id: profile.user_id,
+        username: profile.username ?? '',
+        email: profile.email ?? '',
+        is_active: true,
+        credit_balance: 0,
+      });
+    }
+    void refreshSession();
     const target = (location.state as { returnTo?: string } | null)?.returnTo;
     navigate(target && target.startsWith('/console') ? target : '/console', { replace: true });
   };
@@ -110,7 +121,10 @@ export default function App() {
     );
   }
   if (isLogin) {
-    if (sessionChecked && user) return <Navigate to="/console" replace />;
+    if (sessionChecked && user) {
+      const returnTo = (location.state as { returnTo?: string } | null)?.returnTo;
+      return <Navigate to={returnTo && returnTo.startsWith('/console') ? returnTo : '/console'} replace />;
+    }
     return (
       <>
         <LoginContainer mfaToken={mfaToken} onMfaChallenge={setMfaToken} onNavigateLanding={() => navigate('/')} onSignedIn={onSignedIn} />

@@ -11,6 +11,12 @@ export interface UserProfile {
   credit_balance: number;
 }
 
+export interface SignedInProfile {
+  user_id?: string;
+  username?: string;
+  email?: string | null;
+}
+
 export interface UseSessionResult {
   user: UserProfile | null;
   setUser: (u: UserProfile | null) => void;
@@ -28,7 +34,7 @@ export interface UseSessionResult {
  */
 export function useSession(
   onMfaChallenge?: (mfaToken: string, username: string) => void,
-  onSignedIn?: () => void,
+  onSignedIn?: (profile?: SignedInProfile) => void,
   onNotify?: (tone: ToastTone, message: string) => void,
 ): UseSessionResult {
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -105,8 +111,27 @@ export function useSession(
             setSessionChecked(true);
             return;
           }
-          await refreshSession();
-          callbacksRef.current.onSignedIn?.();
+          // Trust the exchange response that just minted the session cookies,
+          // then verify in the background. Waiting on a second /auth/me here
+          // made a slow or cold backend bounce the user back to /login.
+          if (res.user_id) {
+            setUser({
+              user_id: res.user_id,
+              username: res.username ?? '',
+              email: res.email ?? '',
+              is_active: true,
+              credit_balance: 0,
+            });
+            setSessionChecked(true);
+            void refreshSession();
+          } else {
+            await refreshSession();
+          }
+          callbacksRef.current.onSignedIn?.({
+            user_id: res.user_id,
+            username: res.username,
+            email: res.email,
+          });
         } catch (err) {
           callbacksRef.current.onNotify?.('error', err instanceof Error ? err.message : 'GitHub sign-in failed.');
           setSessionChecked(true);

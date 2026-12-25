@@ -143,57 +143,59 @@ export function OverviewView({
             )}
           </div>
 
-          <div className="fc-chart-grid">
-            <div className="fc-chart-cell">
-              <h3 className="fc-chart-title">Score history</h3>
-              <AuditTrend jobs={jobs} />
+          <div className="panel-body fc-panel-stack">
+            <div className="fc-chart-grid">
+              <div className="fc-chart-cell">
+                <h3 className="fc-chart-title">Score history</h3>
+                <AuditTrend jobs={jobs} />
+              </div>
+              <div className="fc-chart-cell">
+                <h3 className="fc-chart-title">Severity &amp; reachability</h3>
+                {findingsState === 'loading' ? (
+                  <div className="fc-chart-empty" aria-busy="true">
+                    <p>Loading findings…</p>
+                  </div>
+                ) : findingsState === 'error' ? (
+                  <div className="fc-chart-empty">
+                    <p>Unable to load findings</p>
+                    <p className="fc-muted-sm">{findingsError}</p>
+                    <button
+                      type="button"
+                      className="fc-btn fc-btn-secondary fc-btn-sm"
+                      onClick={() => setFindingsAttempt((n) => n + 1)}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : !latestCompleted ? (
+                  <div className="fc-chart-empty">
+                    <ShieldAlert size={24} aria-hidden="true" />
+                    <p>Run an audit to see severity breakdown</p>
+                    <p className="fc-muted-sm">Charts populate from real findings</p>
+                  </div>
+                ) : (
+                  <SeverityBreakdown findings={findings} />
+                )}
+              </div>
             </div>
-            <div className="fc-chart-cell">
-              <h3 className="fc-chart-title">Severity &amp; reachability</h3>
-              {findingsState === 'loading' ? (
-                <div className="fc-chart-empty" aria-busy="true">
-                  <p>Loading findings…</p>
-                </div>
-              ) : findingsState === 'error' ? (
-                <div className="fc-chart-empty">
-                  <p>Unable to load findings</p>
-                  <p className="fc-muted-sm">{findingsError}</p>
-                  <button
-                    type="button"
-                    className="fc-btn fc-btn-secondary fc-btn-sm"
-                    onClick={() => setFindingsAttempt((n) => n + 1)}
-                  >
-                    Retry
-                  </button>
-                </div>
-              ) : !latestCompleted ? (
-                <div className="fc-chart-empty">
-                  <ShieldAlert size={24} aria-hidden="true" />
-                  <p>Run an audit to see severity breakdown</p>
-                  <p className="fc-muted-sm">Charts populate from real findings</p>
-                </div>
-              ) : (
-                <SeverityBreakdown findings={findings} />
-              )}
-            </div>
-          </div>
 
-          {avgScore != null && (
-            <div className="fc-score-summary">
-              <span
-                className={
-                  avgScore >= 8 ? 'fc-score-value is-health'
-                    : avgScore >= 5 ? 'fc-score-value is-warn'
-                    : 'fc-score-value is-crit'
-                }
-              >
-                {avgScore.toFixed(1)}
-              </span>
-              <span className="fc-muted-sm">
-                Average security score (0–10) across {completed.length} completed audit{completed.length !== 1 ? 's' : ''}
-              </span>
-            </div>
-          )}
+            {avgScore != null && (
+              <div className="fc-score-summary">
+                <span
+                  className={
+                    avgScore >= 8 ? 'fc-score-value is-health'
+                      : avgScore >= 5 ? 'fc-score-value is-warn'
+                      : 'fc-score-value is-crit'
+                  }
+                >
+                  {avgScore.toFixed(1)}
+                </span>
+                <span className="fc-muted-sm">
+                  Average security score (0–10) across {completed.length} completed audit{completed.length !== 1 ? 's' : ''}
+                </span>
+              </div>
+            )}
+          </div>
         </section>
 
         {/* Sidebar */}
@@ -202,31 +204,35 @@ export function OverviewView({
             <div className="panel-head">
               <h2 id="needs-attention-title" className="panel-title">Needs attention</h2>
             </div>
-            {attention.length === 0 ? (
-              <p className="fc-calm-note">No failed, cancelled, partial, or engine-missing audits.</p>
-            ) : (
-              <ul className="fc-attention-list">
-                {attention.slice(0, 5).map((j) => (
-                  <li key={j.id}>
-                    <button type="button" className="fc-attention-item" onClick={() => onInspect(j)}>
-                      <span>{repoLabel(j.repo_url)}</span>
-                      <StatusPill status={j.status} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+            <div className="panel-body">
+              {attention.length === 0 ? (
+                <p className="fc-calm-note">No failed, cancelled, partial, or engine-missing audits.</p>
+              ) : (
+                <ul className="fc-attention-list">
+                  {attention.slice(0, 5).map((j) => (
+                    <li key={j.id}>
+                      <button type="button" className="fc-attention-item" onClick={() => onInspect(j)}>
+                        <span>{repoLabel(j.repo_url)}</span>
+                        <StatusPill status={j.status} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </section>
 
           <section className="panel" aria-labelledby="how-it-works-title">
             <div className="panel-head">
               <h2 id="how-it-works-title" className="panel-title">How an audit works</h2>
             </div>
-            <ol className="fc-how-list">
-              <li>Snapshots the exact repository commit in a bounded, read-only workspace.</li>
-              <li>Runs deterministic Semgrep, Gitleaks, and OSV scanners with zero LLM detection.</li>
-              <li>Builds a canonical report, correlation graph, and SARIF 2.1.0 export.</li>
-            </ol>
+            <div className="panel-body">
+              <ol className="fc-how-list">
+                <li>Snapshots the exact repository commit in a bounded, read-only workspace.</li>
+                <li>Runs deterministic Semgrep, Gitleaks, and OSV scanners with zero LLM detection.</li>
+                <li>Builds a canonical report, correlation graph, and SARIF 2.1.0 export.</li>
+              </ol>
+            </div>
           </section>
         </aside>
       </div>
@@ -244,29 +250,31 @@ export function OverviewView({
           </button>
         </div>
 
-        <PanelState state={loadState} error={error} onRetry={onRetry} rows={4}>
-          {jobs.length === 0 ? (
-            <EmptyState
-              title="No audits yet"
-              body="Start your first repository audit to inspect deterministic findings and SARIF exports."
-              action={
-                <button type="button" className="fc-btn fc-btn-primary" onClick={onNewAudit}>
-                  <Plus size={14} aria-hidden="true" />
-                  Start an audit
-                </button>
-              }
-            />
-          ) : (
-            <AuditTable
-              jobs={jobs.slice(0, 8)}
-              onSelectJob={(jobId) => {
-                const found = jobs.find((j) => j.id === jobId);
-                if (found) onInspect(found);
-              }}
-              onStartAudit={() => onNewAudit()}
-            />
-          )}
-        </PanelState>
+        <div className="panel-body">
+          <PanelState state={loadState} error={error} onRetry={onRetry} rows={4}>
+            {jobs.length === 0 ? (
+              <EmptyState
+                title="No audits yet"
+                body="Start your first repository audit to inspect deterministic findings and SARIF exports."
+                action={
+                  <button type="button" className="fc-btn fc-btn-primary" onClick={onNewAudit}>
+                    <Plus size={14} aria-hidden="true" />
+                    Start an audit
+                  </button>
+                }
+              />
+            ) : (
+              <AuditTable
+                jobs={jobs.slice(0, 8)}
+                onSelectJob={(jobId) => {
+                  const found = jobs.find((j) => j.id === jobId);
+                  if (found) onInspect(found);
+                }}
+                onStartAudit={() => onNewAudit()}
+              />
+            )}
+          </PanelState>
+        </div>
       </section>
     </div>
   );

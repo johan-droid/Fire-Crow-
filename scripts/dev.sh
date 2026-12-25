@@ -161,7 +161,7 @@ cmd_check() {
   done
   docker info >/dev/null 2>&1 && log "ok   docker daemon reachable" || { log "MISS docker daemon"; ok=1; }
 
-  for pair in "$BACKEND_ENV:SECRET_KEY" "$BACKEND_ENV:ENCRYPTION_KEY" "$BACKEND_ENV:DATABASE_URL" "$FRONTEND_ENV:VITE_API_URL"; do
+  for pair in "$BACKEND_ENV:SECRET_KEY" "$BACKEND_ENV:ENCRYPTION_KEY" "$BACKEND_ENV:DATABASE_URL"; do
     local file="${pair%%:*}" key="${pair##*:}"
     if [[ -f "$file" ]] && [[ -n "$(env_value "$file" "$key")" ]]; then
       log "ok   config: ${file#$ROOT/} has $key"
@@ -169,6 +169,18 @@ cmd_check() {
       log "MISS config: ${file#$ROOT/} missing $key (run ./scripts/dev.sh setup)"; ok=1
     fi
   done
+  # Empty VITE_API_URL is the documented same-origin mode (Vite proxies /api
+  # to the backend). A relative value such as /api/v1 is rejected at startup
+  # by the frontend validator, so accept a present-but-empty setting here.
+  if [[ -f "$FRONTEND_ENV" ]] && grep -qE '^VITE_API_URL=' "$FRONTEND_ENV"; then
+    if [[ -n "$(env_value "$FRONTEND_ENV" 'VITE_API_URL')" ]]; then
+      log "ok   config: ${FRONTEND_ENV#$ROOT/} has VITE_API_URL"
+    else
+      log "ok   config: ${FRONTEND_ENV#$ROOT/} VITE_API_URL empty (same-origin via vite proxy)"
+    fi
+  else
+    log "MISS config: ${FRONTEND_ENV#$ROOT/} missing VITE_API_URL (run ./scripts/dev.sh setup)"; ok=1
+  fi
 
   if [[ -f "$BACKEND_ENV" ]]; then
     parse_database_url "$(env_value "$BACKEND_ENV" 'DATABASE_URL')"
@@ -238,9 +250,11 @@ cmd_setup() {
   else
     {
       printf '# Local development only. Never commit. See frontend/.env.example.\n'
-      printf 'VITE_API_URL="/api/v1"\n'
+      printf '# Empty = same-origin /api/v1 via the Vite proxy. Do not set a relative path here:\n'
+      printf '# the frontend rejects non-absolute values at startup.\n'
+      printf 'VITE_API_URL=""\n'
     } > "$FRONTEND_ENV"
-    log "wrote frontend/.env.local with VITE_API_URL=/api/v1 (same-origin via vite proxy)"
+    log "wrote frontend/.env.local with empty VITE_API_URL (same-origin via vite proxy)"
   fi
 
   if docker image inspect "$DB_IMAGE" >/dev/null 2>&1; then
@@ -329,8 +343,8 @@ cmd_start() {
   if port_open "$BACKEND_PORT" || port_open "$FRONTEND_PORT"; then
     fail "port $BACKEND_PORT or $FRONTEND_PORT is occupied. Free it first; dev.sh never kills by port (ss -ltnp to identify the owner)."
   fi
-  ensure_db
   mkdir -p "$STATE_DIR"
+  ensure_db
   : > "$BACKEND_LOG"
   : > "$FRONTEND_LOG"
 
