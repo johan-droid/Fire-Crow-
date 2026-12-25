@@ -50,6 +50,31 @@ function formatDuration(durationMs: number | null): string {
   return `${minutes}m ${rem}s`;
 }
 
+function scannerChipClass(status: string): string {
+  switch (status) {
+    case 'completed':
+      return 'is-completed';
+    case 'failed':
+      return 'is-failed';
+    case 'timed_out':
+      return 'is-timed_out';
+    case 'cancelled':
+      return 'is-cancelled';
+    case 'unavailable':
+      return 'is-unavailable';
+    case 'skipped':
+      return 'is-skipped';
+    case 'running':
+      return 'is-running';
+    case 'queued':
+      return 'is-queued';
+    case 'pending':
+      return 'is-pending';
+    default:
+      return 'is-partial';
+  }
+}
+
 /**
  * Truthful scanner execution progress: every value here comes from persisted
  * backend scanner_executions rows. Running external tools show an honest
@@ -193,17 +218,12 @@ export function ScannerProgressPanel({
               {scanners.map((scanner) => {
                 const status = (scanner.status || 'pending').toLowerCase();
                 const isRunning = status === 'running';
-                const chipClass =
-                  status === 'completed'
-                    ? 'is-success'
-                    : isRunning || status === 'queued' || status === 'pending'
-                      ? 'is-running'
-                      : 'is-partial';
+                const chipClass = scannerChipClass(status);
                 return (
                   <tr
                     key={scanner.scanner_execution_id || scanner.scanner_name}
                     data-testid={`scanner-row-${scanner.scanner_name}`}
-                    style={{ borderTop: '1px solid rgba(255,255,255,0.08)', verticalAlign: 'top' }}
+                    style={{ borderTop: '1px solid var(--dash-border-soft)', verticalAlign: 'top' }}
                   >
                     <td style={{ padding: '8px' }}>
                       <div className="sv-scanner-name" style={{ fontWeight: 600 }}>

@@ -87,13 +87,13 @@ describe('No infrastructure clutter in console content', () => {
   });
 });
 
-describe('Ember graphite Next Lab / Fire Crow identity', () => {
+describe('Obsidian Blue Next Lab / Fire Crow identity', () => {
   it('defines the unified obsidian tokens once in tokens.css', () => {
     assert.ok(tokensCss.includes('--dash-bg: #0a0e14'), 'canvas token missing');
     assert.ok(tokensCss.includes('--dash-surface: #111620'), 'surface token missing');
     assert.ok(tokensCss.includes('--dash-text: #f1f5f9'), 'primary text token missing');
     assert.ok(tokensCss.includes('--dash-text-2: #94a3b8'), 'secondary text token missing');
-    assert.ok(tokensCss.includes('--dash-accent: #ea580c'), 'ember accent missing');
+    assert.ok(tokensCss.includes('--dash-accent: #38bdf8'), 'cyan accent missing');
   });
 
   it('scopes landing tokens to .lp so they never re-theme the console or login', () => {

@@ -22,29 +22,40 @@ const TOUR_CUSTOM_CSS = `
 }
 
 .driver-popover {
-  --driver-popover-bg: var(--dash-elev) !important;
-  --driver-popover-border: var(--dash-border) !important;
-  --driver-popover-title-color: var(--dash-text) !important;
-  --driver-popover-description-color: var(--dash-text-2) !important;
-  --driver-popover-progress-color: var(--dash-text-3) !important;
   background: var(--dash-elev) !important;
+  color: var(--dash-text) !important;
   border: 1px solid var(--dash-border) !important;
   border-radius: var(--dash-radius) !important;
-  box-shadow: var(--shadow-elevated) !important;
+  box-shadow: var(--shadow-modal) !important;
   max-width: 340px !important;
+}
+
+.driver-popover-arrow-side-left.driver-popover-arrow {
+  border-left-color: var(--dash-elev) !important;
+}
+.driver-popover-arrow-side-right.driver-popover-arrow {
+  border-right-color: var(--dash-elev) !important;
+}
+.driver-popover-arrow-side-top.driver-popover-arrow {
+  border-top-color: var(--dash-elev) !important;
+}
+.driver-popover-arrow-side-bottom.driver-popover-arrow {
+  border-bottom-color: var(--dash-elev) !important;
 }
 
 .driver-popover-title {
   font-family: var(--font-sans) !important;
-  font-weight: 700 !important;
-  font-size: 1rem !important;
+  font-weight: 600 !important;
+  font-size: 0.95rem !important;
   letter-spacing: -0.01em !important;
+  color: var(--dash-text) !important;
 }
 
 .driver-popover-description {
   font-family: var(--font-sans) !important;
-  font-size: 0.875rem !important;
-  line-height: 1.5 !important;
+  font-size: 0.8125rem !important;
+  line-height: 1.55 !important;
+  color: var(--dash-text-2) !important;
 }
 
 .driver-popover-footer {
@@ -54,6 +65,7 @@ const TOUR_CUSTOM_CSS = `
 .driver-popover-progress-text {
   font-family: var(--font-mono) !important;
   font-size: 0.75rem !important;
+  color: var(--dash-text-3) !important;
 }
 
 .driver-popover-navigation-btns {

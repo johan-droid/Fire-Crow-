@@ -219,7 +219,9 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
                 rows={rows}
                 sourceLabel={
                   reportState.report
-                    ? `Canonical report v${reportState.report.report_schema_version}`
+                    ? reportState.report.report_schema_version
+                      ? `Canonical report v${reportState.report.report_schema_version}`
+                      : 'Canonical report'
                     : 'Execution detail rows'
                 }
                 focusKey={focusedNode?.id ?? null}

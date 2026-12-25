@@ -333,7 +333,9 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
               rows={explorerRows}
               sourceLabel={
                 reportState.report
-                  ? `Canonical report v${reportState.report.report_schema_version}`
+                  ? reportState.report.report_schema_version
+                    ? `Canonical report v${reportState.report.report_schema_version}`
+                    : 'Canonical report'
                   : 'Execution detail rows'
               }
               focusKey={tab === 'findings' ? graphFocus?.id ?? null : null}

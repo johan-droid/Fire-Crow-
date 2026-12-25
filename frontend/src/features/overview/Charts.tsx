@@ -1,12 +1,15 @@
 /**
- * Dashboard charts using Recharts styled strictly with design tokens.
- * All data comes from real API responses - no mock values.
+ * Dashboard charts using Recharts styled strictly with Obsidian Blue design tokens.
+ * Every datapoint comes from real API responses — zero mock or hardcoded values.
  */
 import {
   AreaChart,
   Area,
+  LineChart,
+  Line,
   XAxis,
   YAxis,
+  CartesianGrid,
   Tooltip,
   ResponsiveContainer,
   BarChart,
@@ -15,9 +18,8 @@ import {
   Pie,
   Cell,
 } from 'recharts';
-import type { JobResponse, FindingResponse } from '../../api/types';
+import type { JobResponse, FindingResponse, ScannerProgress } from '../../api/types';
 
-// Semantic tokens from styles/tokens.css
 const TOKENS = {
   critical: 'var(--sev-critical)',
   high: 'var(--sev-high)',
@@ -27,11 +29,23 @@ const TOKENS = {
   reachable: 'var(--status-reachable)',
   unreachable: 'var(--status-unreachable)',
   accent: 'var(--dash-accent)',
+  completed: 'var(--dash-health)',
+  failed: 'var(--dash-crit)',
+  unavailable: 'var(--dash-warn)',
+  skipped: '#475569',
+  grid: 'rgba(148, 163, 184, 0.08)',
   axisText: 'var(--dash-text-3)',
 };
 
-// Custom dark-mode tooltip styled by .fc-chart-tooltip in dashboard.css
-function ChartTooltip({ active, payload, label }: { active?: boolean; payload?: Array<{ value: number; name: string; color: string }>; label?: string }) {
+function ChartTooltip({
+  active,
+  payload,
+  label,
+}: {
+  active?: boolean;
+  payload?: Array<{ value: number; name: string; color: string }>;
+  label?: string;
+}) {
   if (!active || !payload || payload.length === 0) return null;
   return (
     <div className="fc-chart-tooltip">
@@ -47,18 +61,172 @@ function ChartTooltip({ active, payload, label }: { active?: boolean; payload?: 
   );
 }
 
+export interface FindingsTimePoint {
+  date: string;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+}
+
+/**
+ * Line chart of Critical, High, Medium, and Low findings across completed audits.
+ * Built strictly from persisted backend findings — shows an empty state when
+ * fewer than 2 audits have persisted findings.
+ */
+export function FindingsOverTimeChart({ points }: { points: FindingsTimePoint[] }) {
+  if (points.length < 2) {
+    return (
+      <div className="fc-chart-empty" role="status">
+        <p>Insufficient historical data</p>
+        <p className="fc-muted-sm">Complete at least 2 scans to plot findings over time</p>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{ width: '100%', height: 210 }}
+      role="img"
+      aria-label={`Findings over time across ${points.length} completed scans`}
+    >
+      <ResponsiveContainer width="100%" height={182}>
+        <LineChart data={points} margin={{ top: 8, right: 14, left: -12, bottom: 4 }}>
+          <CartesianGrid stroke={TOKENS.grid} strokeDasharray="3 3" vertical={false} />
+          <XAxis
+            dataKey="date"
+            tick={{ fill: TOKENS.axisText, fontSize: 10 }}
+            axisLine={false}
+            tickLine={false}
+            interval="preserveStartEnd"
+          />
+          <YAxis
+            tick={{ fill: TOKENS.axisText, fontSize: 10 }}
+            axisLine={false}
+            tickLine={false}
+            allowDecimals={false}
+            width={34}
+          />
+          <Tooltip content={<ChartTooltip />} />
+          <Line type="monotone" dataKey="critical" stroke={TOKENS.critical} strokeWidth={2} dot={{ r: 2.5 }} name="Critical" />
+          <Line type="monotone" dataKey="high" stroke={TOKENS.high} strokeWidth={1.75} dot={{ r: 2 }} name="High" />
+          <Line type="monotone" dataKey="medium" stroke={TOKENS.medium} strokeWidth={1.5} dot={{ r: 2 }} name="Medium" />
+          <Line type="monotone" dataKey="low" stroke={TOKENS.low} strokeWidth={1.5} dot={{ r: 2 }} name="Low" />
+        </LineChart>
+      </ResponsiveContainer>
+      <div className="fc-chart-legend">
+        <span><i style={{ background: TOKENS.critical }} />Critical</span>
+        <span><i style={{ background: TOKENS.high }} />High</span>
+        <span><i style={{ background: TOKENS.medium }} />Medium</span>
+        <span><i style={{ background: TOKENS.low }} />Low</span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Stacked horizontal bar comparing real execution outcomes across the four
+ * FireCrow scanners (Gitleaks, Semgrep, OSV-Scanner, CI/CD).
+ * Never treats skipped or unavailable runs as completed.
+ */
+export function ScannerExecutionChart({ rows }: { rows: ScannerProgress[] }) {
+  if (rows.length === 0) {
+    return (
+      <div className="fc-chart-empty" role="status">
+        <p>No scanner telemetry yet</p>
+        <p className="fc-muted-sm">Scanner outcomes appear after durable scan rows are persisted</p>
+      </div>
+    );
+  }
+
+  const labels: Record<string, string> = {
+    gitleaks: 'Gitleaks',
+    semgrep: 'Semgrep',
+    osv: 'OSV-Scanner',
+    cicd: 'CI/CD',
+  };
+  const order = ['gitleaks', 'semgrep', 'osv', 'cicd'] as const;
+  const counts: Record<string, { completed: number; failed: number; unavailable: number; skipped: number }> = {};
+  for (const name of order) {
+    counts[name] = { completed: 0, failed: 0, unavailable: 0, skipped: 0 };
+  }
+  for (const r of rows) {
+    const key = (r.scanner_name || '').toLowerCase();
+    if (!counts[key]) {
+      counts[key] = { completed: 0, failed: 0, unavailable: 0, skipped: 0 };
+    }
+    const status = (r.status || '').toLowerCase();
+    if (status === 'completed') counts[key].completed++;
+    else if (status === 'failed' || status === 'timed_out' || status === 'cancelled') counts[key].failed++;
+    else if (status === 'unavailable') counts[key].unavailable++;
+    else if (status === 'skipped') counts[key].skipped++;
+  }
+
+  const data = Object.entries(counts)
+    .filter(([, c]) => c.completed + c.failed + c.unavailable + c.skipped > 0)
+    .map(([key, c]) => ({
+      scanner: labels[key] ?? key,
+      ...c,
+    }));
+
+  if (data.length === 0) {
+    return (
+      <div className="fc-chart-empty" role="status">
+        <p>No terminal scanner outcomes yet</p>
+        <p className="fc-muted-sm">Running or queued scans are tracked in real time</p>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{ width: '100%', height: 210 }}
+      role="img"
+      aria-label="Scanner execution outcomes comparing Gitleaks, Semgrep, OSV-Scanner, and CI/CD"
+    >
+      <ResponsiveContainer width="100%" height={182}>
+        <BarChart data={data} layout="vertical" margin={{ top: 6, right: 14, left: 4, bottom: 4 }}>
+          <CartesianGrid stroke={TOKENS.grid} strokeDasharray="3 3" horizontal={false} />
+          <XAxis
+            type="number"
+            tick={{ fill: TOKENS.axisText, fontSize: 10 }}
+            axisLine={false}
+            tickLine={false}
+            allowDecimals={false}
+          />
+          <YAxis
+            type="category"
+            dataKey="scanner"
+            tick={{ fill: 'var(--dash-text-2)', fontSize: 11 }}
+            axisLine={false}
+            tickLine={false}
+            width={82}
+          />
+          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'rgba(148, 163, 184, 0.06)' }} />
+          <Bar dataKey="completed" stackId="s" fill={TOKENS.completed} name="Completed" />
+          <Bar dataKey="failed" stackId="s" fill={TOKENS.failed} name="Failed" />
+          <Bar dataKey="unavailable" stackId="s" fill={TOKENS.unavailable} name="Unavailable" />
+          <Bar dataKey="skipped" stackId="s" fill={TOKENS.skipped} radius={[0, 3, 3, 0]} name="Skipped" />
+        </BarChart>
+      </ResponsiveContainer>
+      <div className="fc-chart-legend">
+        <span><i style={{ background: TOKENS.completed }} />Completed</span>
+        <span><i style={{ background: TOKENS.failed }} />Failed</span>
+        <span><i style={{ background: TOKENS.unavailable }} />Unavailable</span>
+        <span><i style={{ background: TOKENS.skipped }} />Skipped</span>
+      </div>
+    </div>
+  );
+}
+
 interface SeverityBreakdownProps {
   findings: FindingResponse[];
 }
 
-/**
- * Stacked bar chart showing severity distribution with reachability breakdown.
- * Computed from real findings data.
- */
 export function SeverityBreakdown({ findings }: SeverityBreakdownProps) {
   if (findings.length === 0) {
     return (
-      <div className="fc-chart-empty">
+      <div className="fc-chart-empty" role="status">
         <p>No findings to visualize</p>
         <p className="fc-muted-sm">Run an audit to see severity distribution</p>
       </div>
@@ -83,37 +251,37 @@ export function SeverityBreakdown({ findings }: SeverityBreakdownProps) {
       severity: sev.charAt(0).toUpperCase() + sev.slice(1),
       reachable: buckets[sev].reachable,
       unreachable: buckets[sev].unreachable,
-      total: buckets[sev].reachable + buckets[sev].unreachable,
     }));
 
   if (data.length === 0) {
     return (
-      <div className="fc-chart-empty">
+      <div className="fc-chart-empty" role="status">
         <p>No severity data available</p>
       </div>
     );
   }
 
   return (
-    <div style={{ width: '100%', height: 200 }}>
-      <ResponsiveContainer>
-        <BarChart data={data} layout="vertical" margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
-          <XAxis type="number" tick={{ fill: TOKENS.axisText, fontSize: 11 }} axisLine={false} tickLine={false} allowDecimals={false} />
+    <div style={{ width: '100%', height: 210 }} role="img" aria-label="Severity and reachability breakdown">
+      <ResponsiveContainer width="100%" height={182}>
+        <BarChart data={data} layout="vertical" margin={{ top: 8, right: 16, left: 0, bottom: 4 }}>
+          <CartesianGrid stroke={TOKENS.grid} strokeDasharray="3 3" horizontal={false} />
+          <XAxis type="number" tick={{ fill: TOKENS.axisText, fontSize: 10 }} axisLine={false} tickLine={false} allowDecimals={false} />
           <YAxis
             type="category"
             dataKey="severity"
-            tick={{ fill: TOKENS.axisText, fontSize: 11, width: 60 }}
+            tick={{ fill: 'var(--dash-text-2)', fontSize: 11, width: 64 }}
             axisLine={false}
             tickLine={false}
           />
-          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'var(--dash-elev)' }} />
+          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'rgba(148, 163, 184, 0.06)' }} />
           <Bar dataKey="reachable" stackId="a" fill={TOKENS.reachable} radius={[0, 2, 2, 0]} name="Reachable" />
-          <Bar dataKey="unreachable" stackId="a" fill={TOKENS.unreachable} radius={[0, 2, 2, 0]} name="Unreachable" />
+          <Bar dataKey="unreachable" stackId="a" fill={TOKENS.unreachable} radius={[0, 2, 2, 0]} name="Unreachable / unknown" />
         </BarChart>
       </ResponsiveContainer>
       <div className="fc-chart-legend">
         <span><i style={{ background: TOKENS.reachable }} />Reachable</span>
-        <span><i style={{ background: TOKENS.unreachable }} />Unreachable</span>
+        <span><i style={{ background: TOKENS.unreachable }} />Unreachable / unknown</span>
       </div>
     </div>
   );
@@ -123,18 +291,14 @@ interface AuditTrendProps {
   jobs: JobResponse[];
 }
 
-/**
- * Area chart showing audit risk score trend over time.
- * Plotted from real historical audit timestamps and scores (0–10 scale).
- */
 export function AuditTrend({ jobs }: AuditTrendProps) {
   const completed = jobs.filter((j) => j.status === 'completed' && j.security_score != null);
 
   if (completed.length < 2) {
     return (
-      <div className="fc-chart-empty">
+      <div className="fc-chart-empty" role="status">
         <p>Insufficient data for trend</p>
-        <p className="fc-muted-sm">Complete at least 2 audits to see score history</p>
+        <p className="fc-muted-sm">Complete at least 2 scored audits to see score history</p>
       </div>
     );
   }
@@ -146,19 +310,19 @@ export function AuditTrend({ jobs }: AuditTrendProps) {
   const data = sorted.map((j) => ({
     date: new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
     score: j.security_score,
-    repo: j.repo_url,
   }));
 
   return (
-    <div style={{ width: '100%', height: 180 }}>
-      <ResponsiveContainer>
-        <AreaChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
+    <div style={{ width: '100%', height: 210 }} role="img" aria-label={`Security score trend across ${data.length} completed audits`}>
+      <ResponsiveContainer width="100%" height={200}>
+        <AreaChart data={data} margin={{ top: 8, right: 14, left: -12, bottom: 4 }}>
           <defs>
             <linearGradient id="scoreGradient" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor={TOKENS.accent} stopOpacity={0.4} />
+              <stop offset="5%" stopColor={TOKENS.accent} stopOpacity={0.28} />
               <stop offset="95%" stopColor={TOKENS.accent} stopOpacity={0} />
             </linearGradient>
           </defs>
+          <CartesianGrid stroke={TOKENS.grid} strokeDasharray="3 3" vertical={false} />
           <XAxis
             dataKey="date"
             tick={{ fill: TOKENS.axisText, fontSize: 10 }}
@@ -192,18 +356,17 @@ interface SeverityDonutProps {
   findings: FindingResponse[];
 }
 
-/**
- * Donut chart showing severity distribution as proportions.
- */
 export function SeverityDonut({ findings }: SeverityDonutProps) {
   if (findings.length === 0) {
     return (
-      <div className="fc-chart-empty">
-        <p>No findings</p>
+      <div className="fc-chart-empty" role="status">
+        <p>No findings recorded</p>
+        <p className="fc-muted-sm">Exact counts and percentages appear after a scan</p>
       </div>
     );
   }
 
+  const total = findings.length;
   const counts = findings.reduce<Record<string, number>>((acc, f) => {
     const sev = (f.severity || 'info').toLowerCase();
     acc[sev] = (acc[sev] || 0) + 1;
@@ -216,43 +379,49 @@ export function SeverityDonut({ findings }: SeverityDonutProps) {
     .map((sev) => ({
       name: sev.charAt(0).toUpperCase() + sev.slice(1),
       value: counts[sev],
+      pct: Math.round((counts[sev] / total) * 100),
       color: TOKENS[sev],
     }));
 
   if (data.length === 0) {
     return (
-      <div className="fc-chart-empty">
-        <p>No findings</p>
+      <div className="fc-chart-empty" role="status">
+        <p>No severity data</p>
       </div>
     );
   }
 
+  const summary = data.map((d) => `${d.name}: ${d.value} (${d.pct}%)`).join(', ');
+
   return (
-    <div style={{ width: '100%', height: 160 }}>
-      <ResponsiveContainer>
+    <div style={{ width: '100%', height: 210 }} role="img" aria-label={`Severity distribution — ${summary}`}>
+      <ResponsiveContainer width="100%" height={152}>
         <PieChart>
           <Pie
             data={data}
             cx="50%"
             cy="50%"
-            innerRadius={40}
-            outerRadius={60}
+            innerRadius={44}
+            outerRadius={66}
             paddingAngle={2}
             dataKey="value"
+            stroke="none"
           >
-            {data.map((entry, index) => (
-              <Cell key={`cell-${index}`} fill={entry.color} />
+            {data.map((entry) => (
+              <Cell key={entry.name} fill={entry.color} />
             ))}
           </Pie>
           <Tooltip content={<ChartTooltip />} />
         </PieChart>
       </ResponsiveContainer>
-      <div className="fc-chart-legend">
+      <div className="fc-chart-legend" style={{ justifyContent: 'center' }}>
         {data.map((d) => (
           <span key={d.name}>
             <i style={{ background: d.color }} />
-            {d.name}
-            <strong>{d.value}</strong>
+            <span>{d.name}</span>
+            <strong className="fc-mono" style={{ color: 'var(--dash-text)' }}>
+              {d.value} ({d.pct}%)
+            </strong>
           </span>
         ))}
       </div>

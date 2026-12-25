@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { filterFindings, isSafeExternalUrl, type ExplorerFinding } from '../../api/explorer';
 import { severityClass } from '../../dash';
 import { Dropdown, DropdownOption } from '../../dashboard';
@@ -33,6 +34,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
   const [scanner, setScanner] = useState('all');
   const [confidence, setConfidence] = useState('all');
   const [cweFilter, setCweFilter] = useState('');
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
   const baseRows = useMemo(() => {
     if (!focusKey && !focusLabel) return rows;
@@ -135,83 +137,166 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
             : 'No findings match the current filters.'}
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {filtered.map((f) => (
-            <article key={f.key} className="finding-card">
-              <div className="finding-meta-row">
-                <span className={`badge ${severityClass(f.severity)}`}>{f.severity}</span>
-                {f.scanner && <span className="sv-node-pill">{f.scanner}</span>}
-                {f.confidence && <span className="sv-node-pill">conf: {f.confidence}</span>}
-                {f.cwe && <span className="sv-node-pill">{f.cwe}</span>}
-                {f.cvss !== null && <span className="sv-node-pill">CVSS {f.cvss.toFixed(1)}</span>}
-                {f.effectiveRisk !== null && (
-                  <span className="sv-node-pill">Effective risk {f.effectiveRisk.toFixed(2)}</span>
-                )}
-                {f.reachability && (
-                  <span className="sv-node-pill">Reachability: {f.reachability}</span>
-                )}
-                {f.ruleId && <span className="sv-node-pill">{f.ruleId}</span>}
-              </div>
+        <div className="fc-findings-table-wrap">
+          <table className="fc-findings-table">
+            <caption className="sr-only">
+              Deterministic security findings. Activate a row to inspect evidence, fingerprint, and fix guidance.
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Severity</th>
+                <th scope="col">Finding</th>
+                <th scope="col">Scanner</th>
+                <th scope="col">Location</th>
+                <th scope="col">CWE / Rule</th>
+                <th scope="col">Confidence</th>
+                <th scope="col"><span className="sr-only">Details</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((f) => {
+                const isExpanded = expandedKey === f.key;
+                const isCritical = f.severity.toLowerCase() === 'critical';
+                const detailId = `finding-detail-${f.key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+                const toggle = () => setExpandedKey((cur) => (cur === f.key ? null : f.key));
+                const locationText = f.file
+                  ? `${f.file}${f.line !== null ? `:${f.line}` : ''}`
+                  : f.line !== null
+                    ? `line ${f.line}`
+                    : '—';
 
-              <div style={{ fontWeight: 600, marginTop: 4 }}>{f.title}</div>
-              <p className="fc-muted-sm" style={{ margin: '4px 0' }}>{f.description}</p>
+                return (
+                  <Fragment key={f.key}>
+                    <tr
+                      className={`fc-findings-row${isCritical ? ' is-critical' : ''}${isExpanded ? ' is-expanded' : ''}`}
+                      onClick={toggle}
+                    >
+                      <td>
+                        <span className={`badge ${severityClass(f.severity)}`}>{f.severity}</span>
+                      </td>
+                      <td style={{ minWidth: 220, maxWidth: 420 }}>
+                        <div style={{ fontWeight: 600, color: 'var(--dash-text)' }}>{f.title}</div>
+                        <div className="fc-muted-sm" style={{ marginTop: 2 }}>
+                          {f.description.length > 140 && !isExpanded
+                            ? `${f.description.slice(0, 140)}…`
+                            : f.description}
+                        </div>
+                      </td>
+                      <td>
+                        {f.scanner ? (
+                          <span className="sv-node-pill">{f.scanner}</span>
+                        ) : (
+                          <span className="fc-muted-sm">—</span>
+                        )}
+                      </td>
+                      <td className="fc-mono fc-muted-sm" style={{ maxWidth: 240, wordBreak: 'break-word' }}>
+                        {locationText}
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                          {f.cwe && <span className="sv-node-pill">{f.cwe}</span>}
+                          {f.ruleId && <span className="sv-node-pill">{f.ruleId}</span>}
+                          {!f.cwe && !f.ruleId && <span className="fc-muted-sm">—</span>}
+                        </div>
+                      </td>
+                      <td className="fc-mono fc-muted-sm">
+                        {f.confidence ?? '—'}
+                      </td>
+                      <td style={{ width: 36, textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="fc-btn fc-btn-ghost fc-btn-sm"
+                          aria-expanded={isExpanded}
+                          aria-controls={detailId}
+                          aria-label={isExpanded ? `Collapse finding ${f.title}` : `Expand finding ${f.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggle();
+                          }}
+                          style={{ padding: '0 6px' }}
+                        >
+                          {isExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                        </button>
+                      </td>
+                    </tr>
+                    {isExpanded && (
+                      <tr id={detailId}>
+                        <td colSpan={7} className="fc-findings-detail-cell">
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                            <div className="finding-meta-row">
+                              {f.cvss !== null && <span className="sv-node-pill">CVSS {f.cvss.toFixed(1)}</span>}
+                              {f.effectiveRisk !== null && (
+                                <span className="sv-node-pill">Effective risk {f.effectiveRisk.toFixed(2)}</span>
+                              )}
+                              {f.reachability && (
+                                <span className="sv-node-pill">Reachability: {f.reachability}</span>
+                              )}
+                              <span className="sv-fingerprint" title={f.fingerprint}>
+                                fingerprint: {f.fingerprint}
+                              </span>
+                            </div>
 
-              {(f.file || f.line !== null) && (
-                <div className="finding-path">
-                  {f.file ?? 'unknown'}
-                  {f.line !== null ? `:${f.line}` : ''}
-                </div>
-              )}
+                            <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--dash-text-2)', lineHeight: 1.55 }}>
+                              {f.description}
+                            </p>
 
-              {f.reachabilityEvidence.length > 0 && (
-                <div className="fc-muted-sm" style={{ marginTop: 4 }}>
-                  Import evidence: {f.reachabilityEvidence.join(', ')}
-                </div>
-              )}
+                            {(f.file || f.line !== null) && (
+                              <div className="finding-path">
+                                {f.file ?? 'unknown'}
+                                {f.line !== null ? `:${f.line}` : ''}
+                              </div>
+                            )}
 
-              <div style={{ marginTop: 6 }}>
-                <span className="sv-fingerprint" title={f.fingerprint}>
-                  fingerprint: {f.fingerprint}
-                </span>
-              </div>
+                            {f.reachabilityEvidence.length > 0 && (
+                              <div className="fc-muted-sm">
+                                Import evidence: {f.reachabilityEvidence.join(', ')}
+                              </div>
+                            )}
 
-              {f.evidence && (
-                <pre className="code-block" style={{ marginTop: 8 }}>
-                  {f.evidence}
-                  {f.evidenceTruncated ? '\n… (evidence truncated by backend)' : ''}
-                </pre>
-              )}
+                            {f.evidence && (
+                              <pre className="code-block" style={{ margin: 0 }}>
+                                {f.evidence}
+                                {f.evidenceTruncated ? '\n… (evidence truncated by backend)' : ''}
+                              </pre>
+                            )}
 
-              {f.remediation && (
-                <div className="sv-remediation-box">
-                  <strong>Fix guidance: </strong>
-                  {f.remediation}
-                </div>
-              )}
+                            {f.remediation && (
+                              <div className="sv-remediation-box" style={{ marginTop: 0 }}>
+                                <strong>Fix guidance: </strong>
+                                {f.remediation}
+                              </div>
+                            )}
 
-              {f.references.length > 0 && (
-                <div className="finding-meta-row" style={{ marginTop: 8 }}>
-                  {f.references.map((ref, idx) =>
-                    isSafeExternalUrl(ref.url) ? (
-                      <a
-                        key={`${ref.url}-${idx}`}
-                        href={ref.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="fc-link-sm"
-                      >
-                        {ref.type || ref.reference_type || 'reference'}
-                      </a>
-                    ) : (
-                      <span key={`${ref.url}-${idx}`} className="fc-muted-sm">
-                        {ref.url}
-                      </span>
-                    ),
-                  )}
-                </div>
-              )}
-            </article>
-          ))}
+                            {f.references.length > 0 && (
+                              <div className="finding-meta-row">
+                                {f.references.map((ref, idx) =>
+                                  isSafeExternalUrl(ref.url) ? (
+                                    <a
+                                      key={`${ref.url}-${idx}`}
+                                      href={ref.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="fc-link-sm"
+                                    >
+                                      {ref.type || ref.reference_type || 'reference'}
+                                    </a>
+                                  ) : (
+                                    <span key={`${ref.url}-${idx}`} className="fc-muted-sm">
+                                      {ref.url}
+                                    </span>
+                                  ),
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       )}
     </div>

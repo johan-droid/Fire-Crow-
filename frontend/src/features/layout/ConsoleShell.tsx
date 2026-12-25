@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback } from 'react';
+import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   FolderGit2,
@@ -9,6 +9,8 @@ import {
   LogOut,
   RefreshCw,
   HelpCircle,
+  Menu,
+  X,
 } from 'lucide-react';
 import { BrandMark } from '../../BrandMark';
 import { Dropdown, DropdownItem } from '../../dashboard';
@@ -25,10 +27,10 @@ export const CONSOLE_NAV: ReadonlyArray<{
   title: string;
   subtitle: string;
 }> = [
-  { id: 'overview', label: 'Overview', title: 'Overview', subtitle: 'Audit posture and attention queue' },
-  { id: 'repositories', label: 'Repositories', title: 'Repositories', subtitle: 'Audit history grouped by repository' },
-  { id: 'audits', label: 'Audits', title: 'Audits', subtitle: 'Immutable execution history and live status' },
-  { id: 'findings', label: 'Findings', title: 'Findings', subtitle: 'Deterministic findings and correlation graphs' },
+  { id: 'overview', label: 'Overview', title: 'Overview', subtitle: 'Deterministic repository security posture and scanner telemetry' },
+  { id: 'repositories', label: 'Repositories', title: 'Repositories', subtitle: 'GitHub App connections and repository audit history' },
+  { id: 'audits', label: 'Scans', title: 'Scans & reports', subtitle: 'Immutable execution history, live scanner progress, and SARIF exports' },
+  { id: 'findings', label: 'Findings', title: 'Findings', subtitle: 'Deterministic findings, remediation guidance, and correlation graphs' },
   { id: 'settings', label: 'Settings', title: 'Settings', subtitle: 'Account, authentication, and workspace details' },
 ];
 
@@ -62,17 +64,43 @@ export function ConsoleShell({
   children,
 }: ConsoleShellProps) {
   const meta = CONSOLE_NAV.find((n) => n.id === activeWindow) ?? CONSOLE_NAV[0];
-  
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
   const { isRunning, startTour, endTour, steps } = useOnboardingTour(user.user_id);
-  
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerOpen]);
+
+  const handleSelectNav = useCallback(
+    (w: ConsoleWindow) => {
+      setDrawerOpen(false);
+      onSelectWindow(w);
+    },
+    [onSelectWindow],
+  );
+
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [activeWindow]);
+
   const handleStartTour = useCallback(() => {
+    setDrawerOpen(false);
     startTour();
   }, [startTour]);
-  
+
   const handleEndTour = useCallback(() => {
     endTour(false);
   }, [endTour]);
-  
+
   const handleCompleteTour = useCallback(() => {
     endTour(true);
   }, [endTour]);
@@ -85,21 +113,78 @@ export function ConsoleShell({
         onComplete={handleCompleteTour}
         onDismiss={handleEndTour}
       />
-      
-      <nav className="dyn-island" aria-label="Workspace navigation" data-tour="sidebar-nav">
+
+      {/* Mobile header bar */}
+      <div className="mobile-topbar">
+        <div className="mobile-topbar-brand">
+          <button
+            type="button"
+            className="fc-btn fc-btn-ghost fc-btn-sm"
+            aria-label={drawerOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-expanded={drawerOpen}
+            aria-controls="workspace-nav-drawer"
+            onClick={() => setDrawerOpen((open) => !open)}
+          >
+            {drawerOpen ? <X size={18} aria-hidden="true" /> : <Menu size={18} aria-hidden="true" />}
+          </button>
+          <BrandMark size={22} />
+          <span>Fire Crow</span>
+        </div>
+        <div className="mobile-topbar-actions">
+          <button
+            type="button"
+            className="fc-btn fc-btn-primary fc-btn-sm"
+            onClick={onNewAudit}
+          >
+            <Plus size={14} aria-hidden="true" />
+            <span>Scan</span>
+          </button>
+        </div>
+      </div>
+
+      {drawerOpen && (
+        <button
+          type="button"
+          className="drawer-backdrop"
+          aria-label="Close navigation menu"
+          onClick={() => setDrawerOpen(false)}
+        />
+      )}
+
+      <nav
+        id="workspace-nav-drawer"
+        className={`dyn-island${drawerOpen ? ' is-drawer-open' : ''}`}
+        aria-label="Workspace navigation"
+        data-tour="sidebar-nav"
+      >
         <div className="dyn-brand">
-          <BrandMark size={26} />
-          <span className="dyn-brand-name">Fire Crow</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <BrandMark size={24} />
+            <span className="dyn-brand-name">Fire Crow</span>
+          </div>
+          {drawerOpen && (
+            <button
+              type="button"
+              className="fc-btn fc-btn-ghost fc-btn-sm"
+              aria-label="Close navigation menu"
+              onClick={() => setDrawerOpen(false)}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          )}
         </div>
 
-        <button 
-          type="button" 
-          className="dyn-audit fc-btn fc-btn-sm" 
-          onClick={onNewAudit}
+        <button
+          type="button"
+          className="dyn-audit fc-btn fc-btn-sm"
+          onClick={() => {
+            setDrawerOpen(false);
+            onNewAudit();
+          }}
           data-tour="new-audit-btn"
         >
-          <Plus size={15} aria-hidden="true" />
-          <span className="dyn-audit-label">Start an audit</span>
+          <Plus size={14} aria-hidden="true" />
+          <span className="dyn-audit-label">Start New Scan</span>
         </button>
 
         <div className="dyn-sep" aria-hidden="true" />
@@ -114,9 +199,9 @@ export function ConsoleShell({
                 type="button"
                 className={`dyn-item${isActive ? ' active' : ''}`}
                 aria-current={isActive ? 'page' : undefined}
-                onClick={() => onSelectWindow(item.id)}
+                onClick={() => handleSelectNav(item.id)}
               >
-                <Icon size={16} aria-hidden="true" />
+                <Icon size={15} aria-hidden="true" />
                 <span className="dyn-item-label">{item.label}</span>
               </button>
             );
@@ -129,7 +214,10 @@ export function ConsoleShell({
             label="Account menu"
             triggerLabel="Account menu"
             trigger={
-              <span className="fc-muted-sm" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span
+                className="fc-muted-sm"
+                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+              >
                 {user.username}
               </span>
             }
@@ -156,7 +244,7 @@ export function ConsoleShell({
               <h1 className="page-head-title">{meta.title}</h1>
               <p className="fc-muted-sm">{meta.subtitle}</p>
             </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <div data-tour="backend-status">
                 <BackendStatusIndicator />
               </div>
@@ -167,7 +255,7 @@ export function ConsoleShell({
                 disabled={refreshing}
                 aria-label="Refresh audits"
               >
-                <RefreshCw size={14} aria-hidden="true" />
+                <RefreshCw size={13} aria-hidden="true" />
                 {refreshing ? 'Refreshing…' : 'Refresh'}
               </button>
               <button

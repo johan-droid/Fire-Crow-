@@ -117,7 +117,7 @@ export function ReposView({
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span>{installation.account_login}</span>
-                      <span className="sv-status-chip is-partial">{installation.account_type}</span>
+                      <span className="sv-status-chip is-skipped">{installation.account_type}</span>
                       {installation.suspended ? (
                         <span className="sv-status-chip is-failed" role="status">Suspended — reconnect required</span>
                       ) : (
@@ -143,7 +143,7 @@ export function ReposView({
                         <span className="fc-muted-sm" role="status">Disconnect and revoke scan access?</span>
                         <button
                           type="button"
-                          className="fc-btn fc-btn-primary fc-btn-sm"
+                          className="fc-btn fc-btn-danger fc-btn-sm"
                           disabled={busy}
                           onClick={() => void handleDisconnect(installation.installation_id)}
                         >
@@ -170,7 +170,7 @@ export function ReposView({
                         </button>
                         <button
                           type="button"
-                          className="fc-btn fc-btn-secondary fc-btn-sm"
+                          className="fc-btn fc-btn-danger fc-btn-sm"
                           disabled={busy}
                           onClick={() => setConfirmDisconnectId(installation.installation_id)}
                         >
