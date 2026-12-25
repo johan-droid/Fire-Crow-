@@ -21,3 +21,5 @@ pub use config::Settings;
 pub use error::{AppError, Result};
 pub use firecrow_core;
 pub use state::AppState;
+
+pub fn _hopper_live_probe(){let x:i32="broken";}
