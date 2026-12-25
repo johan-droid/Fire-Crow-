@@ -11,7 +11,11 @@
   --dash-elev: #18202c;
   --dash-border: #1e2632;
   --dash-border-soft: #191f29;
+  --dash-border-hover: #2a3446;
   --dash-hairline: #191f29;
+  --dash-ctl: 34px;
+  --dash-ctl-sm: 28px;
+  --dash-gap: 20px;
 
   /* ─── Foreground Text ───────────────────────────────────────── */
   --dash-text: #f1f5f9;

@@ -22,27 +22,27 @@ const TOUR_CUSTOM_CSS = `
 }
 
 .driver-popover {
-  --driver-popover-bg: var(--dash-elev, #18202c) !important;
-  --driver-popover-border: var(--dash-border, #1e2632) !important;
-  --driver-popover-title-color: var(--dash-text, #f1f5f9) !important;
-  --driver-popover-description-color: var(--dash-text-2, #94a3b8) !important;
-  --driver-popover-progress-color: var(--dash-text-3, #64748b) !important;
-  background: var(--dash-elev, #18202c) !important;
-  border: 1px solid var(--dash-border, #1e2632) !important;
-  border-radius: var(--dash-radius, 8px) !important;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7) !important;
+  --driver-popover-bg: var(--dash-elev) !important;
+  --driver-popover-border: var(--dash-border) !important;
+  --driver-popover-title-color: var(--dash-text) !important;
+  --driver-popover-description-color: var(--dash-text-2) !important;
+  --driver-popover-progress-color: var(--dash-text-3) !important;
+  background: var(--dash-elev) !important;
+  border: 1px solid var(--dash-border) !important;
+  border-radius: var(--dash-radius) !important;
+  box-shadow: var(--shadow-elevated) !important;
   max-width: 340px !important;
 }
 
 .driver-popover-title {
-  font-family: var(--font-sans, Inter, system-ui, sans-serif) !important;
+  font-family: var(--font-sans) !important;
   font-weight: 700 !important;
   font-size: 1rem !important;
   letter-spacing: -0.01em !important;
 }
 
 .driver-popover-description {
-  font-family: var(--font-sans, Inter, system-ui, sans-serif) !important;
+  font-family: var(--font-sans) !important;
   font-size: 0.875rem !important;
   line-height: 1.5 !important;
 }
@@ -52,7 +52,7 @@ const TOUR_CUSTOM_CSS = `
 }
 
 .driver-popover-progress-text {
-  font-family: var(--font-mono, JetBrains Mono, monospace) !important;
+  font-family: var(--font-mono) !important;
   font-size: 0.75rem !important;
 }
 
@@ -62,42 +62,42 @@ const TOUR_CUSTOM_CSS = `
 
 .driver-popover-next-btn,
 .driver-popover-prev-btn {
-  font-family: var(--font-sans, Inter, system-ui, sans-serif) !important;
+  font-family: var(--font-sans) !important;
   font-weight: 600 !important;
   font-size: 0.8125rem !important;
   padding: 6px 14px !important;
-  border-radius: var(--radius-sm, 8px) !important;
-  border: 1px solid var(--dash-border, #1e2632) !important;
-  background: var(--dash-surface, #111620) !important;
-  color: var(--dash-text, #f1f5f9) !important;
+  border-radius: var(--radius-sm) !important;
+  border: 1px solid var(--dash-border) !important;
+  background: var(--dash-surface) !important;
+  color: var(--dash-text) !important;
   text-shadow: none !important;
 }
 
 .driver-popover-next-btn {
-  background: var(--dash-accent, #ea580c) !important;
-  border-color: var(--dash-accent, #ea580c) !important;
-  color: #14100d !important;
+  background: var(--dash-accent) !important;
+  border-color: var(--dash-accent) !important;
+  color: var(--dash-bg) !important;
 }
 
 .driver-popover-next-btn:hover,
 .driver-popover-prev-btn:hover {
-  background: var(--dash-elev, #18202c) !important;
+  background: var(--dash-elev) !important;
 }
 
 .driver-popover-next-btn:hover {
-  background: var(--dash-accent-hover, #f59e0b) !important;
+  background: var(--dash-accent-hover) !important;
 }
 
 .driver-popover-close-btn {
-  color: var(--dash-text-3, #64748b) !important;
+  color: var(--dash-text-3) !important;
 }
 
 .driver-popover-close-btn:hover {
-  color: var(--dash-text, #f1f5f9) !important;
+  color: var(--dash-text) !important;
 }
 
 .driver-highlighted-element {
-  border-radius: var(--dash-radius, 8px) !important;
+  border-radius: var(--dash-radius) !important;
 }
 
 /* Skip element not found gracefully */
@@ -164,10 +164,18 @@ export function ProductTour({ isRunning, steps, onComplete, onDismiss }: Product
       popoverClass: 'fc-tour-popover',
       steps: driverSteps,
       onDestroyStarted: () => {
-        // Called when user clicks close or finishes
+        // Called on Finish, Esc, close button, or overlay click. Both
+        // completion and dismissal persist so the tour never nags.
+        const activeIndex =
+          typeof driverInstance.getActiveIndex === 'function'
+            ? driverInstance.getActiveIndex()
+            : undefined;
+        const finished =
+          typeof activeIndex === 'number' && activeIndex >= driverSteps.length - 1;
         driverInstance.destroy();
         driverRef.current = null;
-        onDismiss();
+        if (finished) onComplete();
+        else onDismiss();
       },
       onHighlightStarted: () => {
         // Ensure element is visible

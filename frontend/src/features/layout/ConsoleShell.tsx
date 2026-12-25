@@ -63,7 +63,7 @@ export function ConsoleShell({
 }: ConsoleShellProps) {
   const meta = CONSOLE_NAV.find((n) => n.id === activeWindow) ?? CONSOLE_NAV[0];
   
-  const { isRunning, startTour, endTour, steps } = useOnboardingTour();
+  const { isRunning, startTour, endTour, steps } = useOnboardingTour(user.user_id);
   
   const handleStartTour = useCallback(() => {
     startTour();
@@ -139,7 +139,7 @@ export function ConsoleShell({
               Settings
             </DropdownItem>
             <DropdownItem onSelect={handleStartTour} icon={<HelpCircle size={14} />}>
-              Replay Product Tour
+              Replay Tour
             </DropdownItem>
             <DropdownItem onSelect={onLogout} icon={<LogOut size={14} />}>
               Sign out

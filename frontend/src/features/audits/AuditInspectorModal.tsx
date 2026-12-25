@@ -5,6 +5,7 @@ import { fromDetailFindings, fromReportFindings } from '../../api/explorer';
 import type { ToastTone } from '../../api/toast';
 import type {
   ExecutionHistoryEntry,
+  GraphNode,
   JobDetailResponse,
   JobResponse,
   PhaseLedgerEntry,
@@ -34,6 +35,7 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
   const [selectedExecId, setSelectedExecId] = useState<string | null>(null);
   const [tab, setTab] = useState<InspectorTab>('findings');
   const [loading, setLoading] = useState(false);
+  const [graphFocus, setGraphFocus] = useState<{ id: string; label: string } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [emailBusy, setEmailBusy] = useState(false);
@@ -91,6 +93,7 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
     let cancelled = false;
     setLoading(true);
     setTab('findings');
+    setGraphFocus(null);
 
     Promise.all([
       api.jobDetail(job.id),
@@ -134,6 +137,19 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
   }, [reportState.report, detail]);
 
   if (!job || !effectiveJob) return null;
+
+  const handleGraphNodeClick = (nodeId: string, node: GraphNode) => {
+    const match = explorerRows.find(
+      (r) =>
+        r.key === nodeId ||
+        r.fingerprint === nodeId ||
+        nodeId.includes(r.key) ||
+        r.key.includes(nodeId) ||
+        r.title === node.label,
+    );
+    setGraphFocus(match ? { id: match.key, label: node.label } : { id: nodeId, label: node.label });
+    if (match) setTab('findings');
+  };
 
   const canRetry = ['failed', 'cancelled', 'partial', 'engine_unavailable'].includes(
     effectiveJob.status,
@@ -180,7 +196,13 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="inspector-title">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="inspector-title"
+      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
+    >
       <div className="modal" style={{ maxWidth: 980, width: '96vw' }}>
         <div className="modal-head">
           <div style={{ minWidth: 0 }}>
@@ -288,6 +310,9 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
                   ? `Canonical report v${reportState.report.report_schema_version}`
                   : 'Execution detail rows'
               }
+              focusKey={tab === 'findings' ? graphFocus?.id ?? null : null}
+              focusLabel={tab === 'findings' ? graphFocus?.label ?? null : null}
+              onClearFocus={() => setGraphFocus(null)}
             />
           ) : tab === 'timeline' ? (
             <ExecutionTimeline
@@ -302,6 +327,8 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
               graph={reportState.graph}
               state={reportState.graphState}
               correlations={reportState.report?.correlations ?? []}
+              selectedNodeId={tab === 'graph' ? graphFocus?.id ?? null : null}
+              onNodeClick={handleGraphNodeClick}
             />
           )}
 

@@ -1050,30 +1050,9 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       its own --dash-accent (no runtime theme switching).
     • Status colors are the dark-theme spec palette, not raw system colors.
    ════════════════════════════════════════════════════════════════ */
+/* Token values live only in styles/tokens.css. The console shell just
+   consumes them so there is one source of truth. */
 .shell {
-  --dash-bg: #0A0A0A;
-  --dash-surface: #141414;
-  --dash-card: #141414;
-  --dash-elev: #1A1A1A;
-  --dash-border: #2A2A2A;
-  --dash-border-soft: #222222;
-  --dash-hairline: #222222;
-  --dash-text: #FFFFFF;
-  --dash-text-2: #A6AEB9;
-  --dash-text-3: #888888;
-  --dash-accent: #E5484D;
-  --dash-accent-hover: #F2555A;
-  --dash-accent-dim: rgba(229, 72, 77, 0.15);
-  --dash-accent-border: rgba(229, 72, 77, 0.35);
-  --dash-health: #34D399;
-  --dash-warn: #FFC107;
-  --dash-crit: #F04444;
-  --dash-info: #38BDF8;
-  /* One control height scale for every console control. */
-  --dash-ctl: 34px;
-  --dash-ctl-sm: 28px;
-  --dash-radius: 12px;
-  --dash-gap: 1.25rem;
   background: var(--dash-bg);
   color: var(--dash-text);
 }
@@ -1100,10 +1079,10 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   gap: 8px;
   max-width: calc(100vw - 24px);
   padding: 8px 14px;
-  background: #1A1A1A;
+  background: var(--dash-elev);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
-  border: 1px solid #2A2A2A;
+  border: 1px solid var(--dash-border);
   border-radius: 18px;
   box-shadow: 0 16px 40px -12px rgba(0, 0, 0, 0.65);
   animation: fadeUp 0.35s var(--fc-ease) backwards;
@@ -1151,9 +1130,9 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 .shell .dyn-item:hover { background: var(--dash-elev); color: var(--dash-text); }
 .shell .dyn-item:focus-visible { outline: 2px solid var(--dash-accent); outline-offset: 1px; }
 .shell .dyn-item.active {
-  background: rgba(229, 72, 77, 0.15);
-  border-color: rgba(229, 72, 77, 0.35);
-  color: #FFFFFF;
+  background: var(--dash-accent-dim);
+  border-color: var(--dash-accent-border);
+  color: var(--dash-text);
 }
 .shell .dyn-item-icon { display: flex; align-items: center; flex: none; }
 .shell .dyn-badge {
@@ -1169,9 +1148,9 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   font-variant-numeric: tabular-nums;
 }
 .shell .dyn-item.active .dyn-badge {
-  background: rgba(229, 72, 77, 0.25);
-  border-color: rgba(229, 72, 77, 0.45);
-  color: #FFFFFF;
+  background: var(--dash-accent-border);
+  border-color: var(--dash-accent-border);
+  color: var(--dash-text);
 }
 /* Live-audit pill: appears only while a run is queued/running. */
 .shell .dyn-live {
@@ -1241,8 +1220,8 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   width: 30px;
   height: 30px;
   border-radius: 50%;
-  background: #2A2A2A;
-  color: #FFFFFF;
+  background: var(--dash-border);
+  color: var(--dash-text);
   border: 1px solid rgba(255, 255, 255, 0.15);
   display: flex;
   align-items: center;
@@ -1266,8 +1245,8 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 }
 .shell .dyn-logout:hover,
 .shell .dyn-logout:focus-visible {
-  color: #FFFFFF;
-  background: #2A2A2A;
+  color: var(--dash-text);
+  background: var(--dash-border);
 }
 /* Narrow: labels collapse to icons so every option stays one tap away. */
 @media (max-width: 1100px) {
@@ -1516,7 +1495,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 .shell .btn-icon { width: var(--dash-ctl); padding: 0; }
 .shell .btn-primary {
   background: var(--dash-accent);
-  color: #FFFFFF;
+  color: var(--dash-text);
   border-color: transparent;
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(201, 47, 56, 0.2);
@@ -1595,22 +1574,22 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 }
 .modal-head {
   padding: 24px 32px;
-  border-bottom: 1px solid #2A2A2A;
+  border-bottom: 1px solid var(--dash-border);
   background-color: #141414;
 }
 .modal-footer {
   padding: 20px 32px;
-  border-top: 1px solid #2A2A2A;
+  border-top: 1px solid var(--dash-border);
   background-color: #101010;
 }
-.modal-title { color: #FFFFFF; font-size: 1.15rem; font-weight: 700; }
+.modal-title { color: var(--dash-text); font-size: 1.15rem; font-weight: 700; }
 .modal-sub { color: #888888; font-size: 0.82rem; }
 .shell .form-input {
   height: 42px;
-  background: #1A1A1A;
+  background: var(--dash-elev);
   border: 1px solid #333333;
   border-radius: 8px;
-  color: #FFFFFF;
+  color: var(--dash-text);
 }
 .shell .form-input:focus {
   border-color: #FF4D4D;
@@ -1734,7 +1713,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.15;
-  color: #FFFFFF;
+  color: var(--dash-text);
   margin: 0;
 }
 .page-head-sub {
@@ -2148,10 +2127,10 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 .shell .table-wrap tr:hover td { background: var(--dash-elev); }
 .shell .form-input {
   height: 42px;
-  background: #1A1A1A;
+  background: var(--dash-elev);
   border: 1px solid #333333;
   border-radius: 8px;
-  color: #FFFFFF;
+  color: var(--dash-text);
 }
 .shell .form-input:focus {
   border-color: #FF4D4D;

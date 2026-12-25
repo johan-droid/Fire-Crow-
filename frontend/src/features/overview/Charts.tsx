@@ -1,5 +1,5 @@
 /**
- * Dashboard charts using Recharts styled with design tokens.
+ * Dashboard charts using Recharts styled strictly with design tokens.
  * All data comes from real API responses - no mock values.
  */
 import {
@@ -17,44 +17,30 @@ import {
 } from 'recharts';
 import type { JobResponse, FindingResponse } from '../../api/types';
 
-// Design token colors for charts
-const CHART_COLORS = {
-  critical: '#EF4444',
-  high: '#FF7849',
-  medium: '#F59E0B',
-  low: '#38BDF8',
-  info: '#A1A1AA',
-  reachable: '#EF4444',
-  unreachable: '#64748b',
-  accent: '#ea580c',
-  gridLine: 'rgba(255, 255, 255, 0.06)',
-  axisText: '#64748b',
-  tooltipBg: '#18202c',
-  tooltipBorder: '#1e2632',
-  tooltipText: '#f1f5f9',
+// Semantic tokens from styles/tokens.css
+const TOKENS = {
+  critical: 'var(--sev-critical)',
+  high: 'var(--sev-high)',
+  medium: 'var(--sev-medium)',
+  low: 'var(--sev-low)',
+  info: 'var(--sev-info)',
+  reachable: 'var(--status-reachable)',
+  unreachable: 'var(--status-unreachable)',
+  accent: 'var(--dash-accent)',
+  axisText: 'var(--dash-text-3)',
 };
 
-// Custom dark-mode tooltip
+// Custom dark-mode tooltip styled by .fc-chart-tooltip in dashboard.css
 function ChartTooltip({ active, payload, label }: { active?: boolean; payload?: Array<{ value: number; name: string; color: string }>; label?: string }) {
   if (!active || !payload || payload.length === 0) return null;
   return (
-    <div
-      style={{
-        background: CHART_COLORS.tooltipBg,
-        border: `1px solid ${CHART_COLORS.tooltipBorder}`,
-        borderRadius: 8,
-        padding: '8px 12px',
-        fontSize: 13,
-        color: CHART_COLORS.tooltipText,
-        boxShadow: '0 4px 12px rgba(0, 0, 0, 0.5)',
-      }}
-    >
-      {label && <div style={{ fontWeight: 600, marginBottom: 4, fontSize: 12, opacity: 0.7 }}>{label}</div>}
+    <div className="fc-chart-tooltip">
+      {label && <div className="fc-chart-tooltip-label">{label}</div>}
       {payload.map((p, i) => (
-        <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <span style={{ width: 8, height: 8, borderRadius: 2, background: p.color }} />
-          <span style={{ opacity: 0.7 }}>{p.name}:</span>
-          <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{p.value}</span>
+        <div key={i} className="fc-chart-tooltip-row">
+          <span className="fc-chart-tooltip-dot" style={{ background: p.color }} />
+          <span className="fc-chart-tooltip-name">{p.name}:</span>
+          <span className="fc-chart-tooltip-value">{p.value}</span>
         </div>
       ))}
     </div>
@@ -79,11 +65,10 @@ export function SeverityBreakdown({ findings }: SeverityBreakdownProps) {
     );
   }
 
-  // Aggregate findings by severity and reachability
   const buckets = findings.reduce<Record<string, { reachable: number; unreachable: number }>>((acc, f) => {
-    const sev = f.severity.toLowerCase();
+    const sev = (f.severity || 'info').toLowerCase();
     if (!acc[sev]) acc[sev] = { reachable: 0, unreachable: 0 };
-    if (f.reachability === 'reachable') {
+    if ((f.reachability || '').toLowerCase() === 'reachable') {
       acc[sev].reachable++;
     } else {
       acc[sev].unreachable++;
@@ -113,19 +98,23 @@ export function SeverityBreakdown({ findings }: SeverityBreakdownProps) {
     <div style={{ width: '100%', height: 200 }}>
       <ResponsiveContainer>
         <BarChart data={data} layout="vertical" margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
-          <XAxis type="number" tick={{ fill: CHART_COLORS.axisText, fontSize: 11 }} axisLine={false} tickLine={false} />
+          <XAxis type="number" tick={{ fill: TOKENS.axisText, fontSize: 11 }} axisLine={false} tickLine={false} allowDecimals={false} />
           <YAxis
             type="category"
             dataKey="severity"
-            tick={{ fill: CHART_COLORS.axisText, fontSize: 11, width: 60 }}
+            tick={{ fill: TOKENS.axisText, fontSize: 11, width: 60 }}
             axisLine={false}
             tickLine={false}
           />
-          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'rgba(255, 255, 255, 0.04)' }} />
-          <Bar dataKey="reachable" stackId="a" fill={CHART_COLORS.reachable} radius={[0, 2, 2, 0]} name="Reachable" />
-          <Bar dataKey="unreachable" stackId="a" fill={CHART_COLORS.unreachable} radius={[0, 2, 2, 0]} name="Unreachable" />
+          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'var(--dash-elev)' }} />
+          <Bar dataKey="reachable" stackId="a" fill={TOKENS.reachable} radius={[0, 2, 2, 0]} name="Reachable" />
+          <Bar dataKey="unreachable" stackId="a" fill={TOKENS.unreachable} radius={[0, 2, 2, 0]} name="Unreachable" />
         </BarChart>
       </ResponsiveContainer>
+      <div className="fc-chart-legend">
+        <span><i style={{ background: TOKENS.reachable }} />Reachable</span>
+        <span><i style={{ background: TOKENS.unreachable }} />Unreachable</span>
+      </div>
     </div>
   );
 }
@@ -136,7 +125,7 @@ interface AuditTrendProps {
 
 /**
  * Area chart showing audit risk score trend over time.
- * Plotted from real historical audit timestamps and scores.
+ * Plotted from real historical audit timestamps and scores (0–10 scale).
  */
 export function AuditTrend({ jobs }: AuditTrendProps) {
   const completed = jobs.filter((j) => j.status === 'completed' && j.security_score != null);
@@ -150,13 +139,14 @@ export function AuditTrend({ jobs }: AuditTrendProps) {
     );
   }
 
-  // Sort by creation date and take last 20
-  const sorted = [...completed].sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()).slice(-20);
+  const sorted = [...completed]
+    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
+    .slice(-20);
 
-  const data = sorted.map((j, idx) => ({
-    name: `#${idx + 1}`,
-    score: j.security_score,
+  const data = sorted.map((j) => ({
     date: new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+    score: j.security_score,
+    repo: j.repo_url,
   }));
 
   return (
@@ -165,20 +155,20 @@ export function AuditTrend({ jobs }: AuditTrendProps) {
         <AreaChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 8 }}>
           <defs>
             <linearGradient id="scoreGradient" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor={CHART_COLORS.accent} stopOpacity={0.4} />
-              <stop offset="95%" stopColor={CHART_COLORS.accent} stopOpacity={0} />
+              <stop offset="5%" stopColor={TOKENS.accent} stopOpacity={0.4} />
+              <stop offset="95%" stopColor={TOKENS.accent} stopOpacity={0} />
             </linearGradient>
           </defs>
           <XAxis
-            dataKey="name"
-            tick={{ fill: CHART_COLORS.axisText, fontSize: 10 }}
+            dataKey="date"
+            tick={{ fill: TOKENS.axisText, fontSize: 10 }}
             axisLine={false}
             tickLine={false}
             interval="preserveStartEnd"
           />
           <YAxis
-            domain={[0, 100]}
-            tick={{ fill: CHART_COLORS.axisText, fontSize: 10 }}
+            domain={[0, 10]}
+            tick={{ fill: TOKENS.axisText, fontSize: 10 }}
             axisLine={false}
             tickLine={false}
             width={32}
@@ -187,7 +177,7 @@ export function AuditTrend({ jobs }: AuditTrendProps) {
           <Area
             type="monotone"
             dataKey="score"
-            stroke={CHART_COLORS.accent}
+            stroke={TOKENS.accent}
             strokeWidth={2}
             fill="url(#scoreGradient)"
             name="Score"
@@ -215,7 +205,7 @@ export function SeverityDonut({ findings }: SeverityDonutProps) {
   }
 
   const counts = findings.reduce<Record<string, number>>((acc, f) => {
-    const sev = f.severity.toLowerCase();
+    const sev = (f.severity || 'info').toLowerCase();
     acc[sev] = (acc[sev] || 0) + 1;
     return acc;
   }, {});
@@ -226,8 +216,16 @@ export function SeverityDonut({ findings }: SeverityDonutProps) {
     .map((sev) => ({
       name: sev.charAt(0).toUpperCase() + sev.slice(1),
       value: counts[sev],
-      color: CHART_COLORS[sev as keyof typeof CHART_COLORS] || CHART_COLORS.info,
+      color: TOKENS[sev],
     }));
+
+  if (data.length === 0) {
+    return (
+      <div className="fc-chart-empty">
+        <p>No findings</p>
+      </div>
+    );
+  }
 
   return (
     <div style={{ width: '100%', height: 160 }}>
@@ -249,13 +247,13 @@ export function SeverityDonut({ findings }: SeverityDonutProps) {
           <Tooltip content={<ChartTooltip />} />
         </PieChart>
       </ResponsiveContainer>
-      <div style={{ display: 'flex', justifyContent: 'center', gap: 12, flexWrap: 'wrap', marginTop: 8 }}>
+      <div className="fc-chart-legend">
         {data.map((d) => (
-          <div key={d.name} style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
-            <span style={{ width: 8, height: 8, borderRadius: 2, background: d.color }} />
-            <span style={{ color: 'var(--dash-text-2)' }}>{d.name}</span>
-            <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{d.value}</span>
-          </div>
+          <span key={d.name}>
+            <i style={{ background: d.color }} />
+            {d.name}
+            <strong>{d.value}</strong>
+          </span>
         ))}
       </div>
     </div>

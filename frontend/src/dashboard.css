@@ -1878,3 +1878,147 @@
   .fc-settings-row { flex-direction: column; align-items: flex-start; gap: 0.15rem; }
   .fc-settings-row dd { white-space: normal; overflow-wrap: anywhere; text-align: left; }
 }
+
+/* ════════════════════════════════════════════════════════════════
+   Real-data charts, attack graph, findings workspace (token-only)
+   ════════════════════════════════════════════════════════════════ */
+.fc-stack { display: flex; flex-direction: column; gap: 20px; }
+
+.fc-chart-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 900px) { .fc-chart-grid { grid-template-columns: 1fr; } }
+.fc-chart-cell { min-width: 0; }
+.fc-chart-title {
+  font-size: 13px; font-weight: 600; color: var(--dash-text-2);
+  margin: 0 0 8px;
+}
+.fc-chart-legend {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 12px;
+  margin-top: 8px; font-size: 11px; color: var(--dash-text-2);
+}
+.fc-chart-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.fc-chart-legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+.fc-chart-legend strong { font-variant-numeric: tabular-nums; color: var(--dash-text); }
+
+.fc-chart-tooltip {
+  background: var(--dash-elev);
+  border: 1px solid var(--dash-border);
+  border-radius: var(--dash-radius);
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--dash-text);
+  box-shadow: var(--shadow-subtle);
+}
+.fc-chart-tooltip-label {
+  font-weight: 600; margin-bottom: 4px; font-size: 12px; color: var(--dash-text-3);
+}
+.fc-chart-tooltip-row { display: flex; gap: 8px; align-items: center; }
+.fc-chart-tooltip-dot { width: 8px; height: 8px; border-radius: 2px; }
+.fc-chart-tooltip-name { color: var(--dash-text-2); }
+.fc-chart-tooltip-value { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.fc-score-summary {
+  margin-top: 16px; padding: 12px 16px;
+  background: var(--dash-elev);
+  border-radius: var(--dash-radius);
+  display: flex; align-items: center; gap: 12px;
+}
+.fc-score-value {
+  font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.fc-score-value.is-health { color: var(--dash-health); }
+.fc-score-value.is-warn { color: var(--dash-warn); }
+.fc-score-value.is-crit { color: var(--dash-crit); }
+
+/* ─── Attack / reachability graph ─────────────────────────────── */
+.fc-graph-stack { display: flex; flex-direction: column; gap: 12px; }
+.fc-graph-wrap {
+  border: 1px solid var(--dash-border);
+  border-radius: var(--dash-radius);
+  background: var(--dash-bg);
+  overflow: hidden;
+}
+.fc-graph-canvas { width: 100%; height: 420px; }
+.fc-graph-footer {
+  padding: 8px 12px; font-size: 11px; color: var(--dash-text-3);
+  border-top: 1px solid var(--dash-border);
+  font-variant-numeric: tabular-nums;
+}
+.fc-graph-empty {
+  min-height: 160px; padding: 32px 20px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  text-align: center; color: var(--dash-text-3);
+  background: var(--dash-bg);
+  border: 1px dashed var(--dash-border);
+  border-radius: var(--dash-radius);
+}
+.fc-graph-empty p { margin: 0; }
+
+.fc-graph-node {
+  min-width: 150px; max-width: 200px;
+  padding: 8px 12px;
+  background: var(--dash-surface);
+  border: 1px solid var(--dash-border);
+  border-radius: var(--dash-radius);
+  color: var(--dash-text);
+  font-family: var(--font-sans);
+}
+.fc-graph-node.is-selected {
+  border-color: var(--dash-accent);
+  box-shadow: 0 0 0 2px var(--dash-accent-border);
+}
+.fc-graph-node-entry { border: 2px solid var(--dash-accent); background: var(--dash-elev); }
+.fc-graph-node-finding { border-width: 2px; background: var(--dash-elev); }
+.fc-graph-node-secret { border: 2px solid var(--sev-critical); background: var(--dash-elev); }
+.fc-graph-node-head { display: flex; align-items: center; gap: 6px; }
+.fc-graph-node-kind {
+  font-size: 10px; font-weight: 600; color: var(--dash-text-3);
+  text-transform: uppercase; letter-spacing: 0.04em;
+}
+.fc-graph-node-entry .fc-graph-node-kind { color: var(--dash-accent); }
+.fc-graph-node-secret .fc-graph-node-kind { color: var(--sev-critical); }
+.fc-graph-node-label {
+  margin-top: 2px; font-size: 11px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.fc-graph-node-label.is-mono { font-family: var(--font-mono); font-weight: 500; }
+.fc-graph-sev {
+  font-size: 9px; font-weight: 700; padding: 2px 6px; border-radius: 4px;
+  text-transform: uppercase;
+}
+
+.fc-graph-canvas .react-flow__controls {
+  background: var(--dash-elev);
+  border: 1px solid var(--dash-border);
+  border-radius: var(--dash-radius);
+  box-shadow: var(--shadow-subtle);
+}
+.fc-graph-canvas .react-flow__controls-button {
+  background: var(--dash-elev);
+  border-bottom: 1px solid var(--dash-border);
+  fill: var(--dash-text-2);
+  color: var(--dash-text-2);
+}
+.fc-graph-canvas .react-flow__controls-button:hover { background: var(--dash-surface); }
+.fc-graph-canvas .react-flow__minimap {
+  background: var(--dash-surface);
+  border: 1px solid var(--dash-border);
+  border-radius: var(--dash-radius);
+}
+
+/* ─── Findings workspace ──────────────────────────────────────── */
+.fc-findings-workspace { display: flex; flex-direction: column; gap: 20px; }
+.fc-findings-pane { padding: 16px 20px 20px; min-width: 0; }
+.fc-repo-row.is-selected {
+  border-color: var(--dash-accent-border);
+  background: var(--dash-accent-dim);
+}
+.fc-focus-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px; padding: 8px 12px;
+  border: 1px solid var(--dash-accent-border);
+  background: var(--dash-accent-dim);
+  border-radius: var(--dash-radius);
+  color: var(--dash-text);
+  font-size: 0.8125rem;
+}

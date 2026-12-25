@@ -9,6 +9,7 @@ import { readAppCorpus } from './source-corpus.js';
 const cwd = process.cwd();
 const app = readAppCorpus();
 const dashboardCss = readFileSync(join(cwd, 'src', 'dashboard.css'), 'utf8');
+const tokensCss = readFileSync(join(cwd, 'src', 'styles', 'tokens.css'), 'utf8');
 const landingCss = readFileSync(join(cwd, 'src', 'landing', 'site', 'landing-site.css'), 'utf8');
 const metricCardSrc = readFileSync(join(cwd, 'src', 'dashboard', 'MetricCard.tsx'), 'utf8');
 const auditTableSrc = readFileSync(join(cwd, 'src', 'dashboard', 'AuditTable.tsx'), 'utf8');
@@ -77,9 +78,7 @@ describe('No infrastructure clutter in console content', () => {
   it('imports no admin, telemetry, or decorative widgets into the workspace', () => {
     for (const s of [
       'SecurityTrendChart',
-      'SeverityBreakdown',
       'ActionSidebar',
-      'BackendStatusIndicator',
       'HealthWidget',
       'AuroraBackdrop',
     ]) {
@@ -89,12 +88,12 @@ describe('No infrastructure clutter in console content', () => {
 });
 
 describe('Ember graphite Next Lab / Fire Crow identity', () => {
-  it('defines the restrained ember-graphite tokens', () => {
-    assert.ok(dashboardCss.includes('--fc-canvas: #000000'), 'true black canvas token missing');
-    assert.ok(dashboardCss.includes('--fc-surface: #000000'), 'surface token missing');
-    assert.ok(dashboardCss.includes('--fc-text-primary: #FFFFFF'), 'white text token missing');
-    assert.ok(dashboardCss.includes('--fc-text-secondary: #A1A1AA'), 'secondary text token missing');
-    assert.ok(dashboardCss.includes('--fc-accent: #E5484D'), 'ember accent missing');
+  it('defines the unified obsidian tokens once in tokens.css', () => {
+    assert.ok(tokensCss.includes('--dash-bg: #0a0e14'), 'canvas token missing');
+    assert.ok(tokensCss.includes('--dash-surface: #111620'), 'surface token missing');
+    assert.ok(tokensCss.includes('--dash-text: #f1f5f9'), 'primary text token missing');
+    assert.ok(tokensCss.includes('--dash-text-2: #94a3b8'), 'secondary text token missing');
+    assert.ok(tokensCss.includes('--dash-accent: #ea580c'), 'ember accent missing');
   });
 
   it('scopes landing tokens to .lp so they never re-theme the console or login', () => {

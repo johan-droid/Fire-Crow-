@@ -2,29 +2,8 @@
    system): obsidian surfaces, amber used for action and severity only, Inter
    for narrative + JetBrains Mono for numbers, left rail, no all-caps labels. */
 
+/* Token values come only from styles/tokens.css (single source of truth). */
 .shell {
-  --dash-bg: #0a0e14;
-  --dash-surface: #111620;
-  --dash-card: #111620;
-  --dash-elev: #18202c;
-  --dash-border: #1e2632;
-  --dash-border-soft: #191f29;
-  --dash-hairline: #191f29;
-  --dash-text: #f1f5f9;
-  --dash-text-2: #94a3b8;
-  --dash-text-3: #64748b;
-  --dash-accent: #ea580c;
-  --dash-accent-hover: #f59e0b;
-  --dash-accent-dim: rgba(234, 88, 12, 0.14);
-  --dash-accent-border: rgba(234, 88, 12, 0.38);
-  --dash-health: #10b981;
-  --dash-warn: #eab308;
-  --dash-crit: #ef4444;
-  --dash-info: #38bdf8;
-  --dash-radius: 8px;
-  --console-rail: 232px;
-  --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --console-display: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
   font-family: var(--font-sans);
   letter-spacing: 0;
 }
@@ -49,7 +28,7 @@
     width: var(--console-rail); max-width: none;
     flex-direction: column; align-items: stretch; gap: 6px;
     padding: 20px 14px 16px;
-    background: #0a0c12; border: 0; border-right: 1px solid var(--dash-border-soft);
+    background: var(--dash-surface); border: 0; border-right: 1px solid var(--dash-border-soft);
     border-radius: 0; box-shadow: none; animation: none; overflow-y: auto;
   }
   .shell .dyn-brand { width: auto; height: auto; display: flex; align-items: center; gap: 10px; padding: 6px 8px 18px; justify-content: flex-start; border-radius: 8px; }
@@ -62,7 +41,7 @@
   .shell .dyn-badge { margin-left: auto; }
   .shell .dyn-live { max-width: none; width: 100%; }
   .shell .dyn-live-repo, .shell .dyn-live-track { display: block; }
-  .shell .dyn-audit { width: 100%; justify-content: center; min-height: 40px; background: var(--dash-accent); color: #14100d; border-color: var(--dash-accent); font-weight: 700; }
+  .shell .dyn-audit { width: 100%; justify-content: center; min-height: 40px; background: var(--dash-accent); color: var(--dash-bg); border-color: var(--dash-accent); font-weight: 700; }
   .shell .dyn-audit:hover { background: var(--dash-accent-hover); }
   .shell .dyn-audit .dyn-audit-label { display: inline; }
   .shell .dyn-user { margin-top: auto; justify-content: space-between; padding: 12px 8px 0; border-top: 1px solid var(--dash-border-soft); }
@@ -82,6 +61,6 @@
 .shell .live-audit { border-color: var(--dash-accent-border); }
 
 /* Primary action = ember with dark label (AA) */
-.shell .fc-btn-primary { background: var(--dash-accent); color: #14100d; border-color: var(--dash-accent); font-weight: 700; box-shadow: none; }
+.shell .fc-btn-primary { background: var(--dash-accent); color: var(--dash-bg); border-color: var(--dash-accent); font-weight: 700; box-shadow: none; }
 .shell .fc-btn-primary:hover { background: var(--dash-accent-hover); border-color: var(--dash-accent-hover); }
 .shell :focus-visible { outline: 3px solid var(--dash-accent); outline-offset: 2px; }

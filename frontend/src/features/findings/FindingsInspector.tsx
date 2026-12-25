@@ -10,23 +10,45 @@ const CONFIDENCES = ['all', 'high', 'medium', 'low'] as const;
 interface FindingsInspectorProps {
   rows: ExplorerFinding[];
   sourceLabel?: string;
+  focusKey?: string | null;
+  focusLabel?: string | null;
+  onClearFocus?: () => void;
 }
 
-export function FindingsInspector({ rows, sourceLabel }: FindingsInspectorProps) {
+function rowMatchesFocus(row: ExplorerFinding, focusKey: string | null, focusLabel: string | null): boolean {
+  if (focusKey && (
+    row.key === focusKey ||
+    row.fingerprint === focusKey ||
+    focusKey.includes(row.key) ||
+    row.key.includes(focusKey) ||
+    (!!focusLabel && row.title === focusLabel)
+  )) return true;
+  if (focusLabel && (row.title === focusLabel || row.file === focusLabel)) return true;
+  return false;
+}
+
+export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLabel = null, onClearFocus }: FindingsInspectorProps) {
   const [query, setQuery] = useState('');
   const [severity, setSeverity] = useState('all');
   const [scanner, setScanner] = useState('all');
   const [confidence, setConfidence] = useState('all');
   const [cweFilter, setCweFilter] = useState('');
 
+  const baseRows = useMemo(() => {
+    if (!focusKey && !focusLabel) return rows;
+    const focused = rows.filter((r) => rowMatchesFocus(r, focusKey, focusLabel));
+    return focused.length > 0 ? focused : rows;
+  }, [rows, focusKey, focusLabel]);
+  const focusActive = Boolean(focusKey || focusLabel) && baseRows.length < rows.length;
+
   const filtered = useMemo(
     () =>
-      filterFindings(rows, query, severity, {
+      filterFindings(baseRows, query, severity, {
         scanner,
         confidence,
         cwe: cweFilter,
       }),
-    [rows, query, severity, scanner, confidence, cweFilter],
+    [baseRows, query, severity, scanner, confidence, cweFilter],
   );
 
   return (
@@ -38,6 +60,19 @@ export function FindingsInspector({ rows, sourceLabel }: FindingsInspectorProps)
         </span>
         {sourceLabel && <span className="fc-muted-sm">{sourceLabel}</span>}
       </div>
+
+      {focusActive && (
+        <div className="fc-focus-banner" role="status">
+          <span>
+            Focused on graph node{focusLabel ? `: ${focusLabel}` : focusKey ? `: ${focusKey}` : ''}
+          </span>
+          {onClearFocus && (
+            <button type="button" className="fc-btn fc-btn-secondary fc-btn-sm" onClick={onClearFocus}>
+              Show all findings
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="sv-filter-bar">
         <input

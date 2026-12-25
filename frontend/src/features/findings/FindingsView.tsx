@@ -1,5 +1,12 @@
-import type { JobResponse } from '../../api/types';
+import { useEffect, useMemo, useState } from 'react';
+import { Plus } from 'lucide-react';
+import { api } from '../../api/client';
+import { fromDetailFindings, fromReportFindings } from '../../api/explorer';
+import type { ExecutionHistoryEntry, GraphNode, JobDetailResponse, JobResponse } from '../../api/types';
 import { EmptyState, fmtUtc, repoLabel, StatusPill } from '../../dash';
+import { useAuditReport } from '../../hooks/useAuditReport';
+import { AttackGraphView } from './AttackGraphView';
+import { FindingsInspector } from './FindingsInspector';
 
 interface FindingsViewProps {
   jobs: JobResponse[];
@@ -7,60 +14,230 @@ interface FindingsViewProps {
   onNewAudit: () => void;
 }
 
-export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps) {
-  return (
-    <section className="panel" aria-labelledby="findings-workspace-heading" data-tour="findings-graph">
-      <div className="panel-head">
-        <div>
-          <h2 id="findings-workspace-heading" className="panel-title">Investigate an audit</h2>
-          <p className="fc-muted-sm">
-            Counts are read strictly from each execution&apos;s persisted canonical report — never estimated here.
-          </p>
-        </div>
-      </div>
+type WorkspaceTab = 'findings' | 'graph';
 
-      {jobs.length === 0 ? (
-        <EmptyState
-          title="No audits to investigate"
-          body="Run an audit first to inspect deterministic Semgrep, Gitleaks, and OSV findings."
-          action={
-            <button type="button" className="fc-btn fc-btn-primary" onClick={onNewAudit}>
-              Start an audit
+export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps) {
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(jobs[0]?.id ?? null);
+  const [executionId, setExecutionId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<JobDetailResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [tab, setTab] = useState<WorkspaceTab>('findings');
+  const [focusedNode, setFocusedNode] = useState<{ id: string; label: string } | null>(null);
+
+  // Keep selection valid when the audit list changes.
+  useEffect(() => {
+    if (selectedJobId && jobs.some((j) => j.id === selectedJobId)) return;
+    const preferred =
+      [...jobs].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0] ?? null;
+    setSelectedJobId(preferred?.id ?? null);
+  }, [jobs, selectedJobId]);
+
+  const selectedJob = useMemo(
+    () => jobs.find((j) => j.id === selectedJobId) ?? null,
+    [jobs, selectedJobId],
+  );
+
+  // Resolve the latest execution attempt + findings detail for the selected audit.
+  useEffect(() => {
+    if (!selectedJob) {
+      setDetail(null);
+      setExecutionId(null);
+      setLoadError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    setFocusedNode(null);
+    Promise.all([
+      api.jobDetail(selectedJob.id),
+      api.jobExecutions(selectedJob.id).catch(() => [] as ExecutionHistoryEntry[]),
+    ])
+      .then(([d, execs]) => {
+        if (cancelled) return;
+        setDetail(d);
+        const latestExec =
+          execs.length > 0 ? execs[execs.length - 1].execution_id : d.execution_id ?? null;
+        setExecutionId(latestExec);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setDetail(null);
+        setExecutionId(null);
+        setLoadError(err instanceof Error ? err.message : 'Unable to load audit findings.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [selectedJob]);
+
+  const reportState = useAuditReport(selectedJob?.id ?? null, executionId);
+
+  const rows = useMemo(() => {
+    if (reportState.report) return fromReportFindings(reportState.report.findings);
+    if (detail?.findings) return fromDetailFindings(detail.findings);
+    return [];
+  }, [reportState.report, detail]);
+
+  const handleNodeClick = (nodeId: string, node: GraphNode) => {
+    setFocusedNode({ id: nodeId, label: node.label });
+    const match = rows.find(
+      (r) =>
+        r.key === nodeId ||
+        r.fingerprint === nodeId ||
+        nodeId.includes(r.key) ||
+        r.key.includes(nodeId) ||
+        r.title === node.label,
+    );
+    if (match) {
+      setFocusedNode({ id: match.key, label: node.label });
+      setTab('findings');
+    }
+  };
+
+  return (
+    <div className="fc-findings-workspace" data-tour="findings-graph">
+      <section className="panel" aria-labelledby="findings-workspace-heading">
+        <div className="panel-head">
+          <div>
+            <h2 id="findings-workspace-heading" className="panel-title">Investigate an audit</h2>
+            <p className="fc-muted-sm">
+              Counts are read strictly from each execution&apos;s persisted canonical report — never estimated here.
+            </p>
+          </div>
+          <button type="button" className="fc-btn fc-btn-primary fc-btn-sm" onClick={onNewAudit}>
+            <Plus size={14} aria-hidden="true" />
+            Start an audit
+          </button>
+        </div>
+
+        {jobs.length === 0 ? (
+          <EmptyState
+            title="No audits to investigate"
+            body="Run an audit first to inspect deterministic Semgrep, Gitleaks, and OSV findings."
+            action={
+              <button type="button" className="fc-btn fc-btn-primary" onClick={onNewAudit}>
+                Start an audit
+              </button>
+            }
+          />
+        ) : (
+          <ul className="fc-repo-list">
+            {jobs.map((job) => {
+              const active = job.id === selectedJobId;
+              return (
+                <li key={job.id} className={`fc-repo-row${active ? ' is-selected' : ''}`}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{repoLabel(job.repo_url)}</div>
+                    <div className="fc-muted-sm fc-mono">
+                      {job.repo_branch}
+                      {job.commit_sha ? ` · ${job.commit_sha.slice(0, 12)}` : ''}
+                      {` · ${fmtUtc(job.created_at)}`}
+                    </div>
+                    {job.status === 'partial' && (
+                      <div className="fc-muted-sm">Not a complete audit — partial coverage</div>
+                    )}
+                    {job.status === 'engine_unavailable' && (
+                      <div className="fc-muted-sm">Not a clean result — no scan engine ran</div>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <StatusPill status={job.status} />
+                    <button
+                      type="button"
+                      className="fc-btn fc-btn-primary fc-btn-sm"
+                      onClick={() => {
+                        setSelectedJobId(job.id);
+                        setTab('findings');
+                      }}
+                    >
+                      Investigate
+                    </button>
+                    <button
+                      type="button"
+                      className="fc-btn fc-btn-secondary fc-btn-sm"
+                      onClick={() => onInspect(job)}
+                    >
+                      Full inspector
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      {selectedJob && (
+        <section className="panel" aria-labelledby="findings-result-heading">
+          <div className="panel-head">
+            <div>
+              <h2 id="findings-result-heading" className="panel-title">
+                {repoLabel(selectedJob.repo_url)}
+                <StatusPill status={selectedJob.status} />
+              </h2>
+              <p className="fc-muted-sm fc-mono">
+                {selectedJob.repo_branch}
+                {selectedJob.commit_sha ? ` · ${selectedJob.commit_sha.slice(0, 12)}` : ''}
+              </p>
+            </div>
+          </div>
+
+          <div className="fc-filter-tabs" role="tablist" aria-label="Findings workspace views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'findings'}
+              className={`fc-filter-tab ${tab === 'findings' ? 'active' : ''}`}
+              onClick={() => setTab('findings')}
+            >
+              Findings ({rows.length})
             </button>
-          }
-        />
-      ) : (
-        <ul className="fc-repo-list">
-          {jobs.map((job) => (
-            <li key={job.id} className="fc-repo-row">
-              <div>
-                <div style={{ fontWeight: 600 }}>{repoLabel(job.repo_url)}</div>
-                <div className="fc-muted-sm fc-mono">
-                  {job.repo_branch}
-                  {job.commit_sha ? ` · ${job.commit_sha.slice(0, 12)}` : ''}
-                  {` · ${fmtUtc(job.created_at)}`}
-                </div>
-                {job.status === 'partial' && (
-                  <div className="fc-muted-sm">Not a complete audit — partial coverage</div>
-                )}
-                {job.status === 'engine_unavailable' && (
-                  <div className="fc-muted-sm">Not a clean result — no scan engine ran</div>
-                )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'graph'}
+              className={`fc-filter-tab ${tab === 'graph' ? 'active' : ''}`}
+              onClick={() => setTab('graph')}
+            >
+              Attack graph ({reportState.graph?.edges.length ?? 0})
+            </button>
+          </div>
+
+          <div className="fc-findings-pane">
+            {loading || reportState.reportState === 'loading' ? (
+              <div className="state-skeleton" style={{ height: 120 }} aria-busy="true">
+                <div className="skeleton-row" style={{ width: '80%' }} />
+                <div className="skeleton-row" style={{ width: '60%' }} />
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <StatusPill status={job.status} />
-                <button
-                  type="button"
-                  className="fc-btn fc-btn-primary fc-btn-sm"
-                  onClick={() => onInspect(job)}
-                >
-                  Investigate
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
+            ) : loadError ? (
+              <div className="error-box" role="alert">{loadError}</div>
+            ) : tab === 'findings' ? (
+              <FindingsInspector
+                rows={rows}
+                sourceLabel={
+                  reportState.report
+                    ? `Canonical report v${reportState.report.report_schema_version}`
+                    : 'Execution detail rows'
+                }
+                focusKey={focusedNode?.id ?? null}
+                focusLabel={focusedNode?.label ?? null}
+                onClearFocus={() => setFocusedNode(null)}
+              />
+            ) : (
+              <AttackGraphView
+                graph={reportState.graph}
+                state={reportState.graphState}
+                correlations={reportState.report?.correlations ?? []}
+                selectedNodeId={tab === 'graph' ? focusedNode?.id ?? null : null}
+                onNodeClick={handleNodeClick}
+              />
+            )}
+          </div>
+        </section>
       )}
-    </section>
+    </div>
   );
 }

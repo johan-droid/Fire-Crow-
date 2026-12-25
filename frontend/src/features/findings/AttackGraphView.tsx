@@ -1,19 +1,29 @@
-import type { AttackGraph } from '../../api/types';
+import type { AttackGraph, GraphNode } from '../../api/types';
+import { InteractiveAttackGraph } from './InteractiveGraph';
 
 interface AttackGraphViewProps {
   graph: AttackGraph | null;
   state: 'idle' | 'loading' | 'loaded' | 'error';
   correlations?: unknown[];
+  selectedNodeId?: string | null;
+  onNodeClick?: (nodeId: string, node: GraphNode) => void;
 }
 
-export function AttackGraphView({ graph, state, correlations = [] }: AttackGraphViewProps) {
-  if (state === 'loading') {
-    return <div className="state-skeleton" style={{ height: 72 }} aria-label="Loading correlation graph" />;
-  }
-
+/**
+ * Attack / reachability graph: React Flow canvas with dagre auto-layout,
+ * zoom/pan controls, minimap and node-click sync to the findings inspector.
+ * Every node, edge and chain comes from the execution graph API.
+ */
+export function AttackGraphView({
+  graph,
+  state,
+  correlations = [],
+  selectedNodeId,
+  onNodeClick,
+}: AttackGraphViewProps) {
   if (state === 'error') {
     return (
-      <div className="fc-calm-note">
+      <div className="fc-calm-note" data-testid="attack-graph-view">
         Cross-scanner correlation graph is unavailable for this execution.
       </div>
     );
@@ -23,10 +33,11 @@ export function AttackGraphView({ graph, state, correlations = [] }: AttackGraph
   const edges = graph?.edges ?? [];
   const chains = graph?.chains ?? [];
 
-  if (nodes.length === 0 && edges.length === 0 && correlations.length === 0) {
+  if (state !== 'loading' && nodes.length === 0 && edges.length === 0 && correlations.length === 0) {
     return (
-      <div className="fc-calm-note">
-        No cross-scanner correlations or attack-path relationships were reported by the backend for this execution.
+      <div className="fc-calm-note" data-testid="attack-graph-view">
+        No reachable paths detected. The backend reported no correlation graph nodes, edges, or attack chains
+        for this execution.
       </div>
     );
   }
@@ -37,7 +48,7 @@ export function AttackGraphView({ graph, state, correlations = [] }: AttackGraph
   }, {});
 
   return (
-    <div data-testid="attack-graph-view">
+    <div data-testid="attack-graph-view" className="fc-graph-stack">
       <div className="sv-graph-stats">
         <div className="sv-graph-stat">
           <strong>{nodes.length}</strong>nodes
@@ -59,8 +70,22 @@ export function AttackGraphView({ graph, state, correlations = [] }: AttackGraph
         ))}
       </div>
 
+      {state === 'loaded' && nodes.length > 0 && edges.length === 0 ? (
+        <div className="fc-calm-note">
+          No reachable paths detected: {nodes.length} graph node{nodes.length === 1 ? '' : 's'} were reported,
+          but no verified relationships connect them.
+        </div>
+      ) : (
+        <InteractiveAttackGraph
+          graph={graph}
+          state={state}
+          selectedNodeId={selectedNodeId}
+          onNodeClick={onNodeClick}
+        />
+      )}
+
       {chains.length > 0 && (
-        <div className="sv-chain-list" style={{ marginBottom: 12 }}>
+        <div className="sv-chain-list">
           <div className="fc-muted-sm" style={{ fontWeight: 600 }}>Attack chains</div>
           {chains.map((chain) => (
             <div key={chain.id} className="sv-chain-card">
@@ -70,9 +95,7 @@ export function AttackGraphView({ graph, state, correlations = [] }: AttackGraph
               </div>
               <div className="fc-muted-sm fc-mono">kind: {chain.kind}</div>
               {chain.evidence_refs.length > 0 && (
-                <div className="fc-mono fc-muted-sm">
-                  {chain.evidence_refs.join(' · ')}
-                </div>
+                <div className="fc-mono fc-muted-sm">{chain.evidence_refs.join(' · ')}</div>
               )}
             </div>
           ))}
@@ -84,7 +107,7 @@ export function AttackGraphView({ graph, state, correlations = [] }: AttackGraph
           <div className="fc-muted-sm" style={{ fontWeight: 600 }}>
             Verified relationships ({edges.length})
           </div>
-          {edges.slice(0, 50).map((edge, idx) => (
+          {edges.slice(0, 12).map((edge, idx) => (
             <div key={`${edge.from}-${edge.to}-${edge.kind}-${idx}`} className="sv-edge-row">
               <span className="sv-node-pill">{edge.kind.replace(/_/g, ' ')}</span>
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -95,8 +118,8 @@ export function AttackGraphView({ graph, state, correlations = [] }: AttackGraph
               </span>
             </div>
           ))}
-          {edges.length > 50 && (
-            <div className="fc-muted-sm">Showing first 50 of {edges.length} edges. Download JSON for the full graph.</div>
+          {edges.length > 12 && (
+            <div className="fc-muted-sm">Showing first 12 of {edges.length} edges. Download JSON for the full graph.</div>
           )}
         </div>
       )}

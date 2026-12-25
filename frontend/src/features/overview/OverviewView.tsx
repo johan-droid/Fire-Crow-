@@ -1,11 +1,14 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Plus, ShieldAlert, TrendingUp, PieChart } from 'lucide-react';
-import type { JobResponse } from '../../api/types';
+import { api } from '../../api/client';
+import type { FindingResponse, JobResponse } from '../../api/types';
 import { EmptyState, PanelState, StatusPill, repoLabel, type LoadState } from '../../dash';
 import { AuditTable, MetricCard } from '../../dashboard';
-import { AuditTrend } from './Charts';
+import { AuditTrend, SeverityBreakdown } from './Charts';
 
 const ATTENTION_STATUSES = ['failed', 'cancelled', 'partial', 'engine_unavailable'];
+
+type FindingsState = 'idle' | 'loading' | 'ready' | 'error';
 
 interface OverviewViewProps {
   jobs: JobResponse[];
@@ -31,36 +34,74 @@ export function OverviewView({
   const completed = jobs.filter((j) => j.status === 'completed');
   const repoCount = new Set(jobs.map((j) => j.repo_url)).size;
 
-  // Compute aggregate stats from real job data
+  // Average of real 0–10 security scores (one decimal, no rounding to 0–100).
   const avgScore = useMemo(() => {
     const scored = completed.filter((j) => j.security_score != null);
     if (scored.length === 0) return null;
     const sum = scored.reduce((acc, j) => acc + (j.security_score ?? 0), 0);
-    return Math.round(sum / scored.length);
+    return sum / scored.length;
   }, [completed]);
 
+  // Severity & reachability breakdown: fetched from the latest completed audit's
+  // real persisted findings. Never invented.
+  const latestCompleted = useMemo(() => {
+    return [...completed].sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+    )[0] ?? null;
+  }, [completed]);
+
+  const [findings, setFindings] = useState<FindingResponse[]>([]);
+  const [findingsState, setFindingsState] = useState<FindingsState>('idle');
+  const [findingsError, setFindingsError] = useState<string | null>(null);
+  const [findingsAttempt, setFindingsAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!latestCompleted) {
+      setFindings([]);
+      setFindingsState('idle');
+      setFindingsError(null);
+      return;
+    }
+    let cancelled = false;
+    setFindingsState('loading');
+    setFindingsError(null);
+    api.jobFindings(latestCompleted.id)
+      .then((rows) => {
+        if (cancelled) return;
+        setFindings(rows);
+        setFindingsState('ready');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setFindings([]);
+        setFindingsError(err instanceof Error ? err.message : 'Unable to load findings.');
+        setFindingsState('error');
+      });
+    return () => { cancelled = true; };
+  }, [latestCompleted, findingsAttempt]);
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+    <div className="fc-stack">
       {/* KPI Metrics Strip */}
       <div className="fc-metrics-grid">
-        <MetricCard 
-          label="Audits recorded" 
-          value={String(jobs.length)} 
+        <MetricCard
+          label="Audits recorded"
+          value={String(jobs.length)}
           icon={<TrendingUp size={16} />}
         />
-        <MetricCard 
-          label="Completed runs" 
-          value={String(completed.length)} 
+        <MetricCard
+          label="Completed runs"
+          value={String(completed.length)}
           tone={completed.length > 0 ? 'health' : undefined}
         />
-        <MetricCard 
-          label="Needs attention" 
-          value={String(attention.length)} 
+        <MetricCard
+          label="Needs attention"
+          value={String(attention.length)}
           tone={attention.length > 0 ? 'crit' : undefined}
         />
-        <MetricCard 
-          label="Repositories audited" 
-          value={String(repoCount)} 
+        <MetricCard
+          label="Repositories audited"
+          value={String(repoCount)}
         />
       </div>
 
@@ -92,58 +133,64 @@ export function OverviewView({
         <section className="panel" aria-labelledby="charts-title">
           <div className="panel-head">
             <h2 id="charts-title" className="panel-title">
-              <PieChart size={16} style={{ marginRight: 8, opacity: 0.6 }} />
-              Audit Trends
+              <PieChart size={16} aria-hidden="true" />
+              Audit trends
             </h2>
+            {latestCompleted && (
+              <span className="fc-muted-sm">
+                Findings from latest completed audit · {repoLabel(latestCompleted.repo_url)}
+              </span>
+            )}
           </div>
-          
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-            <div>
-              <h3 style={{ fontSize: 13, fontWeight: 600, color: 'var(--dash-text-2)', marginBottom: 8 }}>
-                Score History
-              </h3>
+
+          <div className="fc-chart-grid">
+            <div className="fc-chart-cell">
+              <h3 className="fc-chart-title">Score history</h3>
               <AuditTrend jobs={jobs} />
             </div>
-            <div>
-              <h3 style={{ fontSize: 13, fontWeight: 600, color: 'var(--dash-text-2)', marginBottom: 8 }}>
-                Severity Distribution
-              </h3>
-              <div className="fc-chart-placeholder" style={{ 
-                height: 180, 
-                display: 'flex', 
-                flexDirection: 'column',
-                alignItems: 'center', 
-                justifyContent: 'center',
-                background: 'var(--dash-bg)',
-                borderRadius: 8,
-                border: '1px dashed var(--dash-border)',
-                color: 'var(--dash-text-3)',
-                fontSize: 12,
-                textAlign: 'center',
-                padding: 20,
-              }}>
-                <ShieldAlert size={24} style={{ marginBottom: 8, opacity: 0.4 }} />
-                <p style={{ margin: 0 }}>Run an audit to see severity breakdown</p>
-                <p style={{ margin: '4px 0 0', opacity: 0.6, fontSize: 11 }}>Charts populate from real findings</p>
-              </div>
+            <div className="fc-chart-cell">
+              <h3 className="fc-chart-title">Severity &amp; reachability</h3>
+              {findingsState === 'loading' ? (
+                <div className="fc-chart-empty" aria-busy="true">
+                  <p>Loading findings…</p>
+                </div>
+              ) : findingsState === 'error' ? (
+                <div className="fc-chart-empty">
+                  <p>Unable to load findings</p>
+                  <p className="fc-muted-sm">{findingsError}</p>
+                  <button
+                    type="button"
+                    className="fc-btn fc-btn-secondary fc-btn-sm"
+                    onClick={() => setFindingsAttempt((n) => n + 1)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : !latestCompleted ? (
+                <div className="fc-chart-empty">
+                  <ShieldAlert size={24} aria-hidden="true" />
+                  <p>Run an audit to see severity breakdown</p>
+                  <p className="fc-muted-sm">Charts populate from real findings</p>
+                </div>
+              ) : (
+                <SeverityBreakdown findings={findings} />
+              )}
             </div>
           </div>
-          
+
           {avgScore != null && (
-            <div style={{ 
-              marginTop: 16, 
-              padding: '12px 16px', 
-              background: 'var(--dash-elev)', 
-              borderRadius: 8,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 12,
-            }}>
-              <span style={{ fontSize: 24, fontWeight: 700, color: avgScore >= 80 ? 'var(--dash-health)' : avgScore >= 60 ? 'var(--dash-warn)' : 'var(--dash-crit)' }}>
-                {avgScore}
+            <div className="fc-score-summary">
+              <span
+                className={
+                  avgScore >= 8 ? 'fc-score-value is-health'
+                    : avgScore >= 5 ? 'fc-score-value is-warn'
+                    : 'fc-score-value is-crit'
+                }
+              >
+                {avgScore.toFixed(1)}
               </span>
-              <span style={{ fontSize: 12, color: 'var(--dash-text-2)' }}>
-                Average security score across {completed.length} completed audit{completed.length !== 1 ? 's' : ''}
+              <span className="fc-muted-sm">
+                Average security score (0–10) across {completed.length} completed audit{completed.length !== 1 ? 's' : ''}
               </span>
             </div>
           )}
