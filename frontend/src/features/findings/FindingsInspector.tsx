@@ -1,12 +1,18 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { filterFindings, isSafeExternalUrl, type ExplorerFinding } from '../../api/explorer';
 import { severityClass } from '../../dash';
-import { Dropdown, DropdownOption } from '../../dashboard';
+import { Dropdown, DropdownOption, Pagination, RangeFilter } from '../../dashboard';
+import { paginate } from '../../dashboard/pagination';
 
 const SEVERITIES = ['all', 'critical', 'high', 'medium', 'low', 'info', 'unknown'] as const;
 const SCANNERS = ['all', 'semgrep', 'gitleaks', 'osv', 'cicd'] as const;
 const CONFIDENCES = ['all', 'high', 'medium', 'low'] as const;
+const PAGE_SIZE = 10;
+
+function cvssValueText(minCvss: number): string {
+  return minCvss <= 0 ? 'Any CVSS' : `${minCvss.toFixed(1)}+`;
+}
 
 interface FindingsInspectorProps {
   rows: ExplorerFinding[];
@@ -34,6 +40,8 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
   const [scanner, setScanner] = useState('all');
   const [confidence, setConfidence] = useState('all');
   const [cweFilter, setCweFilter] = useState('');
+  const [minCvss, setMinCvss] = useState(0);
+  const [page, setPage] = useState(1);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
   const baseRows = useMemo(() => {
@@ -42,6 +50,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
     return focused.length > 0 ? focused : rows;
   }, [rows, focusKey, focusLabel]);
   const focusActive = Boolean(focusKey || focusLabel) && baseRows.length < rows.length;
+  const hasCvssData = useMemo(() => rows.some((r) => r.cvss != null), [rows]);
 
   const filtered = useMemo(
     () =>
@@ -49,9 +58,15 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
         scanner,
         confidence,
         cwe: cweFilter,
+        minCvss,
       }),
-    [baseRows, query, severity, scanner, confidence, cweFilter],
+    [baseRows, query, severity, scanner, confidence, cweFilter, minCvss],
   );
+  const pageSlice = useMemo(() => paginate(filtered, page, PAGE_SIZE), [filtered, page]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [query, severity, scanner, confidence, cweFilter, minCvss, focusKey, focusLabel]);
 
   return (
     <div data-testid="findings-inspector">
@@ -130,6 +145,16 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
         />
       </div>
 
+      {rows.length > 0 && hasCvssData && (
+        <RangeFilter
+          id="findings-min-cvss"
+          label="Minimum CVSS"
+          value={minCvss}
+          valueText={cvssValueText(minCvss)}
+          onChange={setMinCvss}
+        />
+      )}
+
       {filtered.length === 0 ? (
         <div className="fc-calm-note">
           {rows.length === 0
@@ -154,7 +179,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
               </tr>
             </thead>
             <tbody>
-              {filtered.map((f) => {
+              {pageSlice.rows.map((f) => {
                 const isExpanded = expandedKey === f.key;
                 const isCritical = f.severity.toLowerCase() === 'critical';
                 const detailId = `finding-detail-${f.key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
@@ -298,6 +323,19 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
             </tbody>
           </table>
         </div>
+      )}
+
+      {filtered.length > 0 && (
+        <Pagination
+          page={pageSlice.page}
+          pageCount={pageSlice.pageCount}
+          totalItems={filtered.length}
+          start={pageSlice.start}
+          end={pageSlice.end}
+          itemName="finding"
+          ariaLabel="Findings pagination"
+          onPageChange={setPage}
+        />
       )}
     </div>
   );

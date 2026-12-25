@@ -270,7 +270,9 @@ export function ConsoleShell({
             </div>
           </header>
 
-          {children}
+          <div className="console-window" key={activeWindow}>
+            {children}
+          </div>
         </div>
       </main>
     </div>

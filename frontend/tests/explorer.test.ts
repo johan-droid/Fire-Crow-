@@ -81,4 +81,15 @@ describe('filterFindings', () => {
     assert.equal(filterFindings(rows, 'cwe-798', 'all').length, 1);
     assert.equal(filterFindings(rows, 'nope', 'all').length, 0);
   });
+
+  it('filters by real minimum CVSS and excludes findings without a score', () => {
+    const scored = fromDetailFindings([
+      { id: 'a', title: 'A', description: 'A', severity: 'critical', cvss_score: 9.1 },
+      { id: 'b', title: 'B', description: 'B', severity: 'medium', cvss_score: 5.4 },
+      { id: 'c', title: 'C', description: 'C', severity: 'low', cvss_score: null },
+    ]);
+    assert.deepEqual(filterFindings(scored, '', 'all', { minCvss: 0 }).map((r) => r.key), ['a', 'b', 'c']);
+    assert.deepEqual(filterFindings(scored, '', 'all', { minCvss: 5.4 }).map((r) => r.key), ['a', 'b']);
+    assert.deepEqual(filterFindings(scored, '', 'all', { minCvss: 8 }).map((r) => r.key), ['a']);
+  });
 });

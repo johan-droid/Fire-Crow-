@@ -34,6 +34,9 @@ export interface FindingFilters {
   confidence?: string;
   cwe?: string;
   file?: string;
+  /** Minimum real CVSS score (0–10). Findings without a score are excluded
+   *  while a threshold is active — an unknown score is never assumed high. */
+  minCvss?: number;
 }
 
 function metaString(meta: Record<string, unknown>, key: string): string | null {
@@ -144,6 +147,8 @@ export function filterFindings(
   const confidenceFilter = (extra?.confidence ?? 'all').trim().toLowerCase();
   const cweFilter = (extra?.cwe ?? '').trim().toLowerCase();
   const fileFilter = (extra?.file ?? '').trim().toLowerCase();
+  const minCvss =
+    typeof extra?.minCvss === 'number' && Number.isFinite(extra.minCvss) ? extra.minCvss : 0;
 
   return rows
     .filter((r) => (sev === 'all' ? true : r.severity.toLowerCase() === sev))
@@ -157,6 +162,7 @@ export function filterFindings(
     )
     .filter((r) => (!cweFilter ? true : (r.cwe ?? '').toLowerCase().includes(cweFilter)))
     .filter((r) => (!fileFilter ? true : (r.file ?? '').toLowerCase().includes(fileFilter)))
+    .filter((r) => (minCvss <= 0 ? true : r.cvss != null && r.cvss >= minCvss))
     .filter(
       (r) =>
         !q ||

@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { JobResponse } from '../api/types';
 import {
   Table as TableIcon,
@@ -21,6 +21,9 @@ import {
   repoLabel,
 } from '../dash';
 import { Dropdown, DropdownOption } from './Dropdown';
+import { Pagination } from './Pagination';
+import { RangeFilter } from './RangeFilter';
+import { paginate } from './pagination';
 import {
   AUDIT_SORTS,
   AUDIT_STATUS_FILTERS,
@@ -31,6 +34,12 @@ import {
   type AuditSort,
   type AuditStatusFilter,
 } from './console';
+
+const PAGE_SIZE = 10;
+
+function scoreValueText(minScore: number): string {
+  return minScore <= 0 ? 'Any score' : `${minScore.toFixed(1)}+`;
+}
 
 export interface AuditTableProps {
   jobs: JobResponse[];
@@ -53,14 +62,24 @@ export function AuditTable({
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<AuditStatusFilter>('all');
   const [sort, setSort] = useState<AuditSort>('newest');
+  const [minScore, setMinScore] = useState(0);
+  const [page, setPage] = useState(1);
 
   // One definition of filter + sort (dashboard/console.ts): the view just
   // renders the result, so the rules cannot drift between surfaces.
   const filteredJobs = useMemo(
-    () => sortAudits(filterAudits(jobs, { query: searchQuery, status: statusFilter }), sort),
-    [jobs, searchQuery, statusFilter, sort],
+    () => sortAudits(filterAudits(jobs, { query: searchQuery, status: statusFilter, minScore }), sort),
+    [jobs, searchQuery, statusFilter, minScore, sort],
   );
+  const pageSlice = useMemo(() => paginate(filteredJobs, page, PAGE_SIZE), [filteredJobs, page]);
   const statusCounts = useMemo(() => auditFilterCounts(jobs), [jobs]);
+  const hasScoreData = useMemo(() => jobs.some((j) => j.security_score != null), [jobs]);
+
+  // Any filter change starts from the first page so the user never lands on
+  // an out-of-range page after tightening the query.
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, statusFilter, minScore, sort, viewMode]);
 
   return (
     <div className={`fc-panel fc-audits-panel ${className}`}>
@@ -98,6 +117,7 @@ export function AuditTable({
                 onClick={() => setViewMode('table')}
                 title="Table view"
                 aria-label="Table view"
+                aria-pressed={viewMode === 'table'}
               >
                 <TableIcon size={14} />
               </button>
@@ -107,6 +127,7 @@ export function AuditTable({
                 onClick={() => setViewMode('list')}
                 title="List view"
                 aria-label="List view"
+                aria-pressed={viewMode === 'list'}
               >
                 <ListIcon size={14} />
               </button>
@@ -166,6 +187,16 @@ export function AuditTable({
         </div>
       )}
 
+      {jobs.length > 0 && hasScoreData && (
+        <RangeFilter
+          id="audit-min-score"
+          label="Minimum security score"
+          value={minScore}
+          valueText={scoreValueText(minScore)}
+          onChange={setMinScore}
+        />
+      )}
+
       {/* Body: Empty State OR Table View OR List View */}
       {filteredJobs.length === 0 ? (
         <div className="fc-empty-state">
@@ -178,7 +209,7 @@ export function AuditTable({
           <p className="fc-empty-desc">
             {jobs.length === 0
               ? 'Submit a repository to run a security audit, then review its findings and report.'
-              : 'Try clearing your search query or choosing another status filter.'}
+              : 'Try clearing your search query, lowering the minimum score, or choosing another status filter.'}
           </p>
 
           {jobs.length === 0 ? (
@@ -196,6 +227,7 @@ export function AuditTable({
               onClick={() => {
                 setSearchQuery('');
                 setStatusFilter('all');
+                setMinScore(0);
               }}
               className="fc-btn-secondary fc-btn-sm"
             >
@@ -218,7 +250,7 @@ export function AuditTable({
               </tr>
             </thead>
             <tbody>
-              {filteredJobs.map((job) => {
+              {pageSlice.rows.map((job) => {
                 const sha = job.commit_sha || job.requested_commit_sha;
                 const isActive = activeJobId === job.id;
                 const failed = job.status === 'failed' || job.status === 'cancelled';
@@ -324,7 +356,7 @@ export function AuditTable({
       ) : (
         /* LIST VIEW */
         <div className="fc-card-list">
-          {filteredJobs.map((job) => {
+          {pageSlice.rows.map((job) => {
             const sha = job.commit_sha || job.requested_commit_sha;
             const isActive = activeJobId === job.id;
             const failed = job.status === 'failed' || job.status === 'cancelled';
@@ -405,6 +437,19 @@ export function AuditTable({
             );
           })}
         </div>
+      )}
+
+      {filteredJobs.length > 0 && (
+        <Pagination
+          page={pageSlice.page}
+          pageCount={pageSlice.pageCount}
+          totalItems={filteredJobs.length}
+          start={pageSlice.start}
+          end={pageSlice.end}
+          itemName="audit"
+          ariaLabel="Audit pagination"
+          onPageChange={setPage}
+        />
       )}
     </div>
   );

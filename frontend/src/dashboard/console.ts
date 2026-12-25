@@ -115,13 +115,22 @@ export function auditFilterCounts(jobs: readonly JobResponse[]): Record<AuditSta
 export interface AuditQuery {
   query?: string;
   status?: AuditStatusFilter;
+  /** Only scored runs at or above this threshold (0–10 scale). Runs with no
+   *  score are excluded whenever a threshold is active: an unscored run can
+   *  never be shown as meeting a minimum. */
+  minScore?: number | null;
 }
 
-/** Repository/branch/commit search plus the status filter. */
-export function filterAudits(jobs: readonly JobResponse[], { query = '', status = 'all' }: AuditQuery): JobResponse[] {
+/** Repository/branch/commit search plus the status and minimum-score filters. */
+export function filterAudits(
+  jobs: readonly JobResponse[],
+  { query = '', status = 'all', minScore }: AuditQuery,
+): JobResponse[] {
   const q = query.trim().toLowerCase();
+  const threshold = typeof minScore === 'number' && Number.isFinite(minScore) ? minScore : 0;
   return jobs.filter((job) => {
     if (!matchesStatus(job, status)) return false;
+    if (threshold > 0 && (job.security_score == null || job.security_score < threshold)) return false;
     if (!q) return true;
     const repo = (job.repo_url || '').toLowerCase();
     const branch = (job.repo_branch || '').toLowerCase();

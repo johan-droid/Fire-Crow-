@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JobResponse } from '../src/api/types.js';
 
@@ -9,10 +9,43 @@ import { readAppCorpus } from './source-corpus.js';
 const cwd = process.cwd();
 const app = readAppCorpus();
 const dashboardCss = readFileSync(join(cwd, 'src', 'dashboard.css'), 'utf8');
+const consoleThemeCss = readFileSync(join(cwd, 'src', 'console-theme.css'), 'utf8');
 const tokensCss = readFileSync(join(cwd, 'src', 'styles', 'tokens.css'), 'utf8');
 const landingCss = readFileSync(join(cwd, 'src', 'landing', 'site', 'landing-site.css'), 'utf8');
 const metricCardSrc = readFileSync(join(cwd, 'src', 'dashboard', 'MetricCard.tsx'), 'utf8');
 const auditTableSrc = readFileSync(join(cwd, 'src', 'dashboard', 'AuditTable.tsx'), 'utf8');
+const rangeFilterSrc = readFileSync(join(cwd, 'src', 'dashboard', 'RangeFilter.tsx'), 'utf8');
+const paginationSrc = readFileSync(join(cwd, 'src', 'dashboard', 'Pagination.tsx'), 'utf8');
+const consoleSrc = readFileSync(join(cwd, 'src', 'dashboard', 'console.ts'), 'utf8');
+const chartsSrc = readFileSync(join(cwd, 'src', 'features', 'overview', 'Charts.tsx'), 'utf8');
+const findingsInspectorSrc = readFileSync(
+  join(cwd, 'src', 'features', 'findings', 'FindingsInspector.tsx'),
+  'utf8',
+);
+const consoleShellSrc = readFileSync(
+  join(cwd, 'src', 'features', 'layout', 'ConsoleShell.tsx'),
+  'utf8',
+);
+const explorerSrc = readFileSync(join(cwd, 'src', 'api', 'explorer.ts'), 'utf8');
+
+function walkSource(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) out.push(...walkSource(full));
+    else if (full.endsWith('.ts') || full.endsWith('.tsx')) out.push(full);
+  }
+  return out;
+}
+
+const dashboardCorpus = [
+  join(cwd, 'src', 'App.tsx'),
+  ...walkSource(join(cwd, 'src', 'dashboard')),
+  ...walkSource(join(cwd, 'src', 'features')),
+  ...walkSource(join(cwd, 'src', 'hooks')),
+]
+  .map((f) => readFileSync(f, 'utf8'))
+  .join('\n');
 
 const job = (over: Partial<JobResponse> & { id: string; status: string }): JobResponse => ({
   user_id: 'u-1',
@@ -240,5 +273,102 @@ describe('Audit table capabilities (unchanged contract)', () => {
     assert.ok(auditTableSrc.includes('No repository audits recorded'), 'Truthful empty message missing');
     assert.ok(!auditTableSrc.includes('Full OWASP Top 10 Audit'), 'Must not invent fake template cards');
     assert.ok(!auditTableSrc.includes('SOC 2 Compliance Scan'), 'Must not invent fake template cards');
+  });
+});
+
+describe('Zero mock data across dashboard surfaces', () => {
+  it('never generates synthetic values or embeds fake/sample datasets', () => {
+    assert.ok(!dashboardCorpus.includes('Math.random'), 'dashboard must not fabricate random data');
+    for (const token of [
+      'mockData',
+      'fakeData',
+      'dummyData',
+      'sampleData',
+      'mockJobs',
+      'sampleJobs',
+      'fakeJobs',
+      'mockFindings',
+      'sampleFindings',
+      'fakeFindings',
+    ]) {
+      assert.ok(!dashboardCorpus.includes(token), `synthetic dataset identifier '${token}' must not exist`);
+    }
+  });
+
+  it('drives every chart from API-backed props and animates only when motion is allowed', () => {
+    assert.ok(chartsSrc.includes('useReducedMotion'), 'charts must honor reduced motion in JS animation');
+    assert.ok(chartsSrc.includes('isAnimationActive={!reducedMotion}'), 'chart animation must be gated');
+    for (const prop of ['jobs', 'findings', 'points', 'rows']) {
+      assert.ok(chartsSrc.includes(prop), `chart input prop '${prop}' missing`);
+    }
+  });
+
+  it('filters and paginates real audit and finding rows', () => {
+    for (const needle of ['minScore', 'minCvss']) {
+      assert.ok(consoleSrc.includes(needle) || explorerSrc.includes(needle), `real filter '${needle}' missing`);
+    }
+    assert.ok(consoleSrc.includes('minScore'), 'audit score filter must live in pure console state');
+    assert.ok(explorerSrc.includes('minCvss'), 'finding CVSS filter must live in pure explorer state');
+
+    assert.ok(auditTableSrc.includes('<RangeFilter'), 'audit score slider missing');
+    assert.ok(auditTableSrc.includes('audit-min-score'), 'audit slider id missing');
+    assert.ok(auditTableSrc.includes('<Pagination'), 'audit page controls missing');
+    assert.ok(auditTableSrc.includes('paginate('), 'audits must slice real rows per page');
+    assert.ok(auditTableSrc.includes('Audit pagination'), 'audit pagination label missing');
+
+    assert.ok(findingsInspectorSrc.includes('<RangeFilter'), 'finding CVSS slider missing');
+    assert.ok(findingsInspectorSrc.includes('findings-min-cvss'), 'finding slider id missing');
+    assert.ok(findingsInspectorSrc.includes('<Pagination'), 'findings page controls missing');
+    assert.ok(findingsInspectorSrc.includes('paginate('), 'findings must slice real rows per page');
+    assert.ok(findingsInspectorSrc.includes('Findings pagination'), 'findings pagination label missing');
+  });
+
+  it('uses native accessible slider and pagination primitives', () => {
+    assert.ok(rangeFilterSrc.includes('type="range"'), 'slider must be a native range input');
+    assert.ok(rangeFilterSrc.includes('<label'), 'slider needs a visible label');
+    assert.ok(rangeFilterSrc.includes('htmlFor={id}'), 'slider label must be programmatically associated');
+    assert.ok(rangeFilterSrc.includes('aria-valuetext={valueText}'), 'slider needs formatted value text');
+    assert.ok(rangeFilterSrc.includes('--control-value'), 'slider must sync its fill value');
+    assert.ok(paginationSrc.includes('aria-live="polite"'), 'page range summary must be announced');
+    assert.ok(paginationSrc.includes("aria-current={item === safePage ? 'page' : undefined}"), 'active page must be exposed');
+    assert.ok(paginationSrc.includes('aria-label={ariaLabel}'), 'pagination nav needs a label');
+  });
+});
+
+describe('Fluid motion, curved surfaces, and page controls styling', () => {
+  it('curves the design tokens and adds fluid easing', () => {
+    assert.ok(tokensCss.includes('--dash-radius: 12px'), 'dashboard surfaces must be curved');
+    assert.ok(tokensCss.includes('--dash-radius-panel:'), 'panel radius token missing');
+    assert.ok(tokensCss.includes('--ease-fluid:'), 'fluid easing token missing');
+    assert.ok(tokensCss.includes('--duration-fluid:'), 'fluid duration token missing');
+  });
+
+  it('styles the native slider, focus ring, and page controls', () => {
+    assert.ok(consoleThemeCss.includes('.fc-range-input'), 'range input styling missing');
+    assert.ok(consoleThemeCss.includes('::-webkit-slider-thumb'), 'WebKit slider thumb missing');
+    assert.ok(consoleThemeCss.includes('::-moz-range-thumb'), 'Firefox slider thumb missing');
+    assert.ok(consoleThemeCss.includes('::-moz-range-progress'), 'Firefox slider fill missing');
+    assert.ok(consoleThemeCss.includes('--control-value'), 'WebKit active-track sync missing');
+    assert.ok(consoleThemeCss.includes('.fc-range-input:focus-visible'), 'slider focus ring missing');
+    assert.ok(consoleThemeCss.includes('.fc-pagination'), 'pagination shell styling missing');
+    assert.ok(consoleThemeCss.includes('.fc-page-btn'), 'page button styling missing');
+    assert.ok(consoleThemeCss.includes("aria-current='page'"), 'active page styling missing');
+  });
+
+  it('animates window changes and slider thumbs only when motion is allowed', () => {
+    assert.ok(consoleShellSrc.includes('className="console-window"'), 'window transition wrapper missing');
+    assert.ok(consoleShellSrc.includes('key={activeWindow}'), 'window wrapper must re-key per window');
+    assert.ok(
+      consoleThemeCss.includes('@media (prefers-reduced-motion: no-preference)'),
+      'motion must be opt-in under no-preference',
+    );
+    assert.ok(
+      consoleThemeCss.includes('@media (prefers-reduced-motion: reduce)'),
+      'reduced-motion overrides missing',
+    );
+    assert.ok(
+      !consoleThemeCss.includes('animation-duration: 0.01ms'),
+      'reduced motion must not be a global 0.01ms duration override',
+    );
   });
 });

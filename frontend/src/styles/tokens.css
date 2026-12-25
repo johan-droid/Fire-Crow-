@@ -101,13 +101,14 @@
   --console-display: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
 
   /* ─── Geometry & Layout ─────────────────────────────────────── */
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
   --radius-pill: 9999px;
-  --dash-radius: 6px;
+  --dash-radius: 12px;
+  --dash-radius-panel: 18px;
   --console-rail: 232px;
 
   /* ─── Spacing Scale (4px base) ──────────────────────────────── */
@@ -137,9 +138,11 @@
 
   /* ─── Motion ────────────────────────────────────────────────── */
   --ease-standard: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
   --duration-fast: 0.14s;
   --duration-normal: 0.2s;
   --duration-slow: 0.28s;
+  --duration-fluid: 0.42s;
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;

@@ -117,6 +117,31 @@ describe('filterAudits', () => {
     assert.equal(filterAudits(rows, {}).length, 3);
     assert.equal(filterAudits(rows, { query: '   ' }).length, 3);
   });
+
+  it('filters by a real minimum security score and excludes unscored runs', () => {
+    const scored = [
+      job({ id: 'high', status: 'completed', security_score: 9 }),
+      job({ id: 'mid', status: 'completed', security_score: 6.5 }),
+      job({ id: 'low', status: 'completed', security_score: 3 }),
+      job({ id: 'none', status: 'partial', security_score: null }),
+    ];
+    assert.deepEqual(filterAudits(scored, { minScore: 0 }).map((j) => j.id), ['high', 'mid', 'low', 'none']);
+    assert.deepEqual(filterAudits(scored, { minScore: 6.5 }).map((j) => j.id), ['high', 'mid']);
+    assert.deepEqual(filterAudits(scored, { minScore: 9 }).map((j) => j.id), ['high']);
+    assert.deepEqual(filterAudits(scored, { minScore: 10 }).map((j) => j.id), []);
+  });
+
+  it('combines minimum score with query and status', () => {
+    const rowsWithScores = [
+      job({ id: 'a', status: 'completed', repo_url: 'https://github.com/acme/core-api', security_score: 8 }),
+      job({ id: 'b', status: 'completed', repo_url: 'https://github.com/acme/core-api', security_score: 4 }),
+      job({ id: 'c', status: 'failed', repo_url: 'https://github.com/acme/core-api', security_score: 9 }),
+    ];
+    assert.deepEqual(
+      filterAudits(rowsWithScores, { query: 'acme', status: 'completed', minScore: 5 }).map((j) => j.id),
+      ['a'],
+    );
+  });
 });
 
 describe('auditFilterCounts', () => {

@@ -19,6 +19,7 @@ import {
   Cell,
 } from 'recharts';
 import type { JobResponse, FindingResponse, ScannerProgress } from '../../api/types';
+import { useReducedMotion } from '../../hooks/useReducedMotion';
 
 const TOKENS = {
   critical: 'var(--sev-critical)',
@@ -75,6 +76,9 @@ export interface FindingsTimePoint {
  * fewer than 2 audits have persisted findings.
  */
 export function FindingsOverTimeChart({ points }: { points: FindingsTimePoint[] }) {
+  const reducedMotion = useReducedMotion();
+  const motion = { isAnimationActive: !reducedMotion, animationDuration: 650, animationEasing: 'ease-out' as const };
+
   if (points.length < 2) {
     return (
       <div className="fc-chart-empty" role="status">
@@ -107,11 +111,11 @@ export function FindingsOverTimeChart({ points }: { points: FindingsTimePoint[] 
             allowDecimals={false}
             width={34}
           />
-          <Tooltip content={<ChartTooltip />} />
-          <Line type="monotone" dataKey="critical" stroke={TOKENS.critical} strokeWidth={2} dot={{ r: 2.5 }} name="Critical" />
-          <Line type="monotone" dataKey="high" stroke={TOKENS.high} strokeWidth={1.75} dot={{ r: 2 }} name="High" />
-          <Line type="monotone" dataKey="medium" stroke={TOKENS.medium} strokeWidth={1.5} dot={{ r: 2 }} name="Medium" />
-          <Line type="monotone" dataKey="low" stroke={TOKENS.low} strokeWidth={1.5} dot={{ r: 2 }} name="Low" />
+          <Tooltip content={<ChartTooltip />} isAnimationActive={!reducedMotion} />
+          <Line type="monotone" dataKey="critical" stroke={TOKENS.critical} strokeWidth={2} dot={{ r: 2.5 }} name="Critical" {...motion} />
+          <Line type="monotone" dataKey="high" stroke={TOKENS.high} strokeWidth={1.75} dot={{ r: 2 }} name="High" {...motion} />
+          <Line type="monotone" dataKey="medium" stroke={TOKENS.medium} strokeWidth={1.5} dot={{ r: 2 }} name="Medium" {...motion} />
+          <Line type="monotone" dataKey="low" stroke={TOKENS.low} strokeWidth={1.5} dot={{ r: 2 }} name="Low" {...motion} />
         </LineChart>
       </ResponsiveContainer>
       <div className="fc-chart-legend">
@@ -130,6 +134,9 @@ export function FindingsOverTimeChart({ points }: { points: FindingsTimePoint[] 
  * Never treats skipped or unavailable runs as completed.
  */
 export function ScannerExecutionChart({ rows }: { rows: ScannerProgress[] }) {
+  const reducedMotion = useReducedMotion();
+  const motion = { isAnimationActive: !reducedMotion, animationDuration: 650, animationEasing: 'ease-out' as const };
+
   if (rows.length === 0) {
     return (
       <div className="fc-chart-empty" role="status">
@@ -202,11 +209,11 @@ export function ScannerExecutionChart({ rows }: { rows: ScannerProgress[] }) {
             tickLine={false}
             width={82}
           />
-          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'rgba(148, 163, 184, 0.06)' }} />
-          <Bar dataKey="completed" stackId="s" fill={TOKENS.completed} name="Completed" />
-          <Bar dataKey="failed" stackId="s" fill={TOKENS.failed} name="Failed" />
-          <Bar dataKey="unavailable" stackId="s" fill={TOKENS.unavailable} name="Unavailable" />
-          <Bar dataKey="skipped" stackId="s" fill={TOKENS.skipped} radius={[0, 3, 3, 0]} name="Skipped" />
+          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'rgba(148, 163, 184, 0.06)' }} isAnimationActive={!reducedMotion} />
+          <Bar dataKey="completed" stackId="s" fill={TOKENS.completed} name="Completed" {...motion} />
+          <Bar dataKey="failed" stackId="s" fill={TOKENS.failed} name="Failed" {...motion} />
+          <Bar dataKey="unavailable" stackId="s" fill={TOKENS.unavailable} name="Unavailable" {...motion} />
+          <Bar dataKey="skipped" stackId="s" fill={TOKENS.skipped} radius={[0, 4, 4, 0]} name="Skipped" {...motion} />
         </BarChart>
       </ResponsiveContainer>
       <div className="fc-chart-legend">
@@ -224,6 +231,9 @@ interface SeverityBreakdownProps {
 }
 
 export function SeverityBreakdown({ findings }: SeverityBreakdownProps) {
+  const reducedMotion = useReducedMotion();
+  const motion = { isAnimationActive: !reducedMotion, animationDuration: 650, animationEasing: 'ease-out' as const };
+
   if (findings.length === 0) {
     return (
       <div className="fc-chart-empty" role="status">
@@ -274,9 +284,9 @@ export function SeverityBreakdown({ findings }: SeverityBreakdownProps) {
             axisLine={false}
             tickLine={false}
           />
-          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'rgba(148, 163, 184, 0.06)' }} />
-          <Bar dataKey="reachable" stackId="a" fill={TOKENS.reachable} radius={[0, 2, 2, 0]} name="Reachable" />
-          <Bar dataKey="unreachable" stackId="a" fill={TOKENS.unreachable} radius={[0, 2, 2, 0]} name="Unreachable / unknown" />
+          <Tooltip content={<ChartTooltip />} cursor={{ fill: 'rgba(148, 163, 184, 0.06)' }} isAnimationActive={!reducedMotion} />
+          <Bar dataKey="reachable" stackId="a" fill={TOKENS.reachable} radius={[0, 4, 4, 0]} name="Reachable" {...motion} />
+          <Bar dataKey="unreachable" stackId="a" fill={TOKENS.unreachable} radius={[0, 4, 4, 0]} name="Unreachable / unknown" {...motion} />
         </BarChart>
       </ResponsiveContainer>
       <div className="fc-chart-legend">
@@ -292,6 +302,8 @@ interface AuditTrendProps {
 }
 
 export function AuditTrend({ jobs }: AuditTrendProps) {
+  const reducedMotion = useReducedMotion();
+  const motion = { isAnimationActive: !reducedMotion, animationDuration: 650, animationEasing: 'ease-out' as const };
   const completed = jobs.filter((j) => j.status === 'completed' && j.security_score != null);
 
   if (completed.length < 2) {
@@ -337,7 +349,7 @@ export function AuditTrend({ jobs }: AuditTrendProps) {
             tickLine={false}
             width={32}
           />
-          <Tooltip content={<ChartTooltip />} />
+          <Tooltip content={<ChartTooltip />} isAnimationActive={!reducedMotion} />
           <Area
             type="monotone"
             dataKey="score"
@@ -345,6 +357,7 @@ export function AuditTrend({ jobs }: AuditTrendProps) {
             strokeWidth={2}
             fill="url(#scoreGradient)"
             name="Score"
+            {...motion}
           />
         </AreaChart>
       </ResponsiveContainer>
@@ -357,6 +370,9 @@ interface SeverityDonutProps {
 }
 
 export function SeverityDonut({ findings }: SeverityDonutProps) {
+  const reducedMotion = useReducedMotion();
+  const motion = { isAnimationActive: !reducedMotion, animationDuration: 650, animationEasing: 'ease-out' as const };
+
   if (findings.length === 0) {
     return (
       <div className="fc-chart-empty" role="status">
@@ -406,12 +422,13 @@ export function SeverityDonut({ findings }: SeverityDonutProps) {
             paddingAngle={2}
             dataKey="value"
             stroke="none"
+            {...motion}
           >
             {data.map((entry) => (
               <Cell key={entry.name} fill={entry.color} />
             ))}
           </Pie>
-          <Tooltip content={<ChartTooltip />} />
+          <Tooltip content={<ChartTooltip />} isAnimationActive={!reducedMotion} />
         </PieChart>
       </ResponsiveContainer>
       <div className="fc-chart-legend" style={{ justifyContent: 'center' }}>
