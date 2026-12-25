@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { parseSsePayload, SSE_MAX_RECONNECTS, sseReconnectDelay } from '../api/sse';
-import type { JobResponse, PhaseLedgerEntry } from '../api/types';
+import type {
+  AuditProgress,
+  JobResponse,
+  PhaseLedgerEntry,
+  ScannerProgress,
+} from '../api/types';
 
 export interface AuditStreamState {
   job: JobResponse | null;
   phases: PhaseLedgerEntry[];
+  scanners: ScannerProgress[];
+  progress: AuditProgress | null;
   transport: 'sse' | 'polling' | 'idle';
   streamError: string | null;
 }
@@ -18,9 +25,22 @@ const TERMINAL_STATUSES = new Set([
   'engine_unavailable',
 ]);
 
+// Persisted scanner lifecycle events delivered under their own SSE names.
+const SCANNER_EVENTS = [
+  'scanner_queued',
+  'scanner_started',
+  'scanner_stage_changed',
+  'scanner_progress_changed',
+  'scanner_completed',
+  'scanner_failed',
+  'scanner_unavailable',
+  'scanner_cancelled',
+] as const;
+
 /**
- * Live SSE stream for an active audit job with bounded exponential backoff
- * reconnection and automatic polling fallback.
+ * Live SSE stream for an audit job with bounded exponential backoff
+ * reconnection, state rehydration on reconnect, and polling fallback.
+ * Scanner state always comes from the backend — never generated here.
  */
 export function useAuditStream(
   jobId: string | null,
@@ -29,6 +49,8 @@ export function useAuditStream(
 ): AuditStreamState {
   const [job, setJob] = useState<JobResponse | null>(null);
   const [phases, setPhases] = useState<PhaseLedgerEntry[]>([]);
+  const [scanners, setScanners] = useState<ScannerProgress[]>([]);
+  const [progress, setProgress] = useState<AuditProgress | null>(null);
   const [transport, setTransport] = useState<'sse' | 'polling' | 'idle'>('idle');
   const [streamError, setStreamError] = useState<string | null>(null);
   const onTerminalRef = useRef(onTerminal);
@@ -45,6 +67,7 @@ export function useAuditStream(
     let retryTimer: number | null = null;
     let pollTimer: number | null = null;
     let attempts = 0;
+    let terminalNotified = false;
 
     const cleanupTimers = () => {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
@@ -53,22 +76,33 @@ export function useAuditStream(
       pollTimer = null;
     };
 
+    const applyProgress = (next: AuditProgress | null | undefined) => {
+      if (!next) return;
+      setProgress(next);
+      if (Array.isArray(next.scanners)) setScanners(next.scanners);
+    };
+
     const startPolling = () => {
       if (disposed) return;
       setTransport('polling');
       const tick = async () => {
         if (disposed) return;
         try {
-          const [detail, phaseRows] = await Promise.all([
+          const [detail, phaseRows, progressRow] = await Promise.all([
             api.jobDetail(jobId),
-            api.jobPhases(jobId),
+            api.jobPhases(jobId).catch(() => [] as PhaseLedgerEntry[]),
+            api.jobProgress(jobId).catch(() => null),
           ]);
           if (disposed) return;
           setJob(detail.job);
           setPhases(phaseRows);
+          if (progressRow) applyProgress(progressRow);
           setStreamError(null);
           if (TERMINAL_STATUSES.has(detail.job.status)) {
-            onTerminalRef.current?.(detail.job);
+            if (!terminalNotified) {
+              terminalNotified = true;
+              onTerminalRef.current?.(detail.job);
+            }
             return;
           }
         } catch (err) {
@@ -99,15 +133,24 @@ export function useAuditStream(
         setStreamError(null);
         if (parsed.job) setJob(parsed.job);
         if (parsed.phases) setPhases(parsed.phases);
+        if (parsed.scanners) setScanners(parsed.scanners);
+        if (parsed.progress) applyProgress(parsed.progress);
         if (isDone || (parsed.job && TERMINAL_STATUSES.has(parsed.job.status))) {
           source?.close();
           source = null;
-          if (parsed.job) onTerminalRef.current?.(parsed.job);
+          if (parsed.job && !terminalNotified) {
+            terminalNotified = true;
+            onTerminalRef.current?.(parsed.job);
+          }
         }
       };
 
       source.addEventListener('update', (e) => handleFrame(e as MessageEvent, false));
+      for (const name of SCANNER_EVENTS) {
+        source.addEventListener(name, (e) => handleFrame(e as MessageEvent, false));
+      }
       source.addEventListener('done', (e) => handleFrame(e as MessageEvent, true));
+      source.addEventListener('audit_completed', (e) => handleFrame(e as MessageEvent, true));
       source.addEventListener('error', (e) => {
         const msg = e as MessageEvent;
         if (typeof msg.data === 'string' && msg.data) {
@@ -135,5 +178,5 @@ export function useAuditStream(
     };
   }, [jobId, enabled]);
 
-  return { job, phases, transport, streamError };
+  return { job, phases, scanners, progress, transport, streamError };
 }

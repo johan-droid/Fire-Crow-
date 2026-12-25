@@ -234,11 +234,122 @@ export interface ReportFinding {
   scanner_metadata?: Record<string, unknown> | null;
 }
 
-// Live SSE job payload: {job, phases} on update/done; {error} on error.
+export type ScannerExecutionStatus =
+  | 'pending'
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'timed_out'
+  | 'cancelled'
+  | 'unavailable'
+  | 'skipped'
+  | (string & {});
+
+export type ScannerProgressStage =
+  | 'queued'
+  | 'preparing_repository'
+  | 'checking_availability'
+  | 'discovering_files'
+  | 'executing_scanner'
+  | 'parsing_results'
+  | 'validating_findings'
+  | 'persisting_results'
+  | 'completed'
+  | (string & {});
+
+/** Durable per-scanner execution progress from the backend (never fabricated). */
+export interface ScannerProgress {
+  scanner_execution_id: string;
+  scanner_name: string;
+  scanner_version: string;
+  execution_mode: string;
+  status: ScannerExecutionStatus;
+  progress_stage: ScannerProgressStage;
+  started_at: string | null;
+  completed_at: string | null;
+  duration_ms: number | null;
+  finding_count: number | null;
+  coverage_status: string;
+  error_code: string | null;
+  error_message: string | null;
+  indeterminate: boolean;
+  progress_percent: number | null;
+  execution_metadata?: Record<string, unknown> | null;
+}
+
+export interface ScannerCoverage {
+  applicable: number;
+  completed: number;
+  failed: number;
+  unavailable: number;
+  skipped: number;
+  running: number;
+  queued: number;
+  partial: boolean;
+}
+
+export interface AuditProgress {
+  job_id: string;
+  audit_execution_id: string | null;
+  attempt_number: number | null;
+  audit_status: string;
+  terminal: boolean;
+  progress_percent: number;
+  indeterminate: boolean;
+  scanners: ScannerProgress[];
+  coverage: ScannerCoverage;
+  computed_at: string;
+}
+
+// Live SSE job payload: {job, phases, scanners, progress} on update, scanner_*
+// and done/audit_completed events; {error} on error.
 export interface SseJobPayload {
   job?: JobResponse;
   phases?: PhaseLedgerEntry[];
+  scanners?: ScannerProgress[];
+  progress?: AuditProgress | null;
+  event?: string;
   error?: string;
+}
+
+export interface GithubInstallation {
+  installation_id: number;
+  account_id: number;
+  account_login: string;
+  account_type: string;
+  suspended: boolean;
+  created_at: string;
+  updated_at: string;
+  authorized_repository_count: number;
+  last_verified_at: string | null;
+}
+
+export interface GithubInstallationsResponse {
+  status: string;
+  app_configured: boolean;
+  app_slug: string;
+  install_path: string;
+  installations: GithubInstallation[];
+}
+
+export interface GithubAuthorizedRepository {
+  repository_id: number;
+  owner: string;
+  name: string;
+  full_name: string;
+  visibility: string;
+  default_branch: string;
+  html_url: string;
+  installation_id: number;
+  authorized: boolean;
+}
+
+export interface GithubAuthorizedReposResponse {
+  status: string;
+  installations: number;
+  count: number;
+  repositories: GithubAuthorizedRepository[];
 }
 
 // Minimal structural view of CanonicalAuditReport (report.rs). The viewer must

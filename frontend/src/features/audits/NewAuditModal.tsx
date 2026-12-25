@@ -136,7 +136,7 @@ export function NewAuditModal({
 
             {repos.length > 0 && (
               <div className="form-group">
-                <label className="form-label" htmlFor="repo-picker">Connected repository (optional)</label>
+                <label className="form-label" htmlFor="repo-picker">Authorized repository (optional)</label>
                 <select
                   id="repo-picker"
                   className="form-input"
@@ -149,7 +149,7 @@ export function NewAuditModal({
                     }
                   }}
                 >
-                  <option value="">Choose a connected repository…</option>
+                  <option value="">Choose an authorized repository…</option>
                   {repos.map((r) => {
                     const url = r.clone_url ?? r.html_url ?? '';
                     return (
