@@ -236,7 +236,7 @@ export default function LoginPage({
               {mfaToken
                 ? 'Enter the 6-digit code from your authenticator app, or one of your recovery codes.'
                 : mode === 'signin'
-                  ? 'Run deterministic audits and read reports you can verify.'
+                  ? 'Run repository audits and read reports you can verify.'
                   : 'Pick a username and a password of at least 10 characters.'}
             </p>
 
@@ -413,11 +413,12 @@ export default function LoginPage({
 
         <aside className="lg-panel" aria-label="What happens after you sign in">
           <div className="lg-panel-inner">
+            <p className="lg-panel-kicker">Why Fire Crow</p>
             <h2>Every audit ends in a record, not a guess.</h2>
             <ul className="lg-points">
               <li>
                 <strong>Your code is deleted after the run.</strong>
-                <span>Scanners get a read-only copy in a throwaway container with no network access.</span>
+                <span>Scanners get a read-only copy in a disposable sandbox. Network access is blocked or filtered per scanner.</span>
               </li>
               <li>
                 <strong>The score comes from findings only.</strong>
@@ -425,14 +426,9 @@ export default function LoginPage({
               </li>
               <li>
                 <strong>A failed scan says so.</strong>
-                <span>If a scanner times out, the report is marked partial instead of clean.</span>
+                <span>If a scanner times out or is unavailable, the report is marked partial instead of clean.</span>
               </li>
             </ul>
-            <div className="lg-sample" aria-hidden="true">
-              <span className="lg-sample-sev">high</span>
-              <span className="lg-sample-text">Known prototype pollution in dependency</span>
-              <span className="lg-sample-file">package.json:28</span>
-            </div>
           </div>
         </aside>
       </main>

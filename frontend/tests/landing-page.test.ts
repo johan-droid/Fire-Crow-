@@ -1,21 +1,22 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-// The mounted landing page (LandingPage.tsx + landingData.ts + landing-site.css)
-// is the real public surface. These assertions pin the honesty and navigation
-// contract the free-tier deployment depends on: no claim the product cannot
-// back, no form that fakes a submission, no dead nav link.
+// The mounted landing page (LandingPage.tsx + landing-site.css) is the real
+// public surface. These assertions pin the honesty and navigation contract the
+// free-tier deployment depends on: no mock audit data, no claim the product
+// cannot back, no form that fakes a submission, and no dead nav link.
 const cwd = process.cwd();
 const page = readFileSync(join(cwd, 'src', 'LandingPage.tsx'), 'utf8');
-const data = readFileSync(join(cwd, 'src', 'landing', 'data', 'landingData.ts'), 'utf8');
 const css = readFileSync(join(cwd, 'src', 'landing', 'site', 'landing-site.css'), 'utf8');
+const loginPage = readFileSync(join(cwd, 'src', 'LoginPage.tsx'), 'utf8');
+const loginCss = readFileSync(join(cwd, 'src', 'login-site.css'), 'utf8');
 
 describe('landing navigation covers every section', () => {
   it('every NAV href has a matching section id', () => {
     const hrefs = [...page.matchAll(/href: '(#[a-z]+)'/g)].map((m) => m[1]);
-    assert.ok(hrefs.length >= 6, `expected the full nav, got ${hrefs.join(', ')}`);
+    assert.ok(hrefs.length >= 2, `expected the primary nav, got ${hrefs.join(', ')}`);
     for (const href of hrefs) {
       const id = href.slice(1);
       assert.ok(
@@ -46,9 +47,31 @@ describe('free-tier preview disclosure', () => {
   });
 });
 
-describe('audit sample is labelled as a sample', () => {
-  it('keeps the fine print that the ledger is illustrative', () => {
-    assert.match(page, /The audit shown is a sample/i);
+describe('no sample or mock audit data is shown', () => {
+  it('removes the mock ledger and its hardcoded findings', () => {
+    assert.ok(
+      !existsSync(join(cwd, 'src', 'landing', 'site', 'Ledger.tsx')),
+      'mock ledger component must not remain',
+    );
+    assert.ok(
+      !existsSync(join(cwd, 'src', 'landing', 'data', 'landingData.ts')),
+      'sample findings data must not remain',
+    );
+    for (const banned of [
+      /acme\/payments-api/i,
+      /SAMPLE_FINDINGS/,
+      /Replay sample/i,
+      /The audit shown is a sample/i,
+      /HeroCanvas3D/,
+    ]) {
+      assert.doesNotMatch(page, banned);
+      assert.doesNotMatch(css, banned);
+    }
+  });
+
+  it('keeps the login security panel free of fake findings', () => {
+    assert.doesNotMatch(loginPage, /lg-sample|prototype pollution|package\.json:28/i);
+    assert.doesNotMatch(loginCss, /lg-sample/);
   });
 });
 
@@ -65,20 +88,42 @@ describe('access request never fakes a submission', () => {
 });
 
 describe('capability claims match the implementation', () => {
+  it('names all four real scanner agents', () => {
+    for (const scanner of ['Gitleaks', 'Semgrep', 'OSV-Scanner', 'CI/CD']) {
+      assert.ok(page.includes(scanner), `missing real scanner '${scanner}'`);
+    }
+  });
+
   it('does not advertise PDF or SOC2 / ISO-27001 alignment', () => {
-    // Report formats are Markdown | JSON | HTML only (routes_audit.rs); no
-    // control-framework mapping exists anywhere in the backend.
-    for (const banned of [/PDF/i, /SOC\s*2/i, /ISO[\s-]?27001/i]) {
-      assert.doesNotMatch(data, banned, `capability copy must not claim ${banned}`);
+    // Report formats are SARIF | JSON | Markdown | HTML; no control-framework
+    // mapping exists anywhere in the backend.
+    for (const src of [page, loginPage, css, loginCss]) {
+      for (const banned of [/PDF/i, /SOC\s*2/i, /ISO[\s-]?27001/i]) {
+        assert.doesNotMatch(src, banned, `copy must not claim ${banned}`);
+      }
     }
   });
 
   it('describes network isolation accurately (not "airgapped", not "zero egress")', () => {
-    // Source scanners run --network=none; OSV reaches the internet only
-    // through the filtering proxy. "Airgapped" overstates that.
-    for (const src of [data, page]) {
+    // Source scanners run with network blocked; OSV reaches the OSV feed only
+    // through a filtering proxy. "Airgapped" overstates that.
+    for (const src of [page, loginPage, css, loginCss]) {
       assert.doesNotMatch(src, /airgapped/i);
       assert.doesNotMatch(src, /zero network egress/i);
     }
+  });
+});
+
+describe('landing surface quality', () => {
+  it('keeps a skip link, visible focus, glass treatment, and reduced-motion support', () => {
+    assert.match(page, /className="lp-skip"/);
+    assert.match(css, /:focus-visible/);
+    assert.match(css, /backdrop-filter:/);
+    assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  });
+
+  it('keeps login glass treatment and reduced-motion support', () => {
+    assert.match(loginCss, /backdrop-filter:/);
+    assert.match(loginCss, /@media \(prefers-reduced-motion: reduce\)/);
   });
 });

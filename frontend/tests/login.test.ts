@@ -70,6 +70,14 @@ describe('App.tsx integration with credentials & session routing', () => {
   });
 });
 
+describe('no mock values on the login surface', () => {
+  it('does not render a sample finding or fake audit data', () => {
+    assert.ok(!loginPage.includes('lg-sample'), 'sample finding markup must not remain');
+    assert.doesNotMatch(loginPage, /prototype pollution|package\.json:28/i);
+    assert.ok(!loginCss.includes('lg-sample'), 'sample finding styles must not remain');
+  });
+});
+
 describe('login-site.css responsive styling & scoping', () => {
   it('scopes all styles under lg- classes', () => {
     assert.ok(loginCss.includes('.lg-grid'), '.lg-grid missing');
