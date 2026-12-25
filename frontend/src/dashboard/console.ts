@@ -34,7 +34,7 @@ export function isIncomplete(status: string): boolean {
 
 /** Newest first, without mutating the input. */
 export function sortByCreatedDesc(jobs: readonly JobResponse[]): JobResponse[] {
-  return [...jobs].sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+  return jobs.toSorted((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
 }
 
 /** Not-clean runs plus in-flight ones, newest first, optionally capped. */
@@ -65,10 +65,9 @@ export function sortLabel(sort: AuditSort): string {
 export function sortAudits(jobs: readonly JobResponse[], sort: AuditSort): JobResponse[] {
   const asc = (a: JobResponse, b: JobResponse) =>
     a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0;
-  const copy = [...jobs];
-  if (sort === 'oldest') return copy.sort(asc);
+  if (sort === 'oldest') return jobs.toSorted(asc);
   if (sort === 'score') {
-    return copy.sort((a, b) => {
+    return jobs.toSorted((a, b) => {
       const sa = a.security_score;
       const sb = b.security_score;
       if (sa == null && sb == null) return asc(b, a);
@@ -77,7 +76,7 @@ export function sortAudits(jobs: readonly JobResponse[], sort: AuditSort): JobRe
       return sa - sb || asc(b, a);
     });
   }
-  return copy.sort((a, b) => asc(b, a));
+  return jobs.toSorted((a, b) => asc(b, a));
 }
 
 export type AuditStatusFilter = 'all' | 'completed' | 'running' | 'needs_attention';

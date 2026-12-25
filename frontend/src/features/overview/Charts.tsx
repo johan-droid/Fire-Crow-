@@ -315,8 +315,8 @@ export function AuditTrend({ jobs }: AuditTrendProps) {
     );
   }
 
-  const sorted = [...completed]
-    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
+  const sorted = completed
+    .toSorted((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
     .slice(-20);
 
   const data = sorted.map((j) => ({

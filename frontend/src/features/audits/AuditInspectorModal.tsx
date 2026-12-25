@@ -94,11 +94,13 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
       setInitialProgress(null);
       setInitialScanners([]);
       setSelectedExecId(null);
+      setModalError(null);
       return;
     }
 
     let cancelled = false;
     setLoading(true);
+    setModalError(null);
     setInitialProgress(null);
     setInitialScanners([]);
     setTab(job.status === 'queued' || job.status === 'running' ? 'scanners' : 'findings');

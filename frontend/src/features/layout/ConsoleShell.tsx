@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useState } from 'react';
+import { type ReactNode, lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   FolderGit2,
@@ -17,7 +17,9 @@ import { Dropdown, DropdownItem } from '../../dashboard';
 import { BackendStatusIndicator } from '../../api/BackendStatusIndicator';
 import type { UserProfile } from '../../hooks/useSession';
 import { useOnboardingTour } from '../../hooks/useOnboardingTour';
-import { ProductTour } from '../onboarding/ProductTour';
+
+// driver.js is only fetched when a visitor actually starts the tour.
+const ProductTour = lazy(() => import('../onboarding/ProductTour').then((m) => ({ default: m.ProductTour })));
 
 export type ConsoleWindow = 'overview' | 'repositories' | 'audits' | 'findings' | 'settings';
 
@@ -107,15 +109,19 @@ export function ConsoleShell({
 
   return (
     <div className="shell">
-      <ProductTour
-        isRunning={isRunning}
-        steps={steps}
-        onComplete={handleCompleteTour}
-        onDismiss={handleEndTour}
-      />
+      {isRunning && (
+        <Suspense fallback={null}>
+          <ProductTour
+            isRunning={isRunning}
+            steps={steps}
+            onComplete={handleCompleteTour}
+            onDismiss={handleEndTour}
+          />
+        </Suspense>
+      )}
 
       {/* Mobile header bar */}
-      <div className="mobile-topbar">
+      <header className="mobile-topbar">
         <div className="mobile-topbar-brand">
           <button
             type="button"
@@ -140,7 +146,7 @@ export function ConsoleShell({
             <span>Scan</span>
           </button>
         </div>
-      </div>
+      </header>
 
       {drawerOpen && (
         <button

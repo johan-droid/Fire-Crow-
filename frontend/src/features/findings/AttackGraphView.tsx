@@ -1,5 +1,10 @@
+import { lazy, Suspense } from 'react';
 import type { AttackGraph, GraphNode } from '../../api/types';
-import { InteractiveAttackGraph } from './InteractiveGraph';
+
+// React Flow + dagre are loaded only when a graph is actually viewed.
+const InteractiveAttackGraph = lazy(() =>
+  import('./InteractiveGraph').then((m) => ({ default: m.InteractiveAttackGraph })),
+);
 
 interface AttackGraphViewProps {
   graph: AttackGraph | null;
@@ -76,12 +81,21 @@ export function AttackGraphView({
           but no verified relationships connect them.
         </div>
       ) : (
-        <InteractiveAttackGraph
-          graph={graph}
-          state={state}
-          selectedNodeId={selectedNodeId}
-          onNodeClick={onNodeClick}
-        />
+        <Suspense
+          fallback={(
+            <div className="fc-graph-empty state-skeleton" aria-busy="true" aria-label="Loading correlation graph">
+              <div className="skeleton-row" style={{ width: '60%' }} />
+              <div className="skeleton-row" style={{ width: '40%' }} />
+            </div>
+          )}
+        >
+          <InteractiveAttackGraph
+            graph={graph}
+            state={state}
+            selectedNodeId={selectedNodeId}
+            onNodeClick={onNodeClick}
+          />
+        </Suspense>
       )}
 
       {chains.length > 0 && (

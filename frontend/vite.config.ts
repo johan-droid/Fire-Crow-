@@ -27,9 +27,9 @@ export default defineConfig({
               return 'animation';
             }
             if (
-              id.includes('react') ||
-              id.includes('react-dom') ||
-              id.includes('react-router-dom')
+              /[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/.test(
+                id,
+              )
             ) {
               return 'vendor';
             }

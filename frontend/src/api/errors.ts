@@ -189,17 +189,14 @@ export async function withTimeout<T>(
   what: string,
   note = 'the deterministic report is unchanged.',
 ): Promise<T> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), ms);
+  const signal = AbortSignal.timeout(ms);
   try {
-    return await run(ctrl.signal);
+    return await run(signal);
   } catch (err) {
-    if (ctrl.signal.aborted) {
+    if (signal.aborted) {
       throw new ApiError(408, 'timeout', `${what} timed out — ${note}`, true);
     }
     throw err;
-  } finally {
-    clearTimeout(timer);
   }
 }
 

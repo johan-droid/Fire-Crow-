@@ -256,9 +256,13 @@
     border-top: 1px solid var(--dash-border-soft);
   }
   .main-content {
+    --scrollbar-thumb: var(--dash-text-3);
+    --scrollbar-track: var(--dash-bg);
     padding-top: 0;
     padding-left: var(--console-rail);
     max-height: none;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    scrollbar-width: thin;
   }
   .shell .page-body {
     width: 100%;
@@ -267,19 +271,24 @@
     align-self: center;
     padding: 28px clamp(20px, 3vw, 36px) 56px;
   }
-  .main-content::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
-  }
-  .main-content::-webkit-scrollbar-track {
-    background: var(--dash-bg);
-  }
-  .main-content::-webkit-scrollbar-thumb {
-    background: var(--dash-border);
-    border-radius: 999px;
-  }
-  .main-content::-webkit-scrollbar-thumb:hover {
-    background: var(--dash-border-hover);
+  @supports not (scrollbar-color: auto) {
+    .main-content {
+      scrollbar-width: auto;
+    }
+    .main-content::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    .main-content::-webkit-scrollbar-track {
+      background: var(--scrollbar-track);
+    }
+    .main-content::-webkit-scrollbar-thumb {
+      background: var(--scrollbar-thumb);
+      border-radius: 999px;
+    }
+    .main-content::-webkit-scrollbar-thumb:hover {
+      background: var(--dash-border-hover);
+    }
   }
 }
 

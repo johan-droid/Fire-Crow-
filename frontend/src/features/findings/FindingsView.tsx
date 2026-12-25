@@ -29,7 +29,7 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
   useEffect(() => {
     if (selectedJobId && jobs.some((j) => j.id === selectedJobId)) return;
     const preferred =
-      [...jobs].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0] ?? null;
+      jobs.toSorted((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0] ?? null;
     setSelectedJobId(preferred?.id ?? null);
   }, [jobs, selectedJobId]);
 

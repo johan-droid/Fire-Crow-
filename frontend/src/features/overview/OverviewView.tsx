@@ -1,16 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { Plus, ShieldAlert, TrendingUp, Activity, AlertOctagon, CheckCircle2, FolderGit2 } from 'lucide-react';
 import { api } from '../../api/client';
 import type { FindingResponse, JobResponse, ScannerProgress } from '../../api/types';
 import { EmptyState, PanelState, StatusPill, repoLabel, type LoadState } from '../../dash';
 import { AuditTable, MetricCard } from '../../dashboard';
-import {
-  AuditTrend,
-  FindingsOverTimeChart,
-  ScannerExecutionChart,
-  SeverityDonut,
-  type FindingsTimePoint,
-} from './Charts';
+import type { FindingsTimePoint } from './Charts';
+
+// Charts carry Recharts (~300 kB). Load them on demand so metrics paint first.
+const AuditTrend = lazy(() => import('./Charts').then((m) => ({ default: m.AuditTrend })));
+const FindingsOverTimeChart = lazy(() => import('./Charts').then((m) => ({ default: m.FindingsOverTimeChart })));
+const ScannerExecutionChart = lazy(() => import('./Charts').then((m) => ({ default: m.ScannerExecutionChart })));
+const SeverityDonut = lazy(() => import('./Charts').then((m) => ({ default: m.SeverityDonut })));
+
+const CHART_FALLBACK = (
+  <div className="fc-chart-empty" aria-busy="true">
+    <p>Loading chart…</p>
+  </div>
+);
 
 const ATTENTION_STATUSES = ['failed', 'cancelled', 'partial', 'engine_unavailable'];
 
@@ -51,8 +57,8 @@ export function OverviewView({
   // Bound fan-out so overview telemetry stays lightweight against free-tier APIs.
   const recentCompleted = useMemo(
     () =>
-      [...completed]
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      completed
+        .toSorted((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
         .slice(0, 8),
     [completed],
   );
@@ -60,9 +66,9 @@ export function OverviewView({
 
   const recentTerminalForScanners = useMemo(
     () =>
-      [...jobs]
+      jobs
         .filter((j) => ['completed', 'failed', 'partial', 'engine_unavailable', 'cancelled'].includes(j.status))
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+        .toSorted((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
         .slice(0, 8),
     [jobs],
   );
@@ -106,8 +112,8 @@ export function OverviewView({
         const latest = findingsByJob[0]?.rows ?? [];
         setLatestFindings(latest);
 
-        const points = [...findingsByJob]
-          .sort((a, b) => new Date(a.job.created_at).getTime() - new Date(b.job.created_at).getTime())
+        const points = findingsByJob
+          .toSorted((a, b) => new Date(a.job.created_at).getTime() - new Date(b.job.created_at).getTime())
           .map(({ job, rows }) => {
             let critical = 0;
             let high = 0;
@@ -267,7 +273,7 @@ export function OverviewView({
                   {telemetryState === 'loading' ? (
                     <div className="fc-chart-empty" aria-busy="true"><p>Loading history…</p></div>
                   ) : (
-                    <FindingsOverTimeChart points={trendPoints} />
+                    <Suspense fallback={CHART_FALLBACK}><FindingsOverTimeChart points={trendPoints} /></Suspense>
                   )}
                 </div>
 
@@ -281,7 +287,7 @@ export function OverviewView({
                   {telemetryState === 'loading' ? (
                     <div className="fc-chart-empty" aria-busy="true"><p>Loading findings…</p></div>
                   ) : (
-                    <SeverityDonut findings={latestFindings} />
+                    <Suspense fallback={CHART_FALLBACK}><SeverityDonut findings={latestFindings} /></Suspense>
                   )}
                 </div>
 
@@ -291,14 +297,14 @@ export function OverviewView({
                   {telemetryState === 'loading' ? (
                     <div className="fc-chart-empty" aria-busy="true"><p>Loading scanner runs…</p></div>
                   ) : (
-                    <ScannerExecutionChart rows={scannerRows} />
+                    <Suspense fallback={CHART_FALLBACK}><ScannerExecutionChart rows={scannerRows} /></Suspense>
                   )}
                 </div>
 
                 <div className="fc-chart-cell">
                   <h3 className="fc-chart-title">Score history</h3>
                   <p className="fc-chart-sub">Completed audits with full coverage (0–10 scale)</p>
-                  <AuditTrend jobs={jobs} />
+                  <Suspense fallback={CHART_FALLBACK}><AuditTrend jobs={jobs} /></Suspense>
                 </div>
               </div>
             )}

@@ -56,7 +56,7 @@ export function ActionSidebar({
   // Newest completed audit by creation time — the list order is not a
   // contract, so pick explicitly instead of assuming index 0 is latest.
   const latestCompletedJob = completedJobs.length > 0
-    ? [...completedJobs].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0]
+    ? completedJobs.toSorted((a, b) => (a.created_at < b.created_at ? 1 : -1))[0]
     : null;
 
   return (

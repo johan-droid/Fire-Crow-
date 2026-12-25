@@ -1,3 +1,4 @@
+@import './styles/fonts.css';
 @import './styles/tokens.css';
 @import './styles/security-views.css';
 
@@ -56,10 +57,22 @@ body {
 }
 
 /* ─── Scrollbar ───────────────────────────────── */
-::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 4px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+:root {
+  --scrollbar-thumb: #64748b;
+  --scrollbar-track: transparent;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+@supports not (scrollbar-color: auto) {
+  :root {
+    scrollbar-width: auto;
+  }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: var(--scrollbar-track); }
+  ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+}
 
 /* ─── Keyframe Animations ────────────────────── */
 @keyframes fadeIn {
@@ -192,7 +205,7 @@ body {
 .status-dot-bs-unknown { background: var(--text-muted); }
 .backend-status .status-dot { flex: none; }
 /* FC-OPS-EMAIL-001: last-success age + manual retry affordance. */
-.backend-status-ago { opacity: 0.6; font-size: 0.64rem; font-weight: 500; }
+.backend-status-ago { font-size: 0.68rem; font-weight: 500; }
 .backend-status-retry {
   display: inline-flex;
   align-items: center;
@@ -939,14 +952,23 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 .page-body > * {
+  --stagger-time: 0.06s;
   animation: cardEnter 0.55s var(--apple-ease) backwards;
+  animation-delay: calc(var(--sibling-index, 0) * var(--stagger-time));
 }
-.page-body > *:nth-child(1) { animation-delay: 0.03s; }
-.page-body > *:nth-child(2) { animation-delay: 0.09s; }
-.page-body > *:nth-child(3) { animation-delay: 0.15s; }
-.page-body > *:nth-child(4) { animation-delay: 0.21s; }
-.page-body > *:nth-child(5) { animation-delay: 0.27s; }
-.page-body > *:nth-child(6) { animation-delay: 0.33s; }
+@supports (animation-delay: calc(sibling-index() * 0.1s)) {
+  .page-body > * {
+    animation-delay: calc(sibling-index() * var(--stagger-time));
+  }
+}
+@supports not (animation-delay: calc(sibling-index() * 0.1s)) {
+  .page-body > *:nth-child(1) { animation-delay: 0.03s; }
+  .page-body > *:nth-child(2) { animation-delay: 0.09s; }
+  .page-body > *:nth-child(3) { animation-delay: 0.15s; }
+  .page-body > *:nth-child(4) { animation-delay: 0.21s; }
+  .page-body > *:nth-child(5) { animation-delay: 0.27s; }
+  .page-body > *:nth-child(6) { animation-delay: 0.33s; }
+}
 
 /* Subtle 3D lift on interactive cards */
 .metric-card,
@@ -1263,7 +1285,9 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
-.shell .dyn-options::-webkit-scrollbar { display: none; }
+@supports not (scrollbar-width: none) {
+  .shell .dyn-options::-webkit-scrollbar { display: none; }
+}
 .shell .dyn-item { flex: none; }
 
 /* Small screens: the island docks bottom-center, live pill condenses. */

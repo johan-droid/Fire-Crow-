@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { api, getApiBase } from './api/client';
 import { useToasts } from './api/toast';
@@ -12,15 +12,21 @@ import type { LoadState } from './dash';
 import { useSession } from './hooks/useSession';
 import { AccountDeletionCancel, AccountDeletionRequest, LandingPage } from './features/auth';
 import { LoginContainer } from './features/auth/LoginContainer';
-import { ConsoleShell, type ConsoleWindow } from './features/layout/ConsoleShell';
+import type { ConsoleWindow } from './features/layout/ConsoleShell';
 import { ToastStack } from './features/layout/ToastStack';
-import { OverviewView } from './features/overview/OverviewView';
-import { ReposView } from './features/repos/ReposView';
-import { AuditsView } from './features/audits/AuditsView';
-import { FindingsView } from './features/findings/FindingsView';
-import { SettingsView } from './features/settings/SettingsView';
-import { NewAuditModal } from './features/audits/NewAuditModal';
-import { AuditInspectorModal } from './features/audits/AuditInspectorModal';
+
+// The public landing/login surfaces ship without console code. Every console
+// window, modal, and heavy dependency is fetched only when it is rendered.
+const ConsoleShell = lazy(() => import('./features/layout/ConsoleShell').then((m) => ({ default: m.ConsoleShell })));
+const OverviewView = lazy(() => import('./features/overview/OverviewView').then((m) => ({ default: m.OverviewView })));
+const ReposView = lazy(() => import('./features/repos/ReposView').then((m) => ({ default: m.ReposView })));
+const AuditsView = lazy(() => import('./features/audits/AuditsView').then((m) => ({ default: m.AuditsView })));
+const FindingsView = lazy(() => import('./features/findings/FindingsView').then((m) => ({ default: m.FindingsView })));
+const SettingsView = lazy(() => import('./features/settings/SettingsView').then((m) => ({ default: m.SettingsView })));
+const NewAuditModal = lazy(() => import('./features/audits/NewAuditModal').then((m) => ({ default: m.NewAuditModal })));
+const AuditInspectorModal = lazy(() =>
+  import('./features/audits/AuditInspectorModal').then((m) => ({ default: m.AuditInspectorModal })),
+);
 
 const API_BASE = getApiBase();
 void API_BASE;
@@ -214,15 +220,33 @@ export default function App() {
   const openNewAudit = (url = '', branch = 'main') => setNewAuditPreset({ url, branch });
 
   return (
-    <ConsoleShell activeWindow={activeWindow} user={user} refreshing={refreshing} onSelectWindow={openWindow} onNewAudit={() => openNewAudit()} onRefresh={() => void fetchDashboardData(true)} onLogout={handleLogout}>
-      {activeWindow === 'overview' && <OverviewView jobs={jobs} loadState={loadState} error={loadError} onRetry={() => void fetchDashboardData(true)} onNewAudit={() => openNewAudit()} onInspect={setInspectedJob} onOpenWindow={openWindow} />}
-      {activeWindow === 'repositories' && <ReposView jobs={jobs} installations={githubInstallations} authorized={authorizedRepos} onChanged={() => void fetchDashboardData(true)} onInspect={setInspectedJob} onAuditRepo={openNewAudit} onNewAudit={() => openNewAudit()} onNotify={notify} />}
-      {activeWindow === 'audits' && <AuditsView jobs={jobs} loadState={loadState} error={loadError} onRetry={() => void fetchDashboardData(true)} onNewAudit={() => openNewAudit()} onInspect={setInspectedJob} />}
-      {activeWindow === 'findings' && <FindingsView jobs={jobs} onInspect={setInspectedJob} onNewAudit={() => openNewAudit()} />}
-      {activeWindow === 'settings' && <SettingsView user={user} onLogout={handleLogout} />}
-      <NewAuditModal open={newAuditPreset !== null} repos={pickerRepos} initialRepoUrl={newAuditPreset?.url ?? ''} initialBranch={newAuditPreset?.branch ?? 'main'} onClose={() => setNewAuditPreset(null)} onNotify={notify} onSubmitted={(created) => { setJobs((prev) => [created, ...prev]); setInspectedJob(created); }} />
-      <AuditInspectorModal job={inspectedJob} onClose={() => setInspectedJob(null)} onMutated={() => void fetchDashboardData(true)} onNotify={notify} />
-      <ToastStack toasts={toasts} onDismiss={dismiss} />
-    </ConsoleShell>
+    <Suspense
+      fallback={(
+        <div className="shell" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', background: 'var(--dash-bg)' }}>
+          <div className="fc-muted-sm" role="status">Loading console…</div>
+        </div>
+      )}
+    >
+      <ConsoleShell activeWindow={activeWindow} user={user} refreshing={refreshing} onSelectWindow={openWindow} onNewAudit={() => openNewAudit()} onRefresh={() => void fetchDashboardData(true)} onLogout={handleLogout}>
+        <Suspense fallback={<div className="fc-muted-sm" role="status">Loading workspace…</div>}>
+          {activeWindow === 'overview' && <OverviewView jobs={jobs} loadState={loadState} error={loadError} onRetry={() => void fetchDashboardData(true)} onNewAudit={() => openNewAudit()} onInspect={setInspectedJob} onOpenWindow={openWindow} />}
+          {activeWindow === 'repositories' && <ReposView jobs={jobs} installations={githubInstallations} authorized={authorizedRepos} onChanged={() => void fetchDashboardData(true)} onInspect={setInspectedJob} onAuditRepo={openNewAudit} onNewAudit={() => openNewAudit()} onNotify={notify} />}
+          {activeWindow === 'audits' && <AuditsView jobs={jobs} loadState={loadState} error={loadError} onRetry={() => void fetchDashboardData(true)} onNewAudit={() => openNewAudit()} onInspect={setInspectedJob} />}
+          {activeWindow === 'findings' && <FindingsView jobs={jobs} onInspect={setInspectedJob} onNewAudit={() => openNewAudit()} />}
+          {activeWindow === 'settings' && <SettingsView user={user} onLogout={handleLogout} />}
+        </Suspense>
+        {newAuditPreset !== null && (
+          <Suspense fallback={null}>
+            <NewAuditModal open repos={pickerRepos} initialRepoUrl={newAuditPreset.url} initialBranch={newAuditPreset.branch} onClose={() => setNewAuditPreset(null)} onNotify={notify} onSubmitted={(created) => { setJobs((prev) => [created, ...prev]); setInspectedJob(created); }} />
+          </Suspense>
+        )}
+        {inspectedJob && (
+          <Suspense fallback={null}>
+            <AuditInspectorModal job={inspectedJob} onClose={() => setInspectedJob(null)} onMutated={() => void fetchDashboardData(true)} onNotify={notify} />
+          </Suspense>
+        )}
+        <ToastStack toasts={toasts} onDismiss={dismiss} />
+      </ConsoleShell>
+    </Suspense>
   );
 }
