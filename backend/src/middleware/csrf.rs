@@ -36,10 +36,7 @@ use std::sync::Arc;
 
 /// Explicit non-cookie webhook endpoints authenticated by HMAC-SHA256 over the
 /// raw body (never by session cookies).
-const HMAC_WEBHOOK_PATHS: &[&str] = &[
-    "/api/v1/github/webhook",
-    "/api/v1/auth/webhooks/resend",
-];
+const HMAC_WEBHOOK_PATHS: &[&str] = &["/api/v1/github/webhook", "/api/v1/auth/webhooks/resend"];
 
 /// Extract values of auth session cookies (access, `{access}_refresh`, legacy `refresh_token`).
 fn extract_auth_cookie_values<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Vec<&'a str> {

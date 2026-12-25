@@ -91,6 +91,13 @@ pub struct InstallQuery {
     return_to: Option<String>,
 }
 
+/// Validate a GitHub App slug so it can never inject path or query characters
+/// into the installation redirect URL.
+pub fn is_valid_app_slug(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Start the official GitHub App installation flow. Requires a linked GitHub
 /// account because the callback proves user membership through that account's
 /// OAuth token.
@@ -103,7 +110,8 @@ pub async fn app_install_start(
     let frontend = settings.frontend_url.trim_end_matches('/');
     let return_path = sanitize_return_path(query.return_to.as_deref());
 
-    if AppIdentity::from_settings(settings)?.is_none() || settings.github_app_slug.trim().is_empty()
+    if AppIdentity::from_settings(settings)?.is_none()
+        || !is_valid_app_slug(&settings.github_app_slug)
     {
         return Ok(frontend_redirect(
             frontend,
@@ -452,4 +460,20 @@ pub async fn installation_fetch_token(
     )
     .await?;
     Ok(token.token().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_app_slug;
+
+    #[test]
+    fn app_slug_rejects_injection_and_accepts_valid_slugs() {
+        assert!(is_valid_app_slug("fire-crow-scanner"));
+        assert!(is_valid_app_slug("FireCrow123"));
+        assert!(!is_valid_app_slug(""));
+        assert!(!is_valid_app_slug("bad/slug"));
+        assert!(!is_valid_app_slug("bad?x=1"));
+        assert!(!is_valid_app_slug("bad#frag"));
+        assert!(!is_valid_app_slug(&"a".repeat(65)));
+    }
 }

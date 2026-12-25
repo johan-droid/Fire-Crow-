@@ -16,9 +16,10 @@ pub async fn submit_audit(
     let (installation_ref, repository_ref) =
         authorize_repository_for_submission(&state, &user.user_id, &req.repo_url).await?;
 
-    // One door: URL validation, SHA shape, and the backpressure gate all live
-    // in `create_audit_job`, shared with webhook-created jobs.
-    let job_id = create_audit_job_with_quota(
+    // One door: URL validation, SHA shape, backpressure gate, and GitHub App
+    // installation binding all commit atomically inside one transaction so a
+    // worker can never claim a queued job before `github_installation_id` is set.
+    let job_id = create_audit_job_inner(
         state.pool(),
         state.settings().max_active_jobs_per_user.max(1) as i64,
         state.settings().max_scans_per_hour_per_user.max(1),
@@ -28,21 +29,10 @@ pub async fn submit_audit(
         req.repo_branch.as_deref().unwrap_or("main"),
         req.commit_sha.as_deref(),
         None,
+        installation_ref,
+        repository_ref,
     )
     .await?;
-    if let Some(installation_id) = installation_ref {
-        sqlx::query(
-            "UPDATE audit_jobs SET github_installation_id=$1, github_repository_id=$2
-              WHERE id=$3 AND user_id=$4",
-        )
-        .bind(installation_id)
-        .bind(repository_ref)
-        .bind(&job_id)
-        .bind(&user.user_id)
-        .execute(state.pool())
-        .await
-        .map_err(AppError::Database)?;
-    }
     let job: crate::models::AuditJob =
         sqlx::query_as::<_, crate::models::AuditJob>("SELECT * FROM audit_jobs WHERE id=$1")
             .bind(&job_id)
@@ -232,6 +222,36 @@ pub async fn create_audit_job_with_quota(
     requested_sha: Option<&str>,
     webhook: Option<WebhookJob>,
 ) -> Result<String> {
+    create_audit_job_inner(
+        pool,
+        max_active_jobs,
+        max_scans_per_hour,
+        user_id,
+        tenant_id,
+        repo_url,
+        repo_branch,
+        requested_sha,
+        webhook,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_audit_job_inner(
+    pool: &sqlx::PgPool,
+    max_active_jobs: i64,
+    max_scans_per_hour: i64,
+    user_id: &str,
+    tenant_id: Option<&str>,
+    repo_url: &str,
+    repo_branch: &str,
+    requested_sha: Option<&str>,
+    webhook: Option<WebhookJob>,
+    installation_ref: Option<i64>,
+    repository_ref: Option<i64>,
+) -> Result<String> {
     validate_github_repo_url(repo_url)?;
     if !repo_branch.trim().is_empty() && !crate::agents::fetch::is_valid_branch_name(repo_branch) {
         return Err(AppError::BadRequest(
@@ -356,13 +376,15 @@ pub async fn create_audit_job_with_quota(
             .bind(chrono::Utc::now().naive_utc())
             .execute(&mut *tx).await.map_err(AppError::Database)?
     } else {
-        sqlx::query("INSERT INTO audit_jobs (id, user_id, tenant_id, repo_url, repo_branch, requested_commit_sha, status, cancel_requested, legal_hold, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+        sqlx::query("INSERT INTO audit_jobs (id, user_id, tenant_id, repo_url, repo_branch, requested_commit_sha, github_installation_id, github_repository_id, status, cancel_requested, legal_hold, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
             .bind(&job_id)
             .bind(user_id)
             .bind(tenant_id)
             .bind(repo_url)
             .bind(repo_branch)
             .bind(sha.as_deref())
+            .bind(installation_ref)
+            .bind(repository_ref)
             .bind(crate::models::JobStatus::Queued)
             .bind(false)
             .bind(false)

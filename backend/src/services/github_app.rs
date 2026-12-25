@@ -303,6 +303,7 @@ pub async fn exchange_installation_token(
     let client = reqwest::Client::builder()
         .timeout(TOKEN_EXCHANGE_TIMEOUT)
         .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AppError::Internal("GitHub token exchange is unavailable".into()))?;
 
@@ -548,6 +549,7 @@ pub async fn post_check_run_with_annotations(
     let client = reqwest::Client::builder()
         .timeout(TOKEN_EXCHANGE_TIMEOUT)
         .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AppError::Internal("GitHub check run is unavailable".into()))?;
     let response = client
@@ -628,6 +630,7 @@ pub async fn fetch_pull_request_files(
     let client = reqwest::Client::builder()
         .timeout(TOKEN_EXCHANGE_TIMEOUT)
         .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AppError::Internal("GitHub pull request lookup is unavailable".into()))?;
 
@@ -943,6 +946,7 @@ async fn verify_installation_repo(
     let client = reqwest::Client::builder()
         .timeout(TOKEN_EXCHANGE_TIMEOUT)
         .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AppError::Internal("GitHub repository check is unavailable".into()))?;
     let response = client
@@ -1116,6 +1120,7 @@ pub async fn fetch_installation_info(
     let client = reqwest::Client::builder()
         .timeout(GITHUB_API_TIMEOUT)
         .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AppError::Internal("GitHub App lookup is unavailable".into()))?;
     let response = client
@@ -1204,6 +1209,7 @@ pub async fn verify_user_installation_membership(
     let client = reqwest::Client::builder()
         .timeout(GITHUB_API_TIMEOUT)
         .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AppError::Internal("GitHub membership check is unavailable".into()))?;
     for page in 1..=5 {
@@ -1332,6 +1338,7 @@ pub async fn fetch_installation_repositories(
     let client = reqwest::Client::builder()
         .timeout(GITHUB_API_TIMEOUT)
         .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AppError::Internal("GitHub repository lookup is unavailable".into()))?;
     let mut repos = Vec::new();
@@ -1379,7 +1386,7 @@ pub async fn fetch_installation_repositories(
             break;
         }
     }
-    repos.sort_by(|a, b| a.full_name.to_lowercase().cmp(&b.full_name.to_lowercase()));
+    repos.sort_by_key(|a| a.full_name.to_lowercase());
     repos.dedup_by(|a, b| a.repository_id == b.repository_id);
     Ok(repos)
 }

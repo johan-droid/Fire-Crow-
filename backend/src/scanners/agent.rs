@@ -280,11 +280,16 @@ pub struct AuditProgress {
 /// Maximum concurrent scanner processes. Bounded for a small free-tier host;
 /// override with `SCANNER_MAX_CONCURRENCY` (1..=4).
 pub fn max_concurrency() -> usize {
+    let default = if std::env::var("RENDER").is_ok() {
+        1
+    } else {
+        2
+    };
     std::env::var("SCANNER_MAX_CONCURRENCY")
         .ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .map(|value| value.clamp(1, 4))
-        .unwrap_or(2)
+        .unwrap_or(default)
 }
 
 fn sanitize_message(message: &str) -> String {
@@ -485,18 +490,7 @@ fn mode_str(mode: ExecutionMode) -> &'static str {
 }
 
 async fn docker_available() -> bool {
-    use std::process::Stdio;
-    let mut cmd = tokio::process::Command::new("docker");
-    cmd.arg("version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env_clear();
-    tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
-        .await
-        .ok()
-        .and_then(|result| result.ok())
-        .is_some_and(|output| output.status.success())
+    crate::api::routes_health::docker_daemon_reachable().await
 }
 
 /// Whether a scanner can actually execute in the configured backend.
@@ -623,6 +617,7 @@ pub async fn write_scanner_state(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transition(
     pool: &PgPool,
     id: &str,
@@ -667,6 +662,7 @@ struct AgentTask {
     row_id: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_agent_task(
     pool: PgPool,
     job_id: String,
@@ -1039,7 +1035,7 @@ pub async fn run_scan_agents(
 
     let permits = Arc::new(Semaphore::new(max_concurrency()));
     let mut handles = Vec::new();
-    for (adapter, descriptor) in adapters.into_iter().zip(descriptors.into_iter()) {
+    for (adapter, descriptor) in adapters.into_iter().zip(descriptors) {
         let row_id = row_ids
             .get(&descriptor.name)
             .cloned()

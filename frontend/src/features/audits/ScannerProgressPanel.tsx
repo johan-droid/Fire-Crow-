@@ -158,7 +158,7 @@ export function ScannerProgressPanel({
         <div className="fc-calm-note" role="status" data-testid="coverage-warning">
           <strong>Partial coverage.</strong> One or more scanner agents did not complete
           {hasFailed ? ` (${coverage?.failed ?? 0} failed)` : ''}
-          {hasUnavailable ? ` (${coverage?.unavailable ?? 0} unavailable/not applicable)` : ''}.
+          {hasUnavailable ? ` (${coverage?.unavailable ?? 0} unavailable)` : ''}.
           The audit is not a clean bill of health for the unchecked categories.
           {unavailableNames.length > 0 && (
             <div className="fc-muted-sm" style={{ marginTop: 4 }}>

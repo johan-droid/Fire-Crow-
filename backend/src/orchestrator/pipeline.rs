@@ -670,8 +670,8 @@ async fn run_pipeline(
         let results = crate::scanners::agent::run_scan_agents(
             pool,
             job_id,
-            &lease,
-            Some(&snapshot),
+            lease,
+            Some(snapshot),
             &input,
             &sandbox,
             cancel_arc,

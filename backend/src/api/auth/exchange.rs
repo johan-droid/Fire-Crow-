@@ -133,6 +133,8 @@ pub async fn refresh_token(
     let cookie_name = state.settings().auth_cookie_name.clone();
     let samesite = get_cookie_samesite(&state);
     let is_secure = is_cookie_secure(&state, samesite);
+    let csrf_token =
+        crate::services::csrf::derive_csrf_token(&state.settings().secret_key, &access_token_str);
     let access_cookie = Cookie::build((cookie_name.clone(), access_token_str.clone()))
         .path("/")
         .http_only(true)
@@ -159,7 +161,8 @@ pub async fn refresh_token(
         Json(serde_json::json!({
             "token_type": "bearer",
             "username": claims.claims.username,
-            "user_id": claims.claims.sub
+            "user_id": claims.claims.sub,
+            "csrf_token": csrf_token
         })),
     ))
 }

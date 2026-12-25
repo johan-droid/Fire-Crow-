@@ -35,6 +35,7 @@ const SCANNER_EVENTS = [
   'scanner_failed',
   'scanner_unavailable',
   'scanner_cancelled',
+  'scanner_skipped',
 ] as const;
 
 /**

@@ -498,6 +498,7 @@ pub async fn check_repository_visibility(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("FireCrow-Scanner/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AppError::HttpClientError("GitHub access check is unavailable".into()))?;
     let metadata = fetch_repository_metadata(
