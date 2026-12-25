@@ -1190,6 +1190,90 @@ pub async fn fetch_installation_info(
     })
 }
 
+/// How a user's right to link a GitHub App installation was proven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallationAccessProof {
+    /// Proven live via `GET /user/installations` with a GitHub App user token.
+    /// Covers both personal and organization installations and reflects SAML/membership.
+    UserInstallationsApi,
+    /// Proven for a personal (`User`) installation because the App-JWT-verified
+    /// `account.id` matches the user's immutable `users.github_id` from identity-only OAuth.
+    PersonalAccountId,
+    /// Proven for an organization installation because a signed GitHub webhook
+    /// (`installation.created` / `new_permissions_accepted`) already bound this
+    /// `installation_id` to `user_id` via `sender.id`.
+    SignedWebhookOwnership,
+}
+
+/// Verify that a FireCrow user is authorized to claim `info` without broadening
+/// user OAuth scopes beyond `read:user,user:email`.
+///
+/// GitHub's `GET /user/installations` only accepts GitHub App user-to-server
+/// tokens (`ghu_...`); classic OAuth App tokens (`gho_...`) cannot call it.
+/// When a classic OAuth token is in use, ownership falls back strictly to:
+/// - `User` installations: exact match against immutable `users.github_id`.
+/// - `Organization` installations: pre-existing row bound to `user_id` by a
+///   cryptographically signed GitHub `installation` webhook (`sender.id`).
+///
+/// Never assumes organization ownership from an organization name or ID alone.
+pub async fn verify_installation_access_for_user(
+    pool: &sqlx::PgPool,
+    base_url: &str,
+    user_id: &str,
+    user_github_id: Option<i64>,
+    user_github_token: &str,
+    info: &GithubInstallationInfo,
+) -> Result<InstallationAccessProof> {
+    if info.installation_id <= 0 {
+        return Err(AppError::NotFound("GitHub installation is unknown".into()));
+    }
+    let token = user_github_token.trim();
+    if token.is_empty() {
+        return Err(AppError::Forbidden(
+            "Sign in with GitHub to link your GitHub account before connecting repositories".into(),
+        ));
+    }
+
+    // Classic OAuth App tokens (`gho_...`) are rejected by `GET /user/installations`.
+    let try_user_installations_api = !token.starts_with("gho_");
+    if try_user_installations_api {
+        match verify_user_installation_membership(base_url, token, info.installation_id).await {
+            Ok(()) => return Ok(InstallationAccessProof::UserInstallationsApi),
+            // Explicit provider signal that this token is not a GitHub App user token:
+            // fall through to the strict identity/webhook proof below.
+            Err(AppError::HttpClientError(msg))
+                if msg.contains("requires a GitHub App user access token") => {}
+            Err(other) => return Err(other),
+        }
+    }
+
+    match info.account_type.as_str() {
+        "User" => {
+            if user_github_id == Some(info.account_id) {
+                Ok(InstallationAccessProof::PersonalAccountId)
+            } else {
+                Err(AppError::Forbidden(
+                    "This personal GitHub installation does not belong to your linked GitHub account".into(),
+                ))
+            }
+        }
+        "Organization" => {
+            let existing = get_installation(pool, info.installation_id).await?;
+            match existing {
+                Some(row) if row.installed_by_user_id == user_id => {
+                    Ok(InstallationAccessProof::SignedWebhookOwnership)
+                }
+                _ => Err(AppError::Forbidden(
+                    "Organization installation ownership could not be verified with an identity-only OAuth token. Complete organization admin approval so GitHub sends the signed installation webhook, or sign in through the GitHub App user authorization flow.".into(),
+                )),
+            }
+        }
+        _ => Err(AppError::Forbidden(
+            "This GitHub installation has an unsupported account type".into(),
+        )),
+    }
+}
+
 /// Prove the linked GitHub user can see this installation. The user's OAuth
 /// token (already linked to their Fire Crow account) is the authority; the
 /// App JWT is never exposed and no repository permission is implied by login.
@@ -1237,6 +1321,26 @@ pub async fn verify_user_installation_membership(
         if status == 401 {
             return Err(AppError::Unauthorized(
                 "Your GitHub session expired. Reconnect GitHub to continue.".into(),
+            ));
+        }
+        if status == 403 {
+            let body = bounded_json_response(response, "GitHub user installations error")
+                .await
+                .ok();
+            let message = body
+                .as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if message.contains("github app") || message.contains("user-to-server") {
+                return Err(AppError::HttpClientError(
+                    "GitHub installation membership check requires a GitHub App user access token"
+                        .into(),
+                ));
+            }
+            return Err(AppError::Forbidden(
+                "This GitHub installation is not accessible from your linked GitHub account".into(),
             ));
         }
         if status != 200 {

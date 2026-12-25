@@ -28,7 +28,9 @@ fn expired_suppression_warns_and_keeps_finding_active() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("app.py"), "eval(user_input)\n").unwrap();
 
-    let first = scan_directory(&dir, &Policy::default(), &ScanOptions::default());
+    let base_policy =
+        Policy::parse_toml("[scanners]\ngitleaks = false\nosv = false\nsemgrep = false\n").unwrap();
+    let first = scan_directory(&dir, &base_policy, &ScanOptions::default());
     assert!(!first.report.findings.is_empty());
     let fp = first.report.findings[0].fingerprint.clone();
 
@@ -36,6 +38,10 @@ fn expired_suppression_warns_and_keeps_finding_active() {
     let active_toml = format!(
         r#"
 fail_on = "high"
+[scanners]
+gitleaks = false
+osv = false
+semgrep = false
 [[suppressions]]
 fingerprint = "{fp}"
 reason = "tracked in SEC-123"
@@ -79,9 +85,10 @@ fn baseline_diff_suppresses_existing_and_fails_only_on_new_findings() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("app.py"), "eval(user_input)\n").unwrap();
 
-    let policy =
-        Policy::parse_toml("fail_on = \"high\"\n[scanners]\ngitleaks = false\nosv = false\n")
-            .unwrap();
+    let policy = Policy::parse_toml(
+        "fail_on = \"high\"\n[scanners]\ngitleaks = false\nosv = false\nsemgrep = false\n",
+    )
+    .unwrap();
     let base_exec = scan_directory(&dir, &policy, &ScanOptions::default());
     assert!(base_exec.breached);
 
