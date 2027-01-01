@@ -14,12 +14,23 @@ const reportRow: ReportFinding = {
   title: 'Exposed secret',
   description: 'A token in config',
   severity: 'high',
+  confidence: 'high',
+  confidence_source: 'scanner_default',
   cwe_id: 'CWE-798',
+  owasp_category: null,
   remediation: 'Rotate it',
   evidence: 'token = "abc"',
   evidence_truncated: true,
-  location: { file: 'config.env', line: 3 },
-  references: [{ reference_type: 'WEB', url: 'https://example.com/x' }],
+  native_id: 'gitleaks:abc123',
+  provenance: {
+    scanner: 'gitleaks', scanner_version: '8.0', parser: 'gitleaks-json-v1',
+    scanner_image: 'native://gitleaks', rule_id: 'generic-api-key',
+    native_fingerprint: 'abc123', snapshot_commit: null,
+  },
+  location: { file: 'config.env', line: 3, start_column: 1, end_line: null, end_column: null },
+  evidence_kind: 'secret',
+  references: [{ type: 'WEB', url: 'https://example.com/x' }],
+  scanner_metadata: { reachability: 'IMPORTED_UNVERIFIED' },
 };
 
 describe('fromReportFindings', () => {
@@ -32,6 +43,20 @@ describe('fromReportFindings', () => {
     assert.equal(row.references.length, 1);
     assert.equal(row.cvss, null);
   });
+
+  it('preserves exact identity correlation without creating duplicate rows', () => {
+    const provenance = { ...reportRow.provenance, scanner: 'semgrep', native_fingerprint: 'other-occurrence' };
+    const rows = fromReportFindings([reportRow], [{
+      correlation_id: 'corr-1',
+      canonical_id: reportRow.id,
+      basis: 'exact_canonical_identity',
+      occurrences: 2,
+      provenance: [reportRow.provenance, provenance],
+    }]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].correlation?.occurrences, 2);
+    assert.deepEqual(rows[0].provenance.map((source) => source.scanner), ['gitleaks', 'semgrep']);
+  });
 });
 
 describe('fromDetailFindings', () => {
@@ -39,11 +64,17 @@ describe('fromDetailFindings', () => {
     const [row] = fromDetailFindings([
       {
         id: 'd-1', title: 'T', description: 'D', severity: 'low',
+        scanner_name: 'semgrep', scanner_mode: 'native', scanner_version: '1.0', parser: 'semgrep-json-v1',
+        rule_id: 'rule-x', native_fingerprint: 'fp-1', snapshot_commit: 'a'.repeat(40),
         file_path: 'a.ts', line_number: 9, cvss_score: 3.5, evidence: 'x',
       },
     ]);
     assert.equal(row.cvss, 3.5);
     assert.equal(row.evidenceTruncated, false);
+    assert.deepEqual(row.provenance[0], {
+      scanner: 'semgrep', scanner_version: '1.0', parser: 'semgrep-json-v1', mode: 'native',
+      rule_id: 'rule-x', native_fingerprint: 'fp-1', snapshot_commit: 'a'.repeat(40),
+    });
   });
 });
 

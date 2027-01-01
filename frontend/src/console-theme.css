@@ -88,7 +88,7 @@
   font-weight: 600;
 }
 .shell .fc-btn-primary:hover:not(:disabled) {
-  background: rgba(56, 189, 248, 0.2);
+  background: color-mix(in srgb, var(--dash-accent) 20%, transparent);
   border-color: var(--dash-accent);
   color: var(--dash-text) !important;
   transform: none;
@@ -241,7 +241,7 @@
     font-weight: 600;
   }
   .shell .dyn-audit:hover {
-    background: rgba(56, 189, 248, 0.2);
+    background: color-mix(in srgb, var(--dash-accent) 20%, transparent);
     border-color: var(--dash-accent);
     color: var(--dash-text);
   }
@@ -405,7 +405,7 @@
     font-weight: 600;
   }
   .shell .dyn-audit:hover {
-    background: rgba(56, 189, 248, 0.2);
+    background: color-mix(in srgb, var(--dash-accent) 20%, transparent);
     border-color: var(--dash-accent);
     color: var(--dash-text);
   }
@@ -555,11 +555,73 @@
   font-size: 0.72rem;
   margin-bottom: 2px;
 }
+.shell .fc-active-scan-list {
+  list-style: none;
+}
+.shell .fc-active-scan-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--dash-border-soft);
+}
+.shell .fc-active-scan-identity {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.shell .fc-active-scan-identity > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shell .live-audit > .fc-muted-sm { margin-top: 8px; }
+@media (max-width: 560px) {
+  .shell .fc-active-scan-list li { grid-template-columns: minmax(0, 1fr) auto; }
+  .shell .fc-active-scan-list li > .fc-btn { grid-column: 1 / -1; justify-self: start; }
+}
 
 .shell .fc-chart-grid-2x2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
+}
+.shell .fc-overview-summary {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  border-top: 1px solid var(--dash-border);
+  border-bottom: 1px solid var(--dash-border);
+}
+.shell .fc-overview-summary > div {
+  min-width: 0;
+  padding: 12px 14px;
+  border-right: 1px solid var(--dash-border-soft);
+}
+.shell .fc-overview-summary > div:last-child { border-right: 0; }
+.shell .fc-overview-summary dt {
+  color: var(--dash-text-3);
+  font-size: 0.7rem;
+  line-height: 1.35;
+}
+.shell .fc-overview-summary dd {
+  margin-top: 5px;
+  color: var(--dash-text);
+  font: 600 1.25rem/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 1120px) {
+  .shell .fc-overview-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .shell .fc-overview-summary > div:nth-child(3) { border-right: 0; }
+  .shell .fc-overview-summary > div:nth-child(n + 4) { border-top: 1px solid var(--dash-border-soft); }
+}
+@media (max-width: 560px) {
+  .shell .fc-overview-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .shell .fc-overview-summary > div:nth-child(3) { border-right: 1px solid var(--dash-border-soft); }
+  .shell .fc-overview-summary > div:nth-child(2n) { border-right: 0; }
+  .shell .fc-overview-summary > div:nth-child(n + 3) { border-top: 1px solid var(--dash-border-soft); }
 }
 @media (max-width: 900px) {
   .shell .fc-chart-grid-2x2 {
@@ -567,14 +629,8 @@
   }
 }
 .shell .fc-chart-cell {
-  border: 1px solid var(--dash-border-soft);
-  border-radius: var(--dash-radius);
-  background: rgba(10, 14, 20, 0.45);
-  padding: 14px;
-  transition: border-color var(--duration-normal) var(--ease-fluid), background-color var(--duration-normal) var(--ease-fluid);
-}
-.shell .fc-chart-cell:hover {
-  border-color: var(--dash-border-hover);
+  min-width: 0;
+  padding: 12px 4px 0;
 }
 .shell .fc-chart-title {
   font-size: 0.875rem;
@@ -635,7 +691,6 @@
   color: var(--dash-text);
 }
 .shell .fc-findings-row {
-  cursor: pointer;
   transition: background-color var(--duration-fast) var(--ease-standard);
 }
 .shell .fc-findings-row:hover {
@@ -652,6 +707,22 @@
   padding: 14px 16px !important;
   border-bottom: 1px solid var(--dash-border);
 }
+
+.shell .fc-finding-title-button {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--dash-text);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.shell .fc-finding-title-button:hover { color: var(--dash-accent-hover); }
+.shell .fc-finding-title-button:focus-visible { outline: 2px solid var(--dash-accent); outline-offset: 3px; }
+.shell .fc-finding-metadata summary { cursor: pointer; color: var(--dash-text-2); }
 
 /* ─── Badge Normalization (restrained, no heavy glow) ─────────────────────── */
 .shell .badge {
@@ -679,9 +750,9 @@
 }
 .shell .badge-low,
 .shell .badge-info {
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.12);
-  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: var(--dash-accent-hover);
+  background: var(--dash-accent-dim);
+  border: 1px solid var(--dash-accent-border);
 }
 .shell .badge-success {
   color: #6ee7b7;
@@ -713,7 +784,7 @@
 }
 .shell .fc-search-input:focus {
   border-color: var(--dash-accent);
-  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dash-accent) 16%, transparent);
 }
 .shell .fc-search-icon {
   left: 0.75rem;
@@ -771,7 +842,7 @@
   box-shadow: none;
 }
 .shell .fc-filter-tab-count {
-  background-color: rgba(56, 189, 248, 0.12);
+  background-color: var(--dash-accent-dim);
 }
 
 .shell .fc-select,
@@ -867,7 +938,7 @@
   border: 2px solid var(--slider-fill-color);
   border-radius: var(--slider-thumb-radius);
   background: var(--slider-thumb-color);
-  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dash-accent) 18%, transparent);
 }
 .shell .fc-range-input::-moz-range-track {
   block-size: var(--slider-track-size);
@@ -886,7 +957,7 @@
   border: 2px solid var(--slider-fill-color);
   border-radius: var(--slider-thumb-radius);
   background: var(--slider-thumb-color);
-  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dash-accent) 18%, transparent);
 }
 .shell .fc-range-input:focus-visible {
   outline: 2px solid var(--slider-fill-color);

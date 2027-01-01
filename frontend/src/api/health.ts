@@ -5,10 +5,12 @@
 // What the existing public health endpoints prove (verified live in Phase 20):
 //   GET /api/v1/health      -> always 200 `{status:"up",database:"connected"|"disconnected"}`
 //   GET /api/v1/health/ready-> 200 `{status:"ready"}` or 503 `{status:"degraded"}`
-//   GET /api/v1/health/deep -> 200/503, adds storage + circuit-breaker detail
+//   GET /api/v1/health/deep -> 200/503, adds storage + deployment scanner capabilities
+//     (AdminUser-only; scanner keys may be missing in a deployment mode)
 //
-// The indicator must never claim scanner readiness: no endpoint reports it, and
-// scanner execution has never been proven in any deployed environment.
+// The connection indicator must never claim scanner readiness. The deep
+// diagnostics endpoint is admin-only and its capability details are shown only
+// in the audit submission flow when an authorized caller can retrieve them.
 
 
 export type ConnectionState = 'checking' | 'waking' | 'online' | 'degraded' | 'offline' | 'unknown';

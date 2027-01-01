@@ -99,9 +99,9 @@ fn vuln_doc() -> String {
 fn osv_descriptor_is_pinned_and_explicit() {
     let s = osv();
     assert_eq!(s.name, "osv");
-    assert_eq!(s.version, "2.2.4");
+    assert_eq!(s.version, "2.7.0");
     assert_eq!(s.mode, "dependency");
-    assert_eq!(s.image, "ghcr.io/google/osv-scanner:v2.2.4");
+    assert_eq!(s.image, "ghcr.io/google/osv-scanner:v2.7.0");
     assert!(!s.image.contains("latest"));
     assert_eq!(s.parser, "osv-json-v1");
     assert_eq!(s.parser, OSV_PARSER);

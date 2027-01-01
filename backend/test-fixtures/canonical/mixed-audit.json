@@ -11,10 +11,10 @@
   "scanner_runs": [
     {
       "scanner": "gitleaks",
-      "version": "8.18.4",
+      "version": "8.30.1",
       "parser": "gitleaks-json-v1",
       "mode": "secret",
-      "image": "ghcr.io/gitleaks/gitleaks:v8.18.4",
+      "image": "ghcr.io/gitleaks/gitleaks:v8.30.1",
       "status": {
         "success_findings": {
           "finding_count": 2
@@ -27,10 +27,10 @@
     },
     {
       "scanner": "osv",
-      "version": "2.2.4",
+      "version": "2.7.0",
       "parser": "osv-json-v1",
       "mode": "dependency",
-      "image": "ghcr.io/google/osv-scanner:v2.2.4",
+      "image": "ghcr.io/google/osv-scanner:v2.7.0",
       "status": {
         "success_findings": {
           "finding_count": 2
@@ -149,9 +149,9 @@
       "remediation": "Upgrade left-pad to version 9.9.9 or later (declared in package-lock.json), then re-lock and rescan.",
       "provenance": {
         "scanner": "osv",
-        "scanner_version": "2.2.4",
+        "scanner_version": "2.7.0",
         "parser": "osv-json-v1",
-        "scanner_image": "ghcr.io/google/osv-scanner:v2.2.4",
+        "scanner_image": "ghcr.io/google/osv-scanner:v2.7.0",
         "rule_id": "OSV-UNRATED-1",
         "native_fingerprint": "osv:23a5274ad0c369e36ad39c07c46f2c54e9bfac242a52fb6f3bb2306467ec326d",
         "snapshot_commit": "0123456789abcdef0123456789abcdef01234567"
@@ -210,8 +210,8 @@
           }
         ],
         "rule_id": "OSV-UNRATED-1",
-        "scanner_image": "ghcr.io/google/osv-scanner:v2.2.4",
-        "scanner_version": "2.2.4",
+        "scanner_image": "ghcr.io/google/osv-scanner:v2.7.0",
+        "scanner_version": "2.7.0",
         "snapshot_commit": "0123456789abcdef0123456789abcdef01234567"
       }
     },
@@ -228,9 +228,9 @@
       "remediation": "Revoke the exposed credential, remove it from the repository history, and load it from a secret manager at runtime.",
       "provenance": {
         "scanner": "gitleaks",
-        "scanner_version": "8.18.4",
+        "scanner_version": "8.30.1",
         "parser": "gitleaks-json-v1",
-        "scanner_image": "ghcr.io/gitleaks/gitleaks:v8.18.4",
+        "scanner_image": "ghcr.io/gitleaks/gitleaks:v8.30.1",
         "rule_id": "aws-access-token",
         "native_fingerprint": "gitleaks:fp-aws-env-3",
         "snapshot_commit": "0123456789abcdef0123456789abcdef01234567"
@@ -253,8 +253,8 @@
         "fingerprint": "gitleaks:fp-aws-env-3",
         "parser": "gitleaks-json-v1",
         "rule_id": "aws-access-token",
-        "scanner_image": "ghcr.io/gitleaks/gitleaks:v8.18.4",
-        "scanner_version": "8.18.4",
+        "scanner_image": "ghcr.io/gitleaks/gitleaks:v8.30.1",
+        "scanner_version": "8.30.1",
         "snapshot_commit": "0123456789abcdef0123456789abcdef01234567",
         "start_column": 21
       }
@@ -272,9 +272,9 @@
       "remediation": "Upgrade lodash to version 9.9.9 or later (declared in package-lock.json), then re-lock and rescan.",
       "provenance": {
         "scanner": "osv",
-        "scanner_version": "2.2.4",
+        "scanner_version": "2.7.0",
         "parser": "osv-json-v1",
-        "scanner_image": "ghcr.io/google/osv-scanner:v2.2.4",
+        "scanner_image": "ghcr.io/google/osv-scanner:v2.7.0",
         "rule_id": "GHSA-4xc9-xhrj-v574",
         "native_fingerprint": "osv:8fabc02a29381a0fbf66a0797ac3517efe708e9e2fed3d31e0140aa7107d2d01",
         "snapshot_commit": "0123456789abcdef0123456789abcdef01234567"
@@ -333,8 +333,8 @@
           }
         ],
         "rule_id": "GHSA-4xc9-xhrj-v574",
-        "scanner_image": "ghcr.io/google/osv-scanner:v2.2.4",
-        "scanner_version": "2.2.4",
+        "scanner_image": "ghcr.io/google/osv-scanner:v2.7.0",
+        "scanner_version": "2.7.0",
         "snapshot_commit": "0123456789abcdef0123456789abcdef01234567"
       }
     }
@@ -348,9 +348,9 @@
       "provenance": [
         {
           "scanner": "gitleaks",
-          "scanner_version": "8.18.4",
+          "scanner_version": "8.30.1",
           "parser": "gitleaks-json-v1",
-          "scanner_image": "ghcr.io/gitleaks/gitleaks:v8.18.4",
+          "scanner_image": "ghcr.io/gitleaks/gitleaks:v8.30.1",
           "rule_id": "aws-access-token",
           "native_fingerprint": "gitleaks:fp-aws-env-3",
           "snapshot_commit": "0123456789abcdef0123456789abcdef01234567"

@@ -63,6 +63,12 @@ export const dashboardPaths = {
   jobsLite: () => '/dashboard/jobs-lite',
 };
 
+export const healthPaths = {
+  simple: () => '/health',
+  ready: () => '/health/ready',
+  deep: () => '/health/deep',
+};
+
 export const ssePaths = {
   job: (jobId: string) => `/sse/job/${enc(jobId)}`,
 };

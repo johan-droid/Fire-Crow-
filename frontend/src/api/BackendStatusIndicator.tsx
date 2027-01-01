@@ -2,8 +2,8 @@
 //
 // Truthfulness rules (Phase 23 §4), enforced by api/health.ts:
 // - "Online" means the health endpoint answered and reported ready. It never
-//   claims scanners are operational: no endpoint reports that, and scanner
-//   execution is unproven in every deployed environment.
+//   claims scanners are operational: detailed scanner capabilities exist only
+//   on the admin-only /health/deep endpoint and belong in the audit flow.
 // - "Degraded" means the service answered but reports a dependency unhealthy.
 // - "Waking up" (FC-OPS-EMAIL-001) means our own bounded timeout fired: on a
 //   free-tier host that may be a cold start or an outage, and the label says

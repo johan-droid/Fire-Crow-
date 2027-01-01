@@ -305,15 +305,28 @@ pub async fn health_ready(State(state): State<Arc<crate::AppState>>) -> impl Int
                 "invariants": "ok",
             })),
         ),
-        Ok(missing) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "status": "degraded",
-                "database": "connected",
-                "invariants": "incomplete",
-                "missing_invariants": missing,
-            })),
-        ),
+        Ok(missing) => {
+            tracing::warn!(
+                missing_count = missing.len(),
+                missing = ?missing,
+                "Readiness probe failed: required database security invariants are incomplete"
+            );
+            let body = if state.settings().debug {
+                serde_json::json!({
+                    "status": "degraded",
+                    "database": "connected",
+                    "invariants": "incomplete",
+                    "missing_invariants": missing,
+                })
+            } else {
+                serde_json::json!({
+                    "status": "degraded",
+                    "database": "connected",
+                    "invariants": "incomplete",
+                })
+            };
+            (StatusCode::SERVICE_UNAVAILABLE, Json(body))
+        }
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({

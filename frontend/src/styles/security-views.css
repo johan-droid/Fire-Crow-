@@ -65,6 +65,7 @@
 }
 
 .shell .sv-status-chip.is-completed,
+.shell .sv-status-chip.is-completed-findings,
 .shell .sv-status-chip.is-success,
 .shell .sv-status-chip.is-success_clean,
 .shell .sv-status-chip.is-success_findings {
@@ -76,12 +77,13 @@
 .shell .sv-status-chip.is-running,
 .shell .sv-status-chip.is-queued,
 .shell .sv-status-chip.is-pending {
-  color: #7dd3fc;
-  border-color: rgba(56, 189, 248, 0.32);
-  background: rgba(56, 189, 248, 0.1);
+  color: var(--dash-accent-hover);
+  border-color: var(--dash-accent-border);
+  background: var(--dash-accent-dim);
 }
 
 .shell .sv-status-chip.is-partial,
+.shell .sv-status-chip.is-timed-out,
 .shell .sv-status-chip.is-timeout,
 .shell .sv-status-chip.is-timed_out,
 .shell .sv-status-chip.is-unavailable {
@@ -91,6 +93,12 @@
 }
 
 .shell .sv-status-chip.is-skipped {
+  color: var(--dash-text-2);
+  border-color: var(--dash-border);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.shell .sv-status-chip.is-unknown {
   color: var(--dash-text-2);
   border-color: var(--dash-border);
   background: rgba(148, 163, 184, 0.08);
@@ -292,19 +300,10 @@
 .shell .sv-progress-indeterminate {
   position: absolute;
   inset: 0;
-  width: 38%;
+  width: 100%;
   border-radius: 4px;
-  background: linear-gradient(90deg, transparent, var(--dash-accent), transparent);
-  animation: svIndeterminate 1.4s ease-in-out infinite;
-}
-
-@keyframes svIndeterminate {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(260%); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .shell .sv-progress-indeterminate { animation: none; width: 100%; opacity: 0.4; }
+  background: var(--dash-border);
+  opacity: 0.8;
 }
 
 .shell .sv-scanner-table th {

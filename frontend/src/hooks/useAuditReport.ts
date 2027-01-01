@@ -14,6 +14,7 @@ export interface AuditReportState {
   reportError: string | null;
   graph: AttackGraph | null;
   graphState: 'idle' | 'loading' | 'loaded' | 'error';
+  graphError: string | null;
   narrative: NarrativeResponse | null;
   narrativeState: 'idle' | 'loading' | 'loaded' | 'absent' | 'disabled' | 'error';
   narrativeError: string | null;
@@ -42,12 +43,14 @@ export function useAuditReport(
   jobId: string | null,
   executionId: string | null,
   onNotify?: (tone: ToastTone, message: string) => void,
+  reloadKey = 0,
 ): AuditReportState {
   const [report, setReport] = useState<CanonicalAuditReport | null>(null);
   const [reportState, setReportState] = useState<AuditReportState['reportState']>('idle');
   const [reportError, setReportError] = useState<string | null>(null);
   const [graph, setGraph] = useState<AttackGraph | null>(null);
   const [graphState, setGraphState] = useState<AuditReportState['graphState']>('idle');
+  const [graphError, setGraphError] = useState<string | null>(null);
   const [narrative, setNarrative] = useState<NarrativeResponse | null>(null);
   const [narrativeState, setNarrativeState] = useState<AuditReportState['narrativeState']>('idle');
   const [narrativeError, setNarrativeError] = useState<string | null>(null);
@@ -57,18 +60,27 @@ export function useAuditReport(
     if (!jobId || !executionId) {
       setReport(null);
       setReportState('idle');
+      setReportError(null);
       setGraph(null);
       setGraphState('idle');
+      setGraphError(null);
       setNarrative(null);
       setNarrativeState('idle');
       setNarrativeError(null);
+      setDownloading(null);
       return;
     }
 
     let cancelled = false;
+    // Never leave data from the previously selected attempt visible while the
+    // new execution-scoped requests are in flight.
+    setReport(null);
     setReportState('loading');
     setReportError(null);
+    setGraph(null);
     setGraphState('loading');
+    setGraphError(null);
+    setNarrative(null);
     setNarrativeState('loading');
     setNarrativeError(null);
 
@@ -96,10 +108,11 @@ export function useAuditReport(
         setGraph(g);
         setGraphState('loaded');
       })
-      .catch(() => {
+      .catch((err) => {
         if (cancelled) return;
         setGraph(null);
         setGraphState('error');
+        setGraphError(err instanceof Error ? err.message : 'Unable to load the correlation graph.');
       });
 
     api.getNarrative(jobId, executionId)
@@ -126,7 +139,7 @@ export function useAuditReport(
     return () => {
       cancelled = true;
     };
-  }, [jobId, executionId]);
+  }, [jobId, executionId, reloadKey]);
 
   const download = useCallback(
     async (format: ReportFormat) => {
@@ -181,6 +194,7 @@ export function useAuditReport(
     reportError,
     graph,
     graphState,
+    graphError,
     narrative,
     narrativeState,
     narrativeError,

@@ -73,6 +73,7 @@ export const reportFixture: CanonicalAuditReport = {
   },
   coverage: {
     state: 'SUCCESS_FINDINGS',
+    status: 'complete',
     complete: true,
     limitations: [],
     successful_scanners: ['gitleaks'],

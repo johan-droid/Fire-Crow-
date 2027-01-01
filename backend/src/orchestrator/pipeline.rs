@@ -8,70 +8,8 @@ use crate::schemas::audit_state::{AuditState, Finding};
 use chrono::Utc;
 use sqlx::PgPool;
 
-/// Deterministic Tree-sitter dependency reachability enrichment for OSV
-/// findings, preserving raw CVSS/severity while attaching reachability class,
-/// import/call-site evidence, and reachability-weighted effective risk.
-fn annotate_reachability(findings: &mut [Finding], source_dir: &std::path::Path) {
-    if !findings
-        .iter()
-        .any(|finding| finding.scanner_name.as_deref() == Some("osv"))
-    {
-        return;
-    }
-    let policy = firecrow_core::policy::Policy::default();
-    let index = firecrow_core::analysis::index_repository(source_dir, &policy);
-    let scopes = firecrow_core::analysis::parse_manifest_scopes(source_dir);
-    for finding in findings.iter_mut() {
-        if finding.scanner_name.as_deref() != Some("osv") {
-            continue;
-        }
-        let Some(raw) = finding.metadata_json.as_deref() else {
-            continue;
-        };
-        let Ok(serde_json::Value::Object(mut metadata)) =
-            serde_json::from_str::<serde_json::Value>(raw)
-        else {
-            continue;
-        };
-        let Some(package) = metadata
-            .get("package")
-            .and_then(|value| value.as_str())
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        let result =
-            firecrow_core::analysis::classify_dependency_reachability(&package, &index, &scopes);
-        let raw_cvss = finding
-            .cvss_score
-            .or_else(|| {
-                metadata
-                    .get("cvss")
-                    .or_else(|| metadata.get("cvss_score"))
-                    .and_then(|value| value.as_f64())
-            })
-            .unwrap_or(match finding.severity {
-                crate::models::Severity::Critical => 9.5,
-                crate::models::Severity::High => 7.5,
-                crate::models::Severity::Medium => 5.0,
-                crate::models::Severity::Low => 2.5,
-                _ => 0.0,
-            });
-        let effective = firecrow_core::analysis::adjust_risk_score(raw_cvss, result.classification);
-        metadata.insert(
-            "reachability".into(),
-            serde_json::json!(result.classification.as_str()),
-        );
-        metadata.insert(
-            "reachability_evidence".into(),
-            serde_json::json!(result.evidence_locations),
-        );
-        metadata.insert("raw_cvss".into(), serde_json::json!(raw_cvss));
-        metadata.insert("effective_risk_score".into(), serde_json::json!(effective));
-        metadata.insert("effective_risk".into(), serde_json::json!(effective));
-        finding.metadata_json = Some(serde_json::Value::Object(metadata).to_string());
-    }
-}
+pub use crate::blackbox::aggregator::deduplicate_cross_scanner_findings;
+pub use crate::blackbox::aggregator::{finding_in_changed_scope, normalize_scope_path};
 
 /// Abort-on-drop guard for background lease heartbeat pollers (`HIGH-12`).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -79,120 +17,6 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-/// Deterministic cross-scanner deduplication preserving full provenance.
-///
-/// Groups overlapping detections across complementary engines without merging
-/// distinct issues solely by title:
-/// - Secrets: `(file_path, line_number, "secret")` (e.g., `native` + `gitleaks` + `trivy`)
-/// - Dependency CVEs: `(package, installed_version, vuln_id)` (e.g., `osv` + `trivy`)
-/// - SAST: `(file_path, line_number, cwe_id)` (e.g., `native` + `semgrep`)
-///
-/// Keeps the highest-authority finding as representative (`gitleaks` > `trivy` >
-/// `native` for secrets; `osv` > `trivy` for deps; `semgrep` > `native` for SAST)
-/// and records all detecting tools in `metadata_json.corroborated_by` so scoring
-/// never double-counts duplicates.
-pub fn deduplicate_cross_scanner_findings(findings: Vec<Finding>) -> (Vec<Finding>, usize) {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    fn authority(scanner: &str) -> u8 {
-        match scanner {
-            "gitleaks" | "osv" | "semgrep" => 3,
-            "trivy" => 2,
-            "cicd" => 2,
-            "native" => 1,
-            _ => 0,
-        }
-    }
-
-    fn dedup_key(f: &Finding) -> Option<String> {
-        let fp = f.file_path.as_deref().unwrap_or("").trim();
-        let line = f.line_number.unwrap_or(0);
-        let meta: serde_json::Value = f
-            .metadata_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(serde_json::Value::Null);
-        let cat = meta.get("category").and_then(|v| v.as_str()).unwrap_or("");
-        let scanner = f.scanner_name.as_deref().unwrap_or("");
-
-        if scanner == "osv" || (scanner == "trivy" && cat == "dependency") {
-            let pkg = meta.get("package").and_then(|v| v.as_str())?;
-            let ver = meta.get("installed_version").and_then(|v| v.as_str())?;
-            let vid = meta
-                .get("vulnerability_id")
-                .or_else(|| meta.get("rule_id"))
-                .and_then(|v| v.as_str())?;
-            return Some(format!(
-                "dep:{}:{}@{}",
-                pkg.to_ascii_lowercase(),
-                ver,
-                vid.to_ascii_uppercase()
-            ));
-        }
-
-        if (scanner == "gitleaks" || cat == "secret") && !fp.is_empty() && line > 0 {
-            return Some(format!("sec:{fp}:{line}"));
-        }
-
-        if (scanner == "semgrep" || cat == "sast") && !fp.is_empty() && line > 0 {
-            if let Some(cwe) = f.cwe_id.as_deref().filter(|c| !c.trim().is_empty()) {
-                return Some(format!("sast:{fp}:{line}:{}", cwe.to_ascii_uppercase()));
-            }
-        }
-
-        None
-    }
-
-    let mut groups: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
-    let mut unkeyed: Vec<Finding> = Vec::new();
-
-    for f in findings {
-        if let Some(k) = dedup_key(&f) {
-            groups.entry(k).or_default().push(f);
-        } else {
-            unkeyed.push(f);
-        }
-    }
-
-    let mut out = unkeyed;
-    let mut merged_count = 0usize;
-
-    for (_k, mut group) in groups {
-        if group.len() == 1 {
-            out.push(group.pop().expect("len == 1"));
-            continue;
-        }
-        merged_count += group.len() - 1;
-        let mut sources: BTreeSet<String> = BTreeSet::new();
-        for f in &group {
-            if let Some(s) = f.scanner_name.as_deref() {
-                sources.insert(s.to_string());
-            }
-        }
-        group.sort_by(|a, b| {
-            authority(b.scanner_name.as_deref().unwrap_or(""))
-                .cmp(&authority(a.scanner_name.as_deref().unwrap_or("")))
-        });
-        let mut primary = group.remove(0);
-        if sources.len() > 1 {
-            if let Some(raw) = primary.metadata_json.as_deref() {
-                if let Ok(serde_json::Value::Object(mut obj)) =
-                    serde_json::from_str::<serde_json::Value>(raw)
-                {
-                    obj.insert(
-                        "corroborated_by".into(),
-                        serde_json::json!(sources.into_iter().collect::<Vec<_>>()),
-                    );
-                    primary.metadata_json = Some(serde_json::Value::Object(obj).to_string());
-                }
-            }
-        }
-        out.push(primary);
-    }
-
-    (out, merged_count)
 }
 
 /// Terminal outcome of the pipeline.
@@ -288,21 +112,6 @@ pub struct ExecutionInput {
     /// environment variable if `github_token` is absent or empty. Always set
     /// for installation-scoped jobs and worker-resolved credential paths.
     pub no_platform_token_fallback: bool,
-}
-
-fn normalize_scope_path(path: &str) -> String {
-    let path = path.trim().replace('\\', "/");
-    path.strip_prefix("./").unwrap_or(&path).to_string()
-}
-
-fn finding_in_changed_scope(
-    finding: &Finding,
-    changed_files: &std::collections::BTreeSet<String>,
-) -> bool {
-    let Some(path) = finding.file_path.as_deref() else {
-        return false;
-    };
-    changed_files.contains(&normalize_scope_path(path))
 }
 
 pub async fn execute_audit_job(
@@ -811,29 +620,13 @@ async fn run_pipeline(
     // summary form) and consumed by the report phase below.
     let mut scanner_results: Vec<crate::agents::scanner::ScannerResult> = Vec::new();
 
-    // scan — the real scanner runtime, one scanner at a time over the same
-    // snapshot. The orchestrator knows only `run secret scan` /
-    // `run dependency scan`; how each tool understands the tree lives in its
-    // adapter. Every scanner's outcome is explicit, and only successful runs
-    // may feed the rest of the pipeline: a failed, timed-out, or cancelled
-    // scan is unknown coverage, never zero findings. Usable findings are kept
-    // even when another scanner fails; incomplete coverage becomes Partial,
-    // never a complete result.
+    let mut prepared_from_blackbox: Option<canonical_audit::NormalizedPersisted> = None;
+
+    // scan — unified Black Box 1.0 execution boundary (registry, admission,
+    // Docker-free native execution, failure classification, cross-scanner
+    // deduplication, diff scoping, reachability enrichment, and canonical
+    // evidence validation).
     step!("scan", async {
-        // Docker execution is disabled in the active audit execution path.
-        // All scanners execute via the Docker-free native engine supervisor.
-        if std::env::var("SCANNER_EXECUTION_MODE")
-            .map(|v| v.trim().eq_ignore_ascii_case("container"))
-            .unwrap_or(false)
-        {
-            tracing::warn!(
-                job_id,
-                "SCANNER_EXECUTION_MODE=container requested, but Docker execution is disabled in the active pipeline; enforcing native mode"
-            );
-        }
-        let sandbox = crate::services::sandbox::SandboxManager::with_mode(
-            crate::services::sandbox::ExecutionMode::Native,
-        );
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _poller = AbortOnDrop(spawn_lease_guard(pool, job_id, lease, cancel_flag.clone()));
         let snapshot = fetched.snapshot();
@@ -843,80 +636,61 @@ async fn run_pipeline(
             file_count: snapshot.file_count,
             total_size: snapshot.total_size,
         };
-        // One unified dispatcher for all four scanner agents. Each agent has
-        // its own durable lifecycle row, bounded concurrency, and honest
-        // unavailable/skipped/failed reporting.
         let cancel_arc: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = {
             let flag = cancel_flag.clone();
             std::sync::Arc::new(move || flag.load(std::sync::atomic::Ordering::Relaxed))
         };
-        let scan_run = crate::scanners::agent::run_scan_agents(
+        let bb = crate::blackbox::BlackBoxEngine::execute(crate::blackbox::BlackBoxRequest {
             pool,
             job_id,
             lease,
-            Some(snapshot),
-            &input,
-            &sandbox,
-            cancel_arc,
-        )
+            snapshot: Some(snapshot),
+            input: &input,
+            changed_scope: changed_scope.as_ref(),
+            cancel: cancel_arc,
+        })
         .await;
         drop(_poller);
-        let mut results = scan_run?;
-
-        // Ensure every expected scanner identity produced a terminal result
-        // (even after panic/join errors) before calculating coverage/score.
-        canonical_audit::ensure_expected_scanner_results(
-            &mut results,
-            &crate::scanners::agent::SCANNER_AGENT_NAMES,
-            &input,
-        );
+        let bb = bb?;
 
         // Scanning can legitimately take many minutes. Report liveness so the
-        // reaper can tell a slow-but-healthy execution from a dead one, instead
-        // of inferring death from elapsed time.
+        // reaper can tell a slow-but-healthy execution from a dead one.
         let _ = execution::heartbeat(pool, &lease.execution_id, &lease.owner_token).await;
 
-        for result in &results {
+        for result in &bb.scanner_results {
             state
                 .scanner_execution
                 .insert(result.scanner.clone(), result.execution_record.clone());
         }
-        let scanners: Vec<&crate::agents::scanner::ScannerResult> = results.iter().collect();
-        let (mut findings, coverage, detail) = canonical_audit::aggregate_scan_results(&scanners);
-        let (deduped_findings, cross_scanner_dups) = deduplicate_cross_scanner_findings(findings);
-        findings = deduped_findings;
-        if cross_scanner_dups > 0 {
+        state.scanner_execution.insert(
+            "blackbox".to_string(),
+            serde_json::to_value(&bb.metrics).unwrap_or(serde_json::Value::Null),
+        );
+        if bb.aggregation.cross_scanner_duplicates_merged > 0 {
             state.scanner_execution.insert(
                 "deduplication".to_string(),
-                serde_json::json!({ "merged_cross_scanner_duplicates": cross_scanner_dups }),
+                serde_json::json!({
+                    "merged_cross_scanner_duplicates": bb.aggregation.cross_scanner_duplicates_merged
+                }),
             );
         }
-        if let Some(ref changed_files) = changed_scope {
-            findings.retain(|finding| finding_in_changed_scope(finding, changed_files));
-        }
-        annotate_reachability(&mut findings, fetched.path());
-        // Analysis ran if any scanner reported. Coverage completeness is
-        // tracked separately so a partial result can never receive a score.
-        state.analysis_performed = results.iter().any(|r| r.analyzed());
-        state.coverage_complete = coverage.complete;
-        state.coverage_detail = detail.clone();
-        state.coverage_limitations = coverage.limitations.clone();
+        state.analysis_performed = bb.scanner_results.iter().any(|r| r.analyzed());
+        state.coverage_complete = bb.aggregation.coverage_complete;
+        state.coverage_detail = bb.aggregation.coverage_detail.clone();
+        state.coverage_limitations = bb.aggregation.coverage_limitations.clone();
         state.scanner_execution.insert(
             "coverage".to_string(),
             serde_json::json!({
-                "status": coverage.status.as_str(),
-                "complete": coverage.complete,
-                "successful_scanners": coverage.successful_scanners,
-                "unsuccessful_scanners": coverage.unsuccessful_scanners,
-                "limitations": coverage.limitations,
+                "status": bb.aggregation.coverage_status.as_str(),
+                "complete": bb.aggregation.coverage_complete,
+                "successful_scanners": bb.aggregation.successful_scanners,
+                "unsuccessful_scanners": bb.aggregation.unsuccessful_scanners,
+                "limitations": bb.aggregation.coverage_limitations,
             }),
         );
-        state.findings = findings;
-
-        // Phase 13: keep this attempt's scanner results for the canonical-audit
-        // build in the report phase. Normalized findings are captured after
-        // `normalize_findings_for_persist` so the report matches persisted rows.
-        scanner_results = results;
+        state.findings = bb.aggregation.prepared.valid.clone();
+        prepared_from_blackbox = Some(bb.aggregation.prepared);
+        scanner_results = bb.scanner_results;
 
         // A cancelled scan ends the job as cancelled, not as a failure.
         if scanner_results
@@ -945,29 +719,20 @@ async fn run_pipeline(
         Ok(())
     });
 
-    // normalize — canonical identity first, then type-specific evidence
-    // validation. Exact duplicates are correlated rather than silently
-    // dropped; invalid findings are quarantined and counted. The pipeline may
-    // not carry invalid findings forward, so the count kept in
-    // `state.findings` is the count that can actually be persisted.
+    // normalize — record the canonical validation outcome already computed by
+    // Black Box 1.0 (avoiding double-normalization while preserving the
+    // phase_ledger `normalize` entry).
     let prepared = step!("normalize", async {
-        let normalized =
-            canonical_audit::normalize_findings_for_persist(std::mem::take(&mut state.findings));
-        if !normalized.invalid.is_empty() {
-            state.coverage_complete = false;
-            state.coverage_detail = Some(format!(
-                "{} finding(s) failed canonical evidence validation",
-                normalized.invalid.len()
-            ));
-            state.coverage_limitations.push(format!(
-                "{} finding(s) failed canonical evidence validation",
-                normalized.invalid.len()
-            ));
-            state.coverage_limitations.sort();
-            state.coverage_limitations.dedup();
+        match prepared_from_blackbox.take() {
+            Some(normalized) => Ok(normalized),
+            None => {
+                let normalized = canonical_audit::normalize_findings_for_persist(std::mem::take(
+                    &mut state.findings,
+                ));
+                state.findings = normalized.valid.clone();
+                Ok(normalized)
+            }
         }
-        state.findings = normalized.valid.clone();
-        Ok(normalized)
     });
     state
         .scanner_execution

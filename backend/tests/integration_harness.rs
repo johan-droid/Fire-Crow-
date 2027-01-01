@@ -100,16 +100,20 @@ async fn infra_insert_read_update_delete(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn infra_migrations_are_idempotent_on_reapplication(pool: sqlx::PgPool) {
     // Re-running the recorded migrations must be a no-op. sqlx tracks applied
-    // migrations in _sqlx_migrations, so this asserts on that bookkeeping rather
-    // than replaying raw SQL.
+    // migrations in _sqlx_migrations, so verify both the exact count and that
+    // calling `sqlx::migrate!("./migrations").run(&pool)` succeeds cleanly.
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("re-running migrations must be a no-op");
     let applied: Vec<(i64,)> = sqlx::query_as("SELECT version FROM _sqlx_migrations")
         .fetch_all(&pool)
         .await
         .expect("read applied migrations");
     assert_eq!(
         applied.len(),
-        7,
-        "expected the consolidated v1 baseline plus scanner/GitHub App/immutability migration chain (7 files), found {}",
+        10,
+        "expected the consolidated v1 baseline plus scanner/GitHub App/immutability/remediation migration chain (10 files), found {}",
         applied.len()
     );
 }

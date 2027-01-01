@@ -256,7 +256,10 @@ pub async fn build_state(
             &settings.r2_access_key_id,
             &settings.r2_secret_access_key,
             &settings.r2_bucket_name,
-            format!("{}/workspace/storage", crate::config::WORKSPACE_DIR),
+            crate::config::workspace_dir()
+                .join("workspace/storage")
+                .to_string_lossy()
+                .into_owned(),
             "auto",
         )
         .await?,

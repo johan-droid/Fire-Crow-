@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Plus } from 'lucide-react';
 import { api } from '../../api/client';
 import { fromDetailFindings, fromReportFindings } from '../../api/explorer';
-import type { ExecutionHistoryEntry, GraphNode, JobDetailResponse, JobResponse } from '../../api/types';
+import type { GraphNode, JobDetailResponse, JobResponse } from '../../api/types';
 import { EmptyState, fmtUtc, repoLabel, StatusPill } from '../../dash';
 import { useAuditReport } from '../../hooks/useAuditReport';
 import { AttackGraphView } from './AttackGraphView';
@@ -22,6 +22,7 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
   const [detail, setDetail] = useState<JobDetailResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [historyWarning, setHistoryWarning] = useState<string | null>(null);
   const [tab, setTab] = useState<WorkspaceTab>('findings');
   const [focusedNode, setFocusedNode] = useState<{ id: string; label: string } | null>(null);
 
@@ -44,18 +45,27 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
       setDetail(null);
       setExecutionId(null);
       setLoadError(null);
+      setHistoryWarning(null);
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setLoadError(null);
+    setHistoryWarning(null);
     setFocusedNode(null);
-    Promise.all([
-      api.jobDetail(selectedJob.id),
-      api.jobExecutions(selectedJob.id).catch(() => [] as ExecutionHistoryEntry[]),
+    Promise.allSettled([
+      api.jobDetail(selectedJob.id, controller.signal),
+      api.jobExecutions(selectedJob.id, controller.signal),
     ])
-      .then(([d, execs]) => {
+      .then(([detailResult, executionsResult]) => {
         if (cancelled) return;
+        if (detailResult.status === 'rejected') throw detailResult.reason;
+        const d = detailResult.value;
+        const execs = executionsResult.status === 'fulfilled' ? executionsResult.value : [];
+        if (executionsResult.status === 'rejected') {
+          setHistoryWarning('Attempt history could not be loaded. Showing findings from the audit detail response.');
+        }
         setDetail(d);
         const latestExec =
           execs.length > 0 ? execs[execs.length - 1].execution_id : d.execution_id ?? null;
@@ -70,16 +80,21 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [selectedJob]);
 
   const reportState = useAuditReport(selectedJob?.id ?? null, executionId);
 
   const rows = useMemo(() => {
-    if (reportState.report) return fromReportFindings(reportState.report.findings);
-    if (detail?.findings) return fromDetailFindings(detail.findings);
+    if (reportState.report) {
+      return fromReportFindings(reportState.report.findings, reportState.report.correlations);
+    }
+    if (detail?.findings && detail.execution_id === executionId) return fromDetailFindings(detail.findings);
     return [];
-  }, [reportState.report, detail]);
+  }, [reportState.report, detail, executionId]);
 
   const handleNodeClick = (nodeId: string, node: GraphNode) => {
     setFocusedNode({ id: nodeId, label: node.label });
@@ -104,7 +119,7 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
           <div>
             <h2 id="findings-workspace-heading" className="panel-title">Investigate an audit</h2>
             <p className="fc-muted-sm">
-              Counts are read strictly from each execution&apos;s persisted canonical report — never estimated here.
+              Findings come from the backend response for this execution; counts are never estimated here. Canonical report data is preferred, with matching execution-detail rows used when a report is absent.
             </p>
           </div>
           <button type="button" className="fc-btn fc-btn-primary fc-btn-sm" onClick={onNewAudit}>
@@ -206,6 +221,18 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
             </button>
           </div>
 
+          {historyWarning && <div className="fc-calm-note" role="status">{historyWarning}</div>}
+          {reportState.reportError && (
+            <div className="error-box" role="alert">
+              Canonical report request failed: {reportState.reportError} Matching backend execution-detail findings remain available when returned.
+            </div>
+          )}
+          {reportState.reportState === 'absent' && (
+            <div className="fc-calm-note" role="status">
+              No canonical report was returned for this execution. Findings below come from the matching audit-detail response, when available.
+            </div>
+          )}
+
           <div className="fc-findings-pane">
             {loading || reportState.reportState === 'loading' ? (
               <div className="state-skeleton" style={{ height: 120 }} aria-busy="true">
@@ -232,6 +259,7 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
               <AttackGraphView
                 graph={reportState.graph}
                 state={reportState.graphState}
+                error={reportState.graphError}
                 correlations={reportState.report?.correlations ?? []}
                 selectedNodeId={tab === 'graph' ? focusedNode?.id ?? null : null}
                 onNodeClick={handleNodeClick}

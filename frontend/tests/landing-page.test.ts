@@ -25,6 +25,13 @@ describe('landing navigation covers every section', () => {
       );
     }
   });
+
+  it('keeps the primary links available through an accessible mobile toggle', () => {
+    assert.match(page, /aria-controls="lp-primary-nav"/);
+    assert.match(page, /aria-expanded=\{mobileNavOpen\}/);
+    assert.match(page, /setMobileNavOpen\(\(open\) => !open\)/);
+    assert.match(css, /\.lp-nav-links\.is-open\s*\{\s*display: flex;/);
+  });
 });
 
 describe('free-tier preview disclosure', () => {
@@ -88,8 +95,8 @@ describe('access request never fakes a submission', () => {
 });
 
 describe('capability claims match the implementation', () => {
-  it('names all four real scanner agents', () => {
-    for (const scanner of ['Gitleaks', 'Semgrep', 'OSV-Scanner', 'CI/CD']) {
+  it('names all six canonical scanner adapters', () => {
+    for (const scanner of ['Native', 'CI/CD', 'Gitleaks', 'Semgrep', 'OSV', 'Trivy']) {
       assert.ok(page.includes(scanner), `missing real scanner '${scanner}'`);
     }
   });
@@ -130,23 +137,25 @@ describe('capability claims match the implementation', () => {
 });
 
 describe('landing surface quality', () => {
-  it('keeps a skip link, visible focus, glass treatment, and reduced-motion support', () => {
+  it('keeps a skip link, visible focus, flat surfaces, and reduced-motion support', () => {
     assert.match(page, /className="lp-skip"/);
     assert.match(css, /:focus-visible/);
-    assert.match(css, /backdrop-filter:/);
-    assert.match(css, /@media \(prefers-reduced-motion: no-preference\)/);
+    assert.doesNotMatch(css, /backdrop-filter:/);
+    assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+    assert.match(css, /--lp-accent: var\(--dash-accent\)/);
+    assert.match(css, /id="how-it-works"|\.lp-steps/);
   });
 
-  it('includes entrances, smooth hover states, and scroll-driven reveals', () => {
-    assert.match(css, /@keyframes lp-rise/);
-    assert.match(css, /animation-timeline: view\(\)/);
-    assert.match(css, /@supports \(\(animation-timeline: view\(\)\) and \(animation-range: entry\)\)/);
-    assert.match(css, /\.lp-btn:active\s*\{[^}]*scale:/, 'buttons need press feedback');
+  it('uses direct interaction feedback without entrance or scroll animation', () => {
+    assert.doesNotMatch(css, /@keyframes lp-rise/);
+    assert.doesNotMatch(css, /animation-timeline: view\(\)/);
+    assert.match(css, /\.lp-btn,\s*\.lp-nav-links a/);
   });
 
-  it('keeps login glass treatment, animation, and reduced-motion support', () => {
-    assert.match(loginCss, /backdrop-filter:/);
-    assert.match(loginCss, /@keyframes lg-card-in/);
-    assert.match(loginCss, /@media \(prefers-reduced-motion: no-preference\)/);
+  it('keeps login surfaces restrained and accessible', () => {
+    assert.doesNotMatch(loginCss, /backdrop-filter:/);
+    assert.doesNotMatch(loginCss, /@keyframes lg-card-in/);
+    assert.match(loginCss, /@media \(max-width: 520px\)/);
+    assert.match(loginCss, /var\(--lg-accent\)/);
   });
 });

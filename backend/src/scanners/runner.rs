@@ -74,14 +74,7 @@ pub async fn run_adapters(
 }
 
 /// Default deterministic Docker-free scanner suite (zero LLM calls).
-/// Ordered sequentially from lightest to heaviest for single-worker Render Free execution.
+/// Delegates to the canonical Black Box 1.0 scanner registry.
 pub fn default_adapters() -> Vec<Arc<dyn ScannerAdapter>> {
-    vec![
-        Arc::new(super::NativeAdapter),
-        Arc::new(super::CicdAdapter),
-        Arc::new(super::GitleaksAdapter),
-        Arc::new(super::OsvAdapter),
-        Arc::new(super::SemgrepAdapter),
-        Arc::new(super::TrivyAdapter),
-    ]
+    crate::blackbox::registry::default_adapters()
 }

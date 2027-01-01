@@ -21,6 +21,7 @@ import { AiSummaryPanel } from './AiSummaryPanel';
 import { FindingsInspector } from '../findings/FindingsInspector';
 import { AttackGraphView } from '../findings/AttackGraphView';
 import { ScannerProgressPanel } from './ScannerProgressPanel';
+import { presentAuditResult } from './scannerPresentation';
 
 type InspectorTab = 'findings' | 'scanners' | 'timeline' | 'graph';
 
@@ -42,8 +43,10 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
   const [loading, setLoading] = useState(false);
   const [graphFocus, setGraphFocus] = useState<{ id: string; label: string } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [detailWarnings, setDetailWarnings] = useState<string[]>([]);
   const [actionBusy, setActionBusy] = useState(false);
   const [emailBusy, setEmailBusy] = useState(false);
+  const [reportReloadKey, setReportReloadKey] = useState(0);
   const lastOutsideFocusRef = useRef<HTMLElement | null>(null);
 
   // Escape-to-close, Tab focus trap, and focus restoration (a11y contract).
@@ -83,8 +86,37 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
   }, [job, onClose]);
 
   const isLive = Boolean(job && (job.status === 'queued' || job.status === 'running'));
-  const stream = useAuditStream(job?.id ?? null, isLive, () => onMutated());
-  const reportState = useAuditReport(job?.id ?? null, selectedExecId, onNotify);
+  const stream = useAuditStream(job?.id ?? null, isLive, (terminalJob) => {
+    if (terminalJob.id === job?.id) setReportReloadKey((version) => version + 1);
+    onMutated();
+  });
+  const reportState = useAuditReport(job?.id ?? null, selectedExecId, onNotify, reportReloadKey);
+  const currentJobId = job?.id ?? null;
+  const hasTerminalStreamUpdate = Boolean(
+    stream.job &&
+      stream.job.id === currentJobId &&
+      ['completed', 'failed', 'cancelled', 'partial', 'engine_unavailable'].includes(stream.job.status),
+  );
+
+  useEffect(() => {
+    if (!currentJobId || !hasTerminalStreamUpdate) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    api.jobExecutions(currentJobId, controller.signal)
+      .then((history) => { if (!cancelled) setExecutions(history); })
+      .catch(() => {
+        if (!cancelled) {
+          setDetailWarnings((warnings) => [
+            ...warnings.filter((warning) => warning !== 'Attempt history may be stale because the terminal refresh failed.'),
+            'Attempt history may be stale because the terminal refresh failed.',
+          ]);
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [currentJobId, hasTerminalStreamUpdate]);
 
   useEffect(() => {
     if (!job) {
@@ -95,30 +127,43 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
       setInitialScanners([]);
       setSelectedExecId(null);
       setModalError(null);
+      setDetailWarnings([]);
       return;
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setModalError(null);
+    setDetailWarnings([]);
     setInitialProgress(null);
     setInitialScanners([]);
     setTab(job.status === 'queued' || job.status === 'running' ? 'scanners' : 'findings');
     setGraphFocus(null);
 
-    Promise.all([
-      api.jobDetail(job.id),
-      api.jobExecutions(job.id).catch(() => [] as ExecutionHistoryEntry[]),
-      api.jobPhases(job.id).catch(() => [] as PhaseLedgerEntry[]),
-      api.jobProgress(job.id).catch(() => null),
+    Promise.allSettled([
+      api.jobDetail(job.id, controller.signal),
+      api.jobExecutions(job.id, controller.signal),
+      api.jobPhases(job.id, controller.signal),
+      api.jobProgress(job.id, controller.signal),
     ])
-      .then(([d, execs, phaseRows, progressRow]) => {
+      .then(([detailResult, executionsResult, phasesResult, progressResult]) => {
         if (cancelled) return;
+        if (detailResult.status === 'rejected') throw detailResult.reason;
+        const d = detailResult.value;
+        const execs = executionsResult.status === 'fulfilled' ? executionsResult.value : [];
+        const phaseRows = phasesResult.status === 'fulfilled' ? phasesResult.value : [];
+        const progressRow = progressResult.status === 'fulfilled' ? progressResult.value : null;
+        const warnings: string[] = [];
+        if (executionsResult.status === 'rejected') warnings.push('Attempt history could not be loaded.');
+        if (phasesResult.status === 'rejected') warnings.push('Execution phases could not be loaded.');
+        if (progressResult.status === 'rejected') warnings.push('Scanner progress could not be loaded.');
         setDetail(d);
         setExecutions(execs);
         setPhases(phaseRows);
         setInitialProgress(progressRow);
         setInitialScanners(progressRow?.scanners ?? []);
+        setDetailWarnings(warnings);
         const latestExec =
           execs.length > 0
             ? execs[execs.length - 1].execution_id
@@ -138,8 +183,9 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [job]);
+  }, [job, onNotify]);
 
   const effectiveJob = stream.job ?? detail?.job ?? job;
   const effectivePhases = stream.phases.length > 0 ? stream.phases : phases;
@@ -148,14 +194,27 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
     stream.scanners.length > 0
       ? stream.scanners
       : effectiveProgress?.scanners ?? initialScanners;
+  const latestExecId = executions.length > 0
+    ? executions[executions.length - 1].execution_id
+    : detail?.execution_id ?? null;
+  const selectedExecution = executions.find((execution) => execution.execution_id === selectedExecId) ?? null;
+  const isLatestSelected = selectedExecId !== null && selectedExecId === latestExecId;
 
   const explorerRows = useMemo(() => {
-    if (reportState.report) return fromReportFindings(reportState.report.findings);
-    if (detail?.findings) return fromDetailFindings(detail.findings);
+    if (reportState.report) {
+      return fromReportFindings(reportState.report.findings, reportState.report.correlations);
+    }
+    if (detail?.findings && detail.execution_id === selectedExecId) return fromDetailFindings(detail.findings);
     return [];
-  }, [reportState.report, detail]);
+  }, [reportState.report, detail, selectedExecId]);
 
   if (!job || !effectiveJob) return null;
+
+  const selectedStatus = isLatestSelected ? effectiveJob.status : selectedExecution?.status ?? null;
+  const resultPresentation = presentAuditResult(reportState.report, selectedStatus);
+  const scannedRepository = reportState.report?.identity.repository_url ?? effectiveJob.repo_url;
+  const scannedBranch = reportState.report?.identity.repo_branch ?? effectiveJob.repo_branch;
+  const scannedCommit = reportState.report?.identity.snapshot_commit ?? selectedExecution?.commit_sha ?? null;
 
   const handleGraphNodeClick = (nodeId: string, node: GraphNode) => {
     const match = explorerRows.find(
@@ -242,18 +301,44 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
 
         <div className="modal-body modal-body-scroll" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {modalError && <div className="error-box" role="alert">{modalError}</div>}
+          {detailWarnings.length > 0 && (
+            <div className="fc-calm-note" role="status">
+              <strong>Some audit details could not be refreshed.</strong>
+              <ul>{detailWarnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+            </div>
+          )}
           {reportState.reportError && <div className="error-box" role="alert">{reportState.reportError}</div>}
           {reportState.narrativeError && <div className="error-box" role="alert">{reportState.narrativeError}</div>}
-          {effectiveJob.status === 'partial' && (
-            <div className="fc-calm-note">
-              <strong>Not a complete audit.</strong> Partial coverage — one or more scanners failed or timed out.
+          <section className="fc-calm-note" aria-label="Selected audit result" data-testid="audit-result-summary">
+            <strong>{resultPresentation.label}</strong> — {resultPresentation.detail}
+            <div className="fc-muted-sm" style={{ marginTop: 6 }}>
+              Repository: <span className="fc-mono">{scannedRepository}</span> · branch: <span className="fc-mono">{scannedBranch}</span>
+              {scannedCommit ? <> · commit: <span className="fc-mono">{scannedCommit.slice(0, 12)}</span></> : ''}
+              {selectedExecution ? ` · attempt #${selectedExecution.attempt_number}` : ''}
             </div>
-          )}
-          {effectiveJob.status === 'engine_unavailable' && (
-            <div className="fc-calm-note">
-              <strong>Not a clean result.</strong> No scan engine ran for this execution.
+          </section>
+
+          <section className="fc-calm-note" aria-label="Report availability" data-testid="report-availability">
+            <strong>Report availability</strong>
+            <div className="fc-muted-sm" style={{ marginTop: 4 }}>
+              Report record: {selectedExecution
+                ? selectedExecution.has_report ? 'listed for this attempt' : 'no pre-existing report row'
+                : 'attempt record unavailable'}
+              {' · '}Report data: {reportState.reportState === 'loaded'
+                ? 'retrieved from backend'
+                : reportState.reportState === 'loading'
+                  ? 'loading'
+                  : reportState.reportState === 'absent'
+                    ? 'not returned for this attempt'
+                    : reportState.reportState === 'error'
+                      ? 'request failed'
+                      : 'not requested'}
+              {' · '}Downloads: {reportState.reportState === 'loaded' ? 'available while backend requests succeed' : 'unavailable until report data loads'}
             </div>
-          )}
+            <div className="fc-muted-sm" style={{ marginTop: 4 }}>
+              Backend storage durability and retention are not exposed here; no permanent download guarantee is implied.
+            </div>
+          </section>
 
           {/* Attempt history selector + Export controls */}
           <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
@@ -306,7 +391,7 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
               className={`fc-filter-tab ${tab === 'scanners' ? 'active' : ''}`}
               onClick={() => setTab('scanners')}
             >
-              Scanners &amp; progress{effectiveProgress ? ` (${Math.round(effectiveProgress.progress_percent)}%)` : ''}
+              Scanners &amp; progress{effectiveProgress && !effectiveProgress.indeterminate ? ` (${Math.round(effectiveProgress.progress_percent)}%)` : ''}
             </button>
             <button
               type="button"
@@ -345,15 +430,29 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
               onClearFocus={() => setGraphFocus(null)}
             />
           ) : tab === 'scanners' ? (
-            <ScannerProgressPanel
-              scanners={effectiveScanners}
-              progress={effectiveProgress}
-              transport={stream.transport}
-              streamError={stream.streamError}
-            />
+            isLatestSelected ? (
+              <ScannerProgressPanel
+                scanners={effectiveScanners}
+                progress={effectiveProgress}
+                auditStartedAt={selectedExecution?.started_at ?? effectiveJob.created_at}
+                auditFinishedAt={selectedExecution?.finished_at ?? (isLatestSelected ? effectiveJob.finished_at : null)}
+                transport={stream.transport}
+                streamError={stream.streamError}
+              />
+            ) : reportState.report ? (
+              <ExecutionTimeline
+                phases={[]}
+                scannerRuns={reportState.report.coverage.scanner_runs}
+                coverage={reportState.report.coverage}
+              />
+            ) : (
+              <div className="fc-calm-note" role="status">
+                Historical scanner details are unavailable for this attempt. Current progress belongs to the latest attempt and is not shown here.
+              </div>
+            )
           ) : tab === 'timeline' ? (
             <ExecutionTimeline
-              phases={effectivePhases}
+              phases={isLatestSelected ? effectivePhases : []}
               scannerRuns={reportState.report?.coverage.scanner_runs ?? []}
               coverage={reportState.report?.coverage ?? null}
               transport={stream.transport}
@@ -363,6 +462,7 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
             <AttackGraphView
               graph={reportState.graph}
               state={reportState.graphState}
+              error={reportState.graphError}
               correlations={reportState.report?.correlations ?? []}
               selectedNodeId={tab === 'graph' ? graphFocus?.id ?? null : null}
               onNodeClick={handleGraphNodeClick}

@@ -102,8 +102,8 @@ describe('login-site.css responsive styling & scoping', () => {
     assert.ok(loginCss.includes(':focus-visible'), 'focus-visible styling missing');
   });
 
-  it('animates smoothly while respecting reduced motion', () => {
-    assert.match(loginCss, /@keyframes/, 'entrance animation keyframes missing');
+  it('keeps motion to direct feedback and respects reduced motion', () => {
+    assert.doesNotMatch(loginCss, /@keyframes/, 'decorative entrance animation should not be present');
     assert.match(loginCss, /@media \(prefers-reduced-motion: no-preference\)/);
   });
 });

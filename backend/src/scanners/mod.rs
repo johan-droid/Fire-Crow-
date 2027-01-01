@@ -84,8 +84,17 @@ pub const SEMGREP_RULESET_PATH: &str = "/config/firecrow-sast.yml";
 /// version-controlled) rather than baked into an image. It is exposed to the
 /// container read-only and is the only non-repository path a scanner sees.
 pub fn semgrep_ruleset_host_dir() -> std::path::PathBuf {
-    // CARGO_MANIFEST_DIR is `<backend>/`, and the ruleset sits beside `src/`.
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scanners/semgrep")
+    // Local/test layout places scanners/ next to backend/src; container runner
+    // images copy backend/scanners directly to /app/scanners.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scanners/semgrep");
+    if manifest_dir.is_dir() {
+        return manifest_dir;
+    }
+    let container_dir = std::path::PathBuf::from("/app/scanners/semgrep");
+    if container_dir.is_dir() {
+        return container_dir;
+    }
+    manifest_dir
 }
 /// Effective per-scanner wall-clock timeout: honors `SCANNER_TIMEOUT_SECS` if set,
 /// and caps at 60s on Render Free unless explicitly overridden.

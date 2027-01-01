@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Fire Crow — Smooth Page & Route Loaders (Obsidian Blue / Glass System)
+   Fire Crow — page and route loaders.
    Uses native indeterminate <progress> styled with conic-gradient arc,
    compositor-only entrance/rotation, forced-colors & reduced-motion support.
    ========================================================================== */
@@ -35,17 +35,12 @@ progress.fc-spinner:indeterminate::-moz-progress-bar {
   display: none;
   background: none;
 }
-progress.fc-spinner:indeterminate::slider-fill {
-  display: none;
-  background: none;
-}
-
 progress.fc-spinner:indeterminate {
   --_from: calc(90deg + var(--arc-start, 0deg));
   --_to: calc(90deg + var(--arc-end, 158deg));
   --size: 36px;
   --thickness: 2.5px;
-  --spinner-color: var(--dash-accent, #38bdf8);
+  --spinner-color: var(--dash-accent);
   --track-color: rgba(148, 163, 184, 0.16);
   --spinner-duration: 1.25s;
   --_used-spinner-duration: var(--spinner-duration);
@@ -162,7 +157,7 @@ progress.fc-spinner.is-md:indeterminate {
   background:
     radial-gradient(
       640px circle at 50% 48%,
-      rgba(56, 189, 248, 0.08),
+      color-mix(in srgb, var(--dash-accent) 8%, transparent),
       transparent 68%
     ),
     var(--dash-bg, #0a0e14);

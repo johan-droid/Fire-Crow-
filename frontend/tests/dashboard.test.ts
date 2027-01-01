@@ -27,6 +27,10 @@ const consoleShellSrc = readFileSync(
   'utf8',
 );
 const explorerSrc = readFileSync(join(cwd, 'src', 'api', 'explorer.ts'), 'utf8');
+const scannerPresentationSrc = readFileSync(
+  join(cwd, 'src', 'features', 'audits', 'scannerPresentation.ts'),
+  'utf8',
+);
 
 function walkSource(dir: string): string[] {
   const out: string[] = [];
@@ -120,13 +124,14 @@ describe('No infrastructure clutter in console content', () => {
   });
 });
 
-describe('Obsidian Blue Next Lab / Fire Crow identity', () => {
-  it('defines the unified obsidian tokens once in tokens.css', () => {
-    assert.ok(tokensCss.includes('--dash-bg: #0a0e14'), 'canvas token missing');
-    assert.ok(tokensCss.includes('--dash-surface: #111620'), 'surface token missing');
-    assert.ok(tokensCss.includes('--dash-text: #f1f5f9'), 'primary text token missing');
-    assert.ok(tokensCss.includes('--dash-text-2: #94a3b8'), 'secondary text token missing');
-    assert.ok(tokensCss.includes('--dash-accent: #38bdf8'), 'cyan accent missing');
+describe('Fire Crow charcoal and green identity', () => {
+  it('defines the shared semantic tokens once in tokens.css', () => {
+    assert.ok(tokensCss.includes('--dash-bg: #0b0e0c'), 'canvas token missing');
+    assert.ok(tokensCss.includes('--dash-surface: #111613'), 'surface token missing');
+    assert.ok(tokensCss.includes('--dash-text: #edf2ee'), 'primary text token missing');
+    assert.ok(tokensCss.includes('--dash-text-2: #a3afa5'), 'secondary text token missing');
+    assert.ok(tokensCss.includes('--dash-accent: #52d18a'), 'green brand accent missing');
+    assert.ok(!tokensCss.includes('--dash-accent: #38bdf8'), 'old cyan accent must be removed');
   });
 
   it('scopes landing tokens to .lp so they never re-theme the console or login', () => {
@@ -158,11 +163,14 @@ describe('Obsidian Blue Next Lab / Fire Crow identity', () => {
   });
 });
 
-describe('Decision-first overview: what was audited, what needs attention, how to fix', () => {
-  it('leads with a needs-attention panel and the audit workflow, not charts', () => {
+describe('Decision-first overview: audit state and findings history', () => {
+  it('leads with current work and recent scans, with a concise persisted findings history', () => {
     assert.ok(app.includes('Needs attention'), 'needs-attention panel missing');
-    assert.ok(app.includes('How an audit works'), 'workflow guidance missing');
+    assert.ok(app.includes('Active scans'), 'active scan list missing');
+    assert.ok(app.includes('Finding history'), 'persisted findings summary missing');
     assert.ok(app.includes('AuditTable'), 'recent-audits table missing from overview');
+    assert.ok(!app.includes('avg score (0–10)'), 'undocumented score summary must not be shown');
+    assert.ok(!app.includes('Scanner execution overview'), 'scanner lifecycle belongs to the audit inspector');
   });
 
   it('counts failed, cancelled, partial, and engine-missing runs as needing attention', () => {
@@ -197,10 +205,10 @@ describe('Decision-first overview: what was audited, what needs attention, how t
 
 describe('Honest partial and incomplete states', () => {
   it('labels incomplete runs as incomplete — never as clean', () => {
-    assert.ok(app.includes('Not a complete audit'), 'partial-coverage honesty copy missing');
-    assert.ok(app.includes('Not a clean result'), 'engine-missing honesty copy missing');
-    assert.ok(app.includes('No scan engine ran'), 'engine-missing explanation missing');
-    assert.ok(app.includes('Partial coverage'), 'partial-coverage explanation missing');
+    assert.ok(scannerPresentationSrc.includes('Partial scan · incomplete scanner coverage'), 'partial-coverage honesty copy missing');
+    assert.ok(scannerPresentationSrc.includes('engine_unavailable'), 'engine-missing state must remain explicit');
+    assert.ok(scannerPresentationSrc.includes('No scan engine was available for this execution'), 'engine-missing explanation missing');
+    assert.ok(scannerPresentationSrc.includes('not presented as clean'), 'incomplete coverage must never be called clean');
   });
 
   it('keeps every retry as a separate attempt instead of merging history', () => {

@@ -4,9 +4,10 @@ import { filterFindings, isSafeExternalUrl, type ExplorerFinding } from '../../a
 import { severityClass } from '../../dash';
 import { Dropdown, DropdownOption, Pagination, RangeFilter } from '../../dashboard';
 import { paginate } from '../../dashboard/pagination';
+import { scannerLabel } from '../audits/scannerPresentation';
 
 const SEVERITIES = ['all', 'critical', 'high', 'medium', 'low', 'info', 'unknown'] as const;
-const SCANNERS = ['all', 'semgrep', 'gitleaks', 'osv', 'cicd'] as const;
+const SCANNERS = ['all', 'native', 'cicd', 'gitleaks', 'osv', 'semgrep', 'trivy'] as const;
 const CONFIDENCES = ['all', 'high', 'medium', 'low'] as const;
 const PAGE_SIZE = 10;
 
@@ -101,14 +102,14 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
           onChange={(e) => setQuery(e.target.value)}
         />
         <Dropdown
-          trigger={<span>{scanner === 'all' ? 'All scanners' : scanner}</span>}
+          trigger={<span>{scanner === 'all' ? 'All scanners' : scannerLabel(scanner)}</span>}
           label="Filter by scanner"
           triggerLabel="Filter by scanner"
           triggerClassName="form-input"
         >
           {SCANNERS.map((s) => (
             <DropdownOption key={s} selected={scanner === s} onSelect={() => setScanner(s)}>
-              {s === 'all' ? 'All scanners' : s}
+              {s === 'all' ? 'All scanners' : scannerLabel(s)}
             </DropdownOption>
           ))}
         </Dropdown>
@@ -192,15 +193,20 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
 
                 return (
                   <Fragment key={f.key}>
-                    <tr
-                      className={`fc-findings-row${isCritical ? ' is-critical' : ''}${isExpanded ? ' is-expanded' : ''}`}
-                      onClick={toggle}
-                    >
+                    <tr className={`fc-findings-row${isCritical ? ' is-critical' : ''}${isExpanded ? ' is-expanded' : ''}`}>
                       <td>
                         <span className={`badge ${severityClass(f.severity)}`}>{f.severity}</span>
                       </td>
                       <td style={{ minWidth: 220, maxWidth: 420 }}>
-                        <div style={{ fontWeight: 600, color: 'var(--dash-text)' }}>{f.title}</div>
+                        <button
+                          type="button"
+                          className="fc-finding-title-button"
+                          aria-expanded={isExpanded}
+                          aria-controls={detailId}
+                          onClick={toggle}
+                        >
+                          {f.title}
+                        </button>
                         <div className="fc-muted-sm" style={{ marginTop: 2 }}>
                           {f.description.length > 140 && !isExpanded
                             ? `${f.description.slice(0, 140)}…`
@@ -220,6 +226,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
                       <td>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                           {f.cwe && <span className="sv-node-pill">{f.cwe}</span>}
+                          {f.owaspCategory && <span className="sv-node-pill">{f.owaspCategory}</span>}
                           {f.ruleId && <span className="sv-node-pill">{f.ruleId}</span>}
                           {!f.cwe && !f.ruleId && <span className="fc-muted-sm">—</span>}
                         </div>
@@ -249,6 +256,9 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
                         <td colSpan={7} className="fc-findings-detail-cell">
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                             <div className="finding-meta-row">
+                              <span className="sv-fingerprint" title={f.key}>
+                                canonical ID: {f.key}
+                              </span>
                               {f.cvss !== null && <span className="sv-node-pill">CVSS {f.cvss.toFixed(1)}</span>}
                               {f.effectiveRisk !== null && (
                                 <span className="sv-node-pill">Effective risk {f.effectiveRisk.toFixed(2)}</span>
@@ -269,6 +279,59 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
                               <div className="finding-path">
                                 {f.file ?? 'unknown'}
                                 {f.line !== null ? `:${f.line}` : ''}
+                              </div>
+                            )}
+
+                            {(f.startColumn !== null || f.endLine !== null || f.endColumn !== null) && (
+                              <div className="fc-muted-sm">
+                                Backend location range: column {f.startColumn ?? 'unknown'} through{' '}
+                                {f.endLine ?? f.line ?? 'unknown'}:{f.endColumn ?? 'unknown'}
+                              </div>
+                            )}
+
+                            {f.evidenceKind && (
+                              <div className="fc-muted-sm">Evidence kind: {f.evidenceKind}</div>
+                            )}
+
+                            {Object.keys(f.scannerMetadata).length > 0 && (
+                              <details className="fc-finding-metadata">
+                                <summary>Backend scanner metadata</summary>
+                                <pre className="code-block" style={{ margin: '8px 0 0', whiteSpace: 'pre-wrap' }}>
+                                  {JSON.stringify(f.scannerMetadata, null, 2)}
+                                </pre>
+                              </details>
+                            )}
+
+                            {f.confidenceSource && (
+                              <div className="fc-muted-sm">
+                                Confidence source: {f.confidenceSource.replace(/_/g, ' ')}
+                              </div>
+                            )}
+
+                            {f.provenance.length > 0 && (
+                              <div className="fc-finding-provenance">
+                                <strong>Scanner provenance</strong>
+                                <ul>
+                                  {f.provenance.map((source, index) => (
+                                    <li key={`${source.scanner}-${source.native_fingerprint}-${index}`}>
+                                      {scannerLabel(source.scanner)}
+                                      {source.scanner_version ? ` · ${source.scanner_version}` : ''}
+                                      {source.parser ? ` · parser ${source.parser}` : ''}
+                                      {source.rule_id ? ` · rule ${source.rule_id}` : ''}
+                                      {source.scanner_image ? ` · ${source.scanner_image}` : ''}
+                                      {source.snapshot_commit ? ` · commit ${source.snapshot_commit}` : ''}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {f.correlation && f.correlation.occurrences > 1 && (
+                              <div className="fc-muted-sm" role="note">
+                                Backend correlation {f.correlation.correlation_id} recorded {f.correlation.occurrences} exact canonical identity occurrences
+                                {f.correlation.provenance.length > 0
+                                  ? ` across ${[...new Set(f.correlation.provenance.map((source) => scannerLabel(source.scanner)))].join(', ')}`
+                                  : ''}.
                               </div>
                             )}
 
@@ -303,7 +366,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
                                       rel="noopener noreferrer"
                                       className="fc-link-sm"
                                     >
-                                      {ref.type || ref.reference_type || 'reference'}
+                                      {ref.type || 'reference'}
                                     </a>
                                   ) : (
                                     <span key={`${ref.url}-${idx}`} className="fc-muted-sm">

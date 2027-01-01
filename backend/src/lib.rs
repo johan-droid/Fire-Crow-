@@ -5,6 +5,7 @@
 pub mod agents;
 pub mod api;
 pub mod app;
+pub mod blackbox;
 pub mod config;
 pub mod error;
 pub mod middleware;

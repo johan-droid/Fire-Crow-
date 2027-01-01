@@ -8,6 +8,7 @@ import {
   authPaths,
   dashboardPaths,
   githubPaths,
+  healthPaths,
   ssePaths,
   userPaths,
 } from './routes.js';
@@ -16,6 +17,7 @@ import type {
   AuthMeResponse,
   CanonicalAuditReport,
   DeliveryResponse,
+  DeepHealthResponse,
   ExchangeResponse,
   ExecutionHistoryEntry,
   AuditProgress,
@@ -143,6 +145,11 @@ async function requestText(path: string, accept: string): Promise<string> {
 }
 
 export const api = {
+  // Admin-only backend diagnostics. Callers must present missing/forbidden
+  // scanner capability details as unknown, never infer deployment defaults.
+  deepHealth: (signal?: AbortSignal) =>
+    requestJson<DeepHealthResponse>(healthPaths.deep(), { signal }),
+
   // --- auth / user ---
   csrf: () => requestJson<{ csrf_token: string | null }>(authPaths.csrf()),
   login: async (username: string, password: string) => {

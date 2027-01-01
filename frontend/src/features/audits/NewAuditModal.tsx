@@ -3,7 +3,8 @@ import { X } from 'lucide-react';
 import { api } from '../../api/client';
 import { buildSubmitRequest, isValidCommitSha } from '../../api/validation';
 import type { ToastTone } from '../../api/toast';
-import type { GithubRepo, JobResponse } from '../../api/types';
+import type { DeepHealthResponse, GithubRepo, JobResponse } from '../../api/types';
+import { presentScannerCapability, SCANNER_CATALOG } from './scannerPresentation';
 
 interface NewAuditModalProps {
   open: boolean;
@@ -30,6 +31,8 @@ export function NewAuditModal({
   const [attestation, setAttestation] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [capabilityState, setCapabilityState] = useState<'loading' | 'ready' | 'unknown'>('unknown');
+  const [capabilities, setCapabilities] = useState<DeepHealthResponse | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
   const lastFocusRef = useRef<HTMLElement | null>(null);
 
@@ -68,6 +71,25 @@ export function NewAuditModal({
       lastFocusRef.current?.focus();
     };
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setCapabilities(null);
+    setCapabilityState('loading');
+    api.deepHealth(controller.signal)
+      .then((health) => {
+        if (controller.signal.aborted) return;
+        setCapabilities(health);
+        setCapabilityState('ready');
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setCapabilities(null);
+        setCapabilityState('unknown');
+      });
+    return () => controller.abort();
+  }, [open]);
 
   if (!open) return null;
 
@@ -198,6 +220,47 @@ export function NewAuditModal({
                 />
               </div>
             </div>
+
+            <section className="fc-calm-note" aria-labelledby="scanner-capabilities-title">
+              <h3 id="scanner-capabilities-title" style={{ margin: '0 0 8px', fontSize: '0.9rem' }}>
+                Scanner capabilities reported by this backend
+              </h3>
+              {capabilityState === 'loading' ? (
+                <p style={{ margin: 0 }}>Checking deployment capabilities…</p>
+              ) : (
+                <>
+                  <ul className="fc-capability-list" style={{ margin: 0, paddingLeft: 18 }}>
+                    {SCANNER_CATALOG.map((scanner) => {
+                      const presentation = presentScannerCapability(
+                        capabilityState === 'ready' ? capabilities : null,
+                        scanner.id,
+                      );
+                      return (
+                        <li key={scanner.id}>
+                          <strong>{scanner.label}:</strong>{' '}
+                          <span className={`sv-status-chip is-${presentation.tone}`}>{presentation.label}</span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <p className="fc-muted-sm" style={{ margin: '8px 0 0' }}>
+                    {capabilityState === 'unknown'
+                      ? 'Capability details could not be retrieved. Unknown does not mean available or unavailable; this backend exposes detailed health only to administrators.'
+                      : 'Capabilities are reported for this deployment. The scanner records on the audit itself show what actually ran.'}
+                  </p>
+                  {capabilityState === 'ready' && capabilities?.scanner?.mode && (
+                    <p className="fc-muted-sm" style={{ margin: '4px 0 0' }}>
+                      Execution mode: <span className="fc-mono">{capabilities.scanner.mode}</span>
+                    </p>
+                  )}
+                  {capabilityState === 'ready' && typeof capabilities?.scanner?.osv_egress_proxy === 'string' && (
+                    <p className="fc-muted-sm" style={{ margin: '4px 0 0' }}>
+                      OSV egress proxy: <span className="fc-mono">{capabilities.scanner.osv_egress_proxy}</span>
+                    </p>
+                  )}
+                </>
+              )}
+            </section>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.875rem', cursor: 'pointer' }}>
               <input

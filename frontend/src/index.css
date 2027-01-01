@@ -5,35 +5,6 @@
 
 @import './dashboard.css';
 
-/* ─── Dynamic Theme Engine ─────────────────────────────────────
-   Accent themes applied via <html data-accent="ember|azure|violet|mint">.
-   Every accent surface in the app derives from these two seeds using
-   color-mix(), so switching the attribute recolors the whole UI live.
-   ───────────────────────────────────────────────────────────── */
-html[data-accent='ember'], :root {
-  --accent: #E5484D;
-  --accent-bright: #F2555A;
-}
-html[data-accent='azure'] {
-  --accent: #0071e3;
-  --accent-bright: #2997ff;
-}
-html[data-accent='violet'] {
-  --accent: #bf5af2;
-  --accent-bright: #d18cf7;
-}
-html[data-accent='mint'] {
-  --accent: #23c26a;
-  --accent-bright: #4ade80;
-}
-
-/* Derived accent surfaces (theme-aware aliases) */
-:root {
-  --apple-orange: var(--accent);
-  --apple-orange-dim: color-mix(in srgb, var(--accent) 12%, transparent);
-  --apple-orange-border: color-mix(in srgb, var(--accent) 35%, transparent);
-}
-
 * {
   box-sizing: border-box;
   margin: 0;
@@ -41,13 +12,12 @@ html[data-accent='mint'] {
 }
 
 html {
-  scroll-behavior: smooth;
-  background-color: var(--apple-canvas);
+  background-color: var(--dash-bg);
 }
 
 body {
-  background: var(--apple-canvas);
-  color: var(--text-primary);
+  background: var(--dash-bg);
+  color: var(--dash-text);
   font-family: var(--font-sans);
   line-height: 1.55;
   letter-spacing: -0.01em;
@@ -128,7 +98,11 @@ body {
   display: block;
   min-height: 100vh;
   min-height: 100dvh;
-  background: var(--apple-canvas);
+  background: var(--dash-bg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
 }
 
 /* ─── Dynamic island styles live with the console system below

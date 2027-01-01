@@ -9,6 +9,7 @@ const InteractiveAttackGraph = lazy(() =>
 interface AttackGraphViewProps {
   graph: AttackGraph | null;
   state: 'idle' | 'loading' | 'loaded' | 'error';
+  error?: string | null;
   correlations?: unknown[];
   selectedNodeId?: string | null;
   onNodeClick?: (nodeId: string, node: GraphNode) => void;
@@ -22,6 +23,7 @@ interface AttackGraphViewProps {
 export function AttackGraphView({
   graph,
   state,
+  error,
   correlations = [],
   selectedNodeId,
   onNodeClick,
@@ -30,6 +32,7 @@ export function AttackGraphView({
     return (
       <div className="fc-calm-note" data-testid="attack-graph-view">
         Cross-scanner correlation graph is unavailable for this execution.
+        {error && <div className="fc-muted-sm">{error}</div>}
       </div>
     );
   }

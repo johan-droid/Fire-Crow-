@@ -53,11 +53,10 @@ async fn dashboard_summary(
         tokio::join!(jobs_fut, domain_fut, activities_fut, mfa_fut);
 
     let summary = DashboardSummary {
-        jobs: jobs_res.unwrap_or_default(),
-        domains: domain_res.unwrap_or_default(),
-        activities: activities_res.unwrap_or_default(),
-        mfa_status: mfa_res
-            .unwrap_or(serde_json::json!({"enabled": false, "backup_codes_remaining": 0})),
+        jobs: jobs_res?,
+        domains: domain_res?,
+        activities: activities_res?,
+        mfa_status: mfa_res?,
         generated_at: chrono::Utc::now(),
     };
 
@@ -86,9 +85,7 @@ async fn jobs_lite(
     State(state): State<Arc<crate::AppState>>,
     user: crate::middleware::auth::AuthenticatedUser,
 ) -> Result<Json<JobsLiteResponse>> {
-    let jobs = fetch_jobs(state.pool(), &user.user_id)
-        .await
-        .unwrap_or_default();
+    let jobs = fetch_jobs(state.pool(), &user.user_id).await?;
     Ok(Json(JobsLiteResponse {
         jobs,
         generated_at: chrono::Utc::now(),
@@ -100,7 +97,7 @@ async fn fetch_jobs(
     user_id: &str,
 ) -> Result<Vec<crate::schemas::audit_api::JobResponse>> {
     let jobs: Vec<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
-        "SELECT * FROM audit_jobs WHERE user_id=$1 ORDER BY created_at DESC",
+        "SELECT * FROM audit_jobs WHERE user_id=$1 ORDER BY created_at DESC LIMIT 200",
     )
     .bind(user_id)
     .fetch_all(pool)

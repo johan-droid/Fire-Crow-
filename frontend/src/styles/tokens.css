@@ -1,60 +1,64 @@
 /* ==========================================================================
-   Fire Crow — Unified Design Tokens ("Obsidian Blue" / Stitch System)
+   Fire Crow — unified charcoal and green design tokens.
    Single source of truth for palette, typography, radii, elevation, and motion.
    ========================================================================== */
 
 :root {
   /* ─── Core Surfaces ─────────────────────────────────────────── */
-  --dash-bg: #0a0e14;
-  --dash-surface: #111620;
-  --dash-card: #111620;
-  --dash-elev: #161e2b;
-  --dash-elev-grad: linear-gradient(180deg, #161e2b 0%, #121824 100%);
-  --dash-border: #1e293b;
-  --dash-border-soft: rgba(148, 163, 184, 0.12);
-  --dash-border-hover: #334155;
-  --dash-hairline: rgba(148, 163, 184, 0.12);
+  --dash-bg: #0b0e0c;
+  --dash-surface: #111613;
+  --dash-card: #141a16;
+  --dash-elev: #1a211c;
+  --dash-elev-grad: linear-gradient(180deg, #1a211c 0%, #141a16 100%);
+  --dash-border: #29332c;
+  --dash-border-soft: rgba(177, 198, 182, 0.12);
+  --dash-border-hover: #3b493e;
+  --dash-hairline: rgba(177, 198, 182, 0.12);
   --dash-ctl: 34px;
   --dash-ctl-sm: 30px;
   --dash-gap: 18px;
 
   /* ─── Foreground Text ───────────────────────────────────────── */
-  --dash-text: #f1f5f9;
-  --dash-text-2: #94a3b8;
-  --dash-text-3: #7b8a9f;
+  --dash-text: #edf2ee;
+  --dash-text-2: #a3afa5;
+  --dash-text-3: #7d897f;
 
   /* ─── Severity Semantics ────────────────────────────────────── */
   --sev-critical: #ef4444;
   --sev-high: #f97316;
   --sev-medium: #d97706;
-  --sev-low: #38bdf8;
-  --sev-info: #94a3b8;
+  --sev-low: #95a59a;
+  --sev-info: #7d897f;
 
   /* ─── Status Colors ─────────────────────────────────────────── */
   --status-reachable: #ef4444;
   --status-unreachable: #64748b;
   --status-fixed: #10b981;
 
-  /* ─── Brand & Action (Restrained Electric Blue / Cool Cyan) ─── */
-  --dash-accent: #38bdf8;
-  --dash-accent-hover: #7dd3fc;
-  --dash-accent-dim: rgba(56, 189, 248, 0.12);
-  --dash-accent-border: rgba(56, 189, 248, 0.34);
-  --dash-health: #10b981;
-  --dash-warn: #d97706;
+  /* ─── Brand & Action ───────────────────────────────────────── */
+  --dash-accent: #52d18a;
+  --dash-accent-hover: #7be0a5;
+  --dash-accent-dim: rgba(82, 209, 138, 0.12);
+  --dash-accent-border: rgba(82, 209, 138, 0.34);
+  --dash-health: #36c77b;
+  --dash-warn: #e4a743;
   --dash-crit: #ef4444;
-  --dash-info: #38bdf8;
+  --dash-info: #a3afa5;
 
   /* ─── Legacy Aliases (backward compatibility) ───────────────── */
   --accent: var(--dash-accent);
+  --accent-bright: var(--dash-accent-hover);
   --accent-dim: var(--dash-accent-dim);
   --accent-border: var(--dash-accent-border);
+  --apple-orange: var(--dash-accent);
+  --apple-orange-dim: var(--dash-accent-dim);
+  --apple-orange-border: var(--dash-accent-border);
   --bg-primary: var(--dash-bg);
   --bg-secondary: var(--dash-surface);
   --bg-tertiary: var(--dash-elev);
   --bg-card: var(--dash-card);
   --bg-card-hover: var(--dash-elev);
-  --bg-sidebar: rgba(10, 14, 20, 0.96);
+  --bg-sidebar: rgba(11, 14, 12, 0.96);
   --border: var(--dash-border);
   --border-hover: var(--dash-border-hover);
   --border-active: var(--dash-accent-border);
@@ -63,15 +67,22 @@
   --text-muted: var(--dash-text-3);
   --text-link: var(--dash-info);
   --green: var(--dash-health);
-  --green-dim: rgba(16, 185, 129, 0.12);
+  --green-dim: rgba(54, 199, 123, 0.12);
   --yellow: var(--dash-warn);
-  --yellow-dim: rgba(217, 119, 6, 0.12);
+  --yellow-dim: rgba(228, 167, 67, 0.12);
   --red: var(--dash-crit);
   --red-dim: rgba(239, 68, 68, 0.12);
   --blue: var(--dash-info);
-  --blue-dim: rgba(56, 189, 248, 0.12);
-  --purple: #94a3b8;
-  --purple-dim: rgba(148, 163, 184, 0.12);
+  --blue-dim: rgba(163, 175, 165, 0.12);
+  --purple: #a3afa5;
+  --purple-dim: rgba(163, 175, 165, 0.12);
+  --apple-canvas: var(--dash-bg);
+  --apple-green: var(--dash-health);
+  --apple-green-dim: var(--green-dim);
+  --apple-yellow: var(--dash-warn);
+  --apple-yellow-dim: var(--yellow-dim);
+  --apple-red: var(--dash-crit);
+  --apple-red-dim: var(--red-dim);
 
   /* ─── FC Prefixed Tokens (dashboard.css compatibility) ───────── */
   --fc-canvas: var(--dash-bg);
@@ -110,6 +121,8 @@
   --dash-radius: 12px;
   --dash-radius-panel: 18px;
   --console-rail: 232px;
+  --page-gutter: clamp(16px, 2.8vw, 36px);
+  --content-max: 1440px;
 
   /* ─── Spacing Scale (4px base) ──────────────────────────────── */
   --space-1: 4px;

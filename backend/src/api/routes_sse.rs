@@ -119,22 +119,31 @@ async fn sse_job(
     let mut rx = state.subscribe_job_updates();
 
     let stream = async_stream::stream! {
-        let job: Option<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
+        let job_res: Result<Option<crate::models::AuditJob>, sqlx::Error> = sqlx::query_as::<_, crate::models::AuditJob>(
             "SELECT * FROM audit_jobs WHERE id=$1 AND (user_id=$2 OR (tenant_id IS NOT NULL AND tenant_id <> '' AND tenant_id=$3))",
         )
         .bind(&job_id)
         .bind(&user_id)
         .bind(&tenant_id)
         .fetch_optional(&pool)
-        .await
-        .unwrap_or(None);
+        .await;
 
-        let Some(job) = job else {
-            let evt = Event::default()
-                .event("error")
-                .data(r#"{"error":"job not found or access denied"}"#);
-            yield Ok(evt);
-            return;
+        let job = match job_res {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                let evt = Event::default()
+                    .event("error")
+                    .data(r#"{"error":"job not found or access denied"}"#);
+                yield Ok(evt);
+                return;
+            }
+            Err(_) => {
+                let evt = Event::default()
+                    .event("error")
+                    .data(r#"{"error":"temporarily unavailable"}"#);
+                yield Ok(evt);
+                return;
+            }
         };
 
         let phases: Vec<crate::models::PhaseLedgerModel> =
@@ -258,14 +267,22 @@ async fn sse_dashboard(
     let mut rx = state.subscribe_job_updates();
 
     let stream = async_stream::stream! {
-        let jobs: Vec<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
+        let jobs = match sqlx::query_as::<_, crate::models::AuditJob>(
             "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id <> '' AND tenant_id=$2) ORDER BY created_at DESC LIMIT 100",
         )
         .bind(&user_id)
         .bind(&tenant_id)
         .fetch_all(&pool)
         .await
-        .unwrap_or_default();
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                yield Ok(Event::default()
+                    .event("error")
+                    .data(r#"{"error":"temporarily unavailable"}"#));
+                return;
+            }
+        };
 
         let payload = serde_json::json!({
             "jobs": jobs.into_iter().map(crate::schemas::audit_api::JobResponse::from).collect::<Vec<_>>(),
@@ -285,21 +302,34 @@ async fn sse_dashboard(
                 Ok(event) => {
                     let same_tenant = !tenant_id.is_empty()
                         && event.tenant_id.as_deref() == Some(tenant_id.as_str());
-                    if event.user_id == user_id || same_tenant {
-                        let jobs: Vec<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
+                    // Coalesce high-frequency intermediate scanner stage ticks so
+                    // dashboard tabs don't trigger a query storm on small Postgres pools.
+                    let is_granular_tick = matches!(
+                        event.event.as_str(),
+                        "scanner_stage_changed" | "scanner_progress_changed"
+                    );
+                    if (event.user_id == user_id || same_tenant) && !is_granular_tick {
+                        match sqlx::query_as::<_, crate::models::AuditJob>(
                             "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id <> '' AND tenant_id=$2) ORDER BY created_at DESC LIMIT 100",
                         )
                         .bind(&user_id)
                         .bind(&tenant_id)
                         .fetch_all(&pool)
                         .await
-                        .unwrap_or_default();
-
-                        let payload = serde_json::json!({
-                            "jobs": jobs.into_iter().map(crate::schemas::audit_api::JobResponse::from).collect::<Vec<_>>(),
-                            "ts": chrono::Utc::now().to_rfc3339(),
-                        });
-                        yield Ok(Event::default().event("dashboard").data(payload.to_string()));
+                        {
+                            Ok(jobs) => {
+                                let payload = serde_json::json!({
+                                    "jobs": jobs.into_iter().map(crate::schemas::audit_api::JobResponse::from).collect::<Vec<_>>(),
+                                    "ts": chrono::Utc::now().to_rfc3339(),
+                                });
+                                yield Ok(Event::default().event("dashboard").data(payload.to_string()));
+                            }
+                            Err(_) => {
+                                yield Ok(Event::default()
+                                    .event("error")
+                                    .data(r#"{"error":"temporarily unavailable"}"#));
+                            }
+                        }
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {

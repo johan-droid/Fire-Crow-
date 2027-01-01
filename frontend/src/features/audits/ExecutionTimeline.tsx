@@ -1,34 +1,13 @@
 import type { CanonicalAuditReport, CanonicalScannerRun, PhaseLedgerEntry } from '../../api/types';
 import { fmtUtc } from '../../dash';
+import { presentCanonicalStatus, scannerLabel } from './scannerPresentation';
 
 interface ExecutionTimelineProps {
   phases: PhaseLedgerEntry[];
   scannerRuns?: CanonicalScannerRun[];
   coverage?: CanonicalAuditReport['coverage'] | null;
-  transport?: 'sse' | 'polling' | 'idle';
+  transport?: 'sse' | 'connecting' | 'reconnecting' | 'polling' | 'idle';
   streamError?: string | null;
-}
-
-function normalizeScannerStatus(status: CanonicalScannerRun['status']): string {
-  if (typeof status === 'string') return status.toLowerCase();
-  if (status && typeof status === 'object') {
-    const keys = Object.keys(status);
-    if (keys.length > 0) return keys[0].toLowerCase();
-  }
-  return 'unknown';
-}
-
-function statusLabel(raw: string): string {
-  switch (raw) {
-    case 'success_clean':
-      return 'completed (clean)';
-    case 'success_findings':
-      return 'completed (findings)';
-    case 'no_files_analyzed':
-      return 'no files analyzed';
-    default:
-      return raw.replace(/_/g, ' ');
-  }
 }
 
 export function ExecutionTimeline({
@@ -43,8 +22,8 @@ export function ExecutionTimeline({
       <div className="sv-scanner-head">
         <span className="panel-title">Scanner execution &amp; coverage</span>
         {transport !== 'idle' && (
-          <span className={`sv-status-chip ${transport === 'sse' ? 'is-running' : 'is-partial'}`}>
-            {transport === 'sse' ? 'Live SSE' : 'Polling fallback'}
+          <span className={`sv-status-chip ${transport === 'sse' ? 'is-running' : transport === 'connecting' || transport === 'reconnecting' ? 'is-unknown' : 'is-partial'}`}>
+            {transport === 'sse' ? 'Live SSE' : transport === 'connecting' ? 'Connecting to live updates' : transport === 'reconnecting' ? 'Reconnecting · data may be stale' : 'Polling fallback'}
           </span>
         )}
       </div>
@@ -59,7 +38,7 @@ export function ExecutionTimeline({
         <div className="sv-graph-stats">
           <div className="sv-graph-stat">
             <strong>State:</strong>
-            {coverage.state}
+            {coverage.state.replace(/_/g, ' ').toLowerCase()}
           </div>
           <div className="sv-graph-stat">
             <strong>Coverage:</strong>
@@ -79,12 +58,12 @@ export function ExecutionTimeline({
       {scannerRuns.length > 0 && (
         <div className="sv-scanner-grid">
           {scannerRuns.map((run) => {
-            const st = normalizeScannerStatus(run.status);
+            const presentation = presentCanonicalStatus(run.status);
             return (
               <div key={`${run.scanner}-${run.mode}`} className="sv-scanner-card">
                 <div className="sv-scanner-head">
-                  <span className="sv-scanner-name">{run.scanner}</span>
-                  <span className={`sv-status-chip is-${st}`}>{statusLabel(st)}</span>
+                  <span className="sv-scanner-name">{scannerLabel(run.scanner)}</span>
+                  <span className={`sv-status-chip is-${presentation.tone}`}>{presentation.label}</span>
                 </div>
                 <div className="sv-scanner-meta">
                   <span>{run.version || 'n/a'}</span>
@@ -94,7 +73,7 @@ export function ExecutionTimeline({
                   </span>
                   <span>{run.coverage_known ? 'coverage known' : 'coverage unknown'}</span>
                 </div>
-                {run.detail && <div className="fc-muted-sm">{run.detail}</div>}
+                {(run.detail || presentation.detail) && <div className="fc-muted-sm">{run.detail || presentation.detail}</div>}
                 {run.limitations.length > 0 && (
                   <div className="fc-muted-sm">
                     {run.limitations.join(' · ')}

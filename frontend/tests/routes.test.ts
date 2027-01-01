@@ -4,6 +4,7 @@ import {
   auditPaths,
   authPaths,
   dashboardPaths,
+  healthPaths,
   ssePaths,
   userPaths,
 } from '../src/api/routes.js';
@@ -55,5 +56,8 @@ describe('auth/user/dashboard paths', () => {
     assert.equal(userPaths.repos(), '/user/repos');
     assert.equal(dashboardPaths.summary(), '/dashboard/summary');
     assert.equal(dashboardPaths.jobsLite(), '/dashboard/jobs-lite');
+    assert.equal(healthPaths.simple(), '/health');
+    assert.equal(healthPaths.ready(), '/health/ready');
+    assert.equal(healthPaths.deep(), '/health/deep');
   });
 });

@@ -1,10 +1,15 @@
+import { useState } from 'react';
 import {
   ArrowRight,
   Check,
   KeyRound,
+  Menu,
   PackageSearch,
   ScanSearch,
+  X,
   Workflow,
+  ShieldCheck,
+  Container,
 } from 'lucide-react';
 import { BrandMark } from './BrandMark';
 import { NextLabSymbol } from './landing/components/BrandLogos';
@@ -30,10 +35,23 @@ const REPO_URL = 'https://github.com/johan-droid/Fire-Crow-';
 
 const NAV = [
   { href: '#checks', label: 'What we check' },
+  { href: '#how-it-works', label: 'How it works' },
   { href: '#guarantees', label: 'Guarantees' },
 ];
 
 const CHECKS = [
+  {
+    tool: 'Native',
+    title: 'Source and configuration checks',
+    body: 'Bounded in-process checks for common source patterns, exposed secrets, and repository configuration.',
+    icon: ShieldCheck,
+  },
+  {
+    tool: 'CI/CD',
+    title: 'Workflow configuration',
+    body: 'GitHub Actions workflow and Dockerfile settings that can weaken a build or deployment pipeline.',
+    icon: Workflow,
+  },
   {
     tool: 'Gitleaks',
     title: 'Leaked secrets',
@@ -47,16 +65,16 @@ const CHECKS = [
     icon: ScanSearch,
   },
   {
-    tool: 'OSV-Scanner',
+    tool: 'OSV',
     title: 'Known dependency vulnerabilities',
     body: 'Published vulnerabilities in the packages your project depends on.',
     icon: PackageSearch,
   },
   {
-    tool: 'CI/CD scanner',
-    title: 'Pipeline misconfigurations',
-    body: 'Unsafe workflow settings and Dockerfile configuration problems.',
-    icon: Workflow,
+    tool: 'Trivy',
+    title: 'Filesystem vulnerability and configuration checks',
+    body: 'Supported dependency, secret, and misconfiguration findings from a repository filesystem scan.',
+    icon: Container,
   },
 ];
 
@@ -87,6 +105,7 @@ const DEMO_NOTE = {
 };
 
 export default function LandingPage({ user, onNavigateLogin, onNavigateConsole }: LandingPageProps) {
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const primary = user && onNavigateConsole ? onNavigateConsole : onNavigateLogin;
   const primaryLabel = user ? 'Open console' : 'Start an audit';
 
@@ -94,20 +113,32 @@ export default function LandingPage({ user, onNavigateLogin, onNavigateConsole }
     <div className="lp" id="top">
       <a href="#main" className="lp-skip">Skip to main content</a>
 
-      <header className="lp-nav">
+      <header className="lp-nav" onKeyDown={(event) => {
+        if (event.key === 'Escape') setMobileNavOpen(false);
+      }}>
         <div className="lp-wrap lp-nav-inner">
           <a href="#top" className="lp-brand" aria-label="Fire Crow home">
             <BrandMark />
             <span>Fire Crow</span>
             <small className="lp-brand-parent"><NextLabSymbol size={13} />by Next Lab</small>
           </a>
-          <nav className="lp-nav-links" aria-label="Main">
+          <nav id="lp-primary-nav" className={`lp-nav-links${mobileNavOpen ? ' is-open' : ''}`} aria-label="Main">
             {NAV.map((n) => (
-              <a key={n.href} href={n.href}>{n.label}</a>
+              <a key={n.href} href={n.href} onClick={() => setMobileNavOpen(false)}>{n.label}</a>
             ))}
-            <a href={REPO_URL} target="_blank" rel="noreferrer">GitHub</a>
+            <a href={REPO_URL} target="_blank" rel="noreferrer" onClick={() => setMobileNavOpen(false)}>GitHub</a>
           </nav>
           <div className="lp-nav-actions">
+            <button
+              type="button"
+              className="lp-menu-toggle"
+              aria-label={mobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-controls="lp-primary-nav"
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen((open) => !open)}
+            >
+              {mobileNavOpen ? <X size={19} aria-hidden="true" /> : <Menu size={19} aria-hidden="true" />}
+            </button>
             <button type="button" className="lp-btn lp-btn-primary lp-btn-sm" onClick={primary}>
               {user ? 'Open console' : 'Sign in'}
             </button>
@@ -124,8 +155,8 @@ export default function LandingPage({ user, onNavigateLogin, onNavigateConsole }
             </p>
             <h1>Find security issues before they ship.</h1>
             <p className="lp-lede">
-              Fire Crow runs four security scanners against your GitHub repository
-              and gives you one clear, verifiable report.
+              Fire Crow runs a deployment-dependent scanner suite against your GitHub repository
+              and records what actually ran in one verifiable report.
             </p>
             <div className="lp-cta-row">
               <button type="button" className="lp-btn lp-btn-primary lp-btn-lg" onClick={primary}>
@@ -146,8 +177,8 @@ export default function LandingPage({ user, onNavigateLogin, onNavigateConsole }
           <div className="lp-wrap">
             <div className="lp-section-head">
               <p className="lp-kicker">What we check</p>
-              <h2>Four scanners. One clear report.</h2>
-              <p>Every audit runs these checks against a fixed snapshot of your repository.</p>
+              <h2>Six scanner adapters. Coverage shown per audit.</h2>
+              <p>The backend records which checks ran, completed, or were skipped or unavailable for each repository snapshot.</p>
             </div>
             <div className="lp-check-grid">
               {CHECKS.map((check) => {
@@ -164,7 +195,34 @@ export default function LandingPage({ user, onNavigateLogin, onNavigateConsole }
                 );
               })}
             </div>
-            <p className="lp-export-note">Reports export as SARIF, JSON, Markdown, or HTML.</p>
+            <p className="lp-export-note">Deployments may not have every scanner available. Audit details show actual scanner outcomes and incomplete coverage. Exports include SARIF, JSON, Markdown, HTML, and CycloneDX SBOM.</p>
+          </div>
+        </section>
+
+        <section id="how-it-works" className="lp-section">
+          <div className="lp-wrap">
+            <div className="lp-section-head">
+              <p className="lp-kicker">Workflow</p>
+              <h2>From repository to report.</h2>
+              <p>Connect a repository, follow the scan, then inspect evidence and remediation.</p>
+            </div>
+            <ol className="lp-steps">
+              <li className="lp-step">
+                <span className="lp-step-number" aria-hidden="true">01</span>
+                <h3>Connect a repository</h3>
+                <p>Sign in with GitHub and authorize repositories through the Fire Crow GitHub App, or submit a public repository URL.</p>
+              </li>
+              <li className="lp-step">
+                <span className="lp-step-number" aria-hidden="true">02</span>
+                <h3>Follow the scan</h3>
+                <p>See the queued and running state, scanner activity, and any unavailable or failed checks as the audit proceeds.</p>
+              </li>
+              <li className="lp-step">
+                <span className="lp-step-number" aria-hidden="true">03</span>
+                <h3>Review the report</h3>
+                <p>Inspect findings with their source, affected location, evidence, and remediation guidance, then export the report.</p>
+              </li>
+            </ol>
           </div>
         </section>
 

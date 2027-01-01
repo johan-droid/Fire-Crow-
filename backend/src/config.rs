@@ -6,6 +6,25 @@ use serde::Deserialize;
 pub const BACKEND_DIR: &str = env!("CARGO_MANIFEST_DIR");
 pub const WORKSPACE_DIR: &str = BACKEND_DIR;
 
+/// Resolve the runtime base directory holding `workspace/{reports,temp,storage,scans}`.
+///
+/// In Docker/Render images built from the repository root, `CARGO_MANIFEST_DIR`
+/// points at `/app/backend`, while the non-root runner stage only creates and
+/// owns `/app/workspace/*`. Preferring `/app` when `/app/workspace` exists
+/// prevents an immediate `EACCES` boot crash without introducing a dead
+/// `ENV WORKSPACE_DIR` override.
+pub fn workspace_dir() -> std::path::PathBuf {
+    let manifest_base = std::path::PathBuf::from(WORKSPACE_DIR);
+    if manifest_base.join("workspace").is_dir() {
+        return manifest_base;
+    }
+    let container_base = std::path::PathBuf::from("/app");
+    if container_base.join("workspace").is_dir() {
+        return container_base;
+    }
+    manifest_base
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_port")]
@@ -801,7 +820,13 @@ impl Settings {
                     )));
                 }
             }
-            if !Self::database_url_has_required_tls_for_env(&settings.database_url, true) {
+            let is_render_env = std::env::var_os("RENDER").is_some();
+            if !Self::database_url_has_required_tls_for_env(&settings.database_url, true)
+                && !(is_render_env
+                    && Self::is_render_internal_postgres_url_without_sslmode(
+                        &settings.database_url,
+                    ))
+            {
                 return Err(ConfigError::Message(
                     "External DATABASE_URL must require TLS (sslmode=require, verify-ca, or verify-full) in production."
                         .into(),
@@ -859,6 +884,28 @@ impl Settings {
         Self::database_url_has_required_tls_for_env(database_url, true)
     }
 
+    /// True when `database_url` points at a Render-managed internal PostgreSQL
+    /// hostname (`dpg-*` without a dot) AND does not explicitly request an
+    /// insecure `sslmode` (`disable`, `allow`, `prefer`). Used so Render
+    /// Blueprint `fromDatabase` URLs (which omit `?sslmode=require`) are
+    /// upgraded to mandatory `PgSslMode::Require` in `main.rs` instead of
+    /// crashing at startup or falling back to plaintext.
+    pub(crate) fn is_render_internal_postgres_url_without_sslmode(database_url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(database_url) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let lower_host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        if !lower_host.starts_with("dpg-") || lower_host.contains('.') {
+            return false;
+        }
+        !parsed
+            .query_pairs()
+            .any(|(k, _)| k.eq_ignore_ascii_case("sslmode"))
+    }
+
     pub(crate) fn database_url_has_required_tls_for_env(
         database_url: &str,
         is_cloud_prod: bool,
@@ -910,7 +957,7 @@ impl Settings {
 }
 
 pub fn ensure_workspace_dirs(_settings: &Settings) -> std::io::Result<()> {
-    let base = std::path::PathBuf::from(WORKSPACE_DIR);
+    let base = workspace_dir();
     for dir in [
         "workspace/reports",
         "workspace/temp",
@@ -1222,5 +1269,36 @@ mod free_tier_security_config_tests {
         assert_eq!(default_max_scans_per_hour_per_user(), 5);
         assert_eq!(default_scanner_timeout_secs(), 60);
         assert_eq!(default_max_request_body(), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn render_internal_postgres_url_detection_is_strict() {
+        // Render Blueprint `fromDatabase` omits sslmode on internal dpg-* hostnames.
+        assert!(Settings::is_render_internal_postgres_url_without_sslmode(
+            "postgresql://firecrow:pw@dpg-abc123def-a/firecrow"
+        ));
+        assert!(Settings::is_render_internal_postgres_url_without_sslmode(
+            "postgres://firecrow:pw@dpg-abc123def-a:5432/firecrow"
+        ));
+        // Explicit sslmode must be handled by the regular TLS validator (never overridden).
+        assert!(!Settings::is_render_internal_postgres_url_without_sslmode(
+            "postgresql://firecrow:pw@dpg-abc123def-a/firecrow?sslmode=disable"
+        ));
+        assert!(!Settings::is_render_internal_postgres_url_without_sslmode(
+            "postgresql://firecrow:pw@dpg-abc123def-a/firecrow?sslmode=require"
+        ));
+        // External hosts (including dotted Render external hostnames) are rejected.
+        assert!(!Settings::is_render_internal_postgres_url_without_sslmode(
+            "postgresql://firecrow:pw@dpg-abc123def-a.oregon-postgres.render.com/firecrow"
+        ));
+        assert!(!Settings::is_render_internal_postgres_url_without_sslmode(
+            "postgresql://firecrow:pw@ep-example.neon.tech/neondb"
+        ));
+    }
+
+    #[test]
+    fn workspace_dir_resolves_to_a_path() {
+        let dir = workspace_dir();
+        assert!(!dir.as_os_str().is_empty());
     }
 }

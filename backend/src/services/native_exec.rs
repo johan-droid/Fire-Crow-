@@ -483,6 +483,163 @@ fn read_report_bounded(path: &Path, cap: usize) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
+/// Shared hardened subprocess executor used by both `run_native` and
+/// `run_trivy_native`: sets up cleared env, `setsid`, `PR_SET_NO_NEW_PRIVS`,
+/// `setrlimit`, bounded stderr drain, wall-clock timeout, cooperative cancel,
+/// process-group kill on abort/drop, and symlink-safe bounded report reading.
+async fn spawn_and_wait_native(
+    label: &str,
+    bin: &Path,
+    argv: &[String],
+    env: Vec<(String, String)>,
+    report_path: &Path,
+    timeout_secs: u64,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<SandboxOutput> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(argv)
+        .stdin(Stdio::null())
+        // The report is read back from the file, not stdout; discarding stdout
+        // avoids a full-pipe stall with no memory cost.
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    // Apply resource ceilings between fork and exec. A failure here aborts the
+    // spawn (propagated as an io error) so no scanner runs unbounded.
+    unsafe {
+        cmd.pre_exec(apply_resource_limits);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("failed to spawn native {label}: {e}")))?;
+    let child_pid = child.id();
+    let mut pg_guard = ProcessGroupGuard::new(child_pid);
+
+    let Some(stderr_pipe) = child.stderr.take() else {
+        if let Some(pid) = child_pid {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        pg_guard.disarm();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(AppError::Internal(format!(
+            "failed to capture native {label} stderr"
+        )));
+    };
+
+    let mut err_task = tokio::spawn(crate::services::sandbox::read_capped(
+        stderr_pipe,
+        MAX_STDERR_BYTES,
+        "stderr",
+    ));
+
+    const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut err_val: Option<Vec<u8>> = None;
+    let mut err_err: Option<AppError> = None;
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut poll = tokio::time::interval(Duration::from_millis(200));
+
+    enum Stop {
+        Finished,
+        OutputExceeded(AppError),
+        Timeout,
+        Cancelled,
+    }
+
+    let stop = loop {
+        if let (Some(_), true) = (status, err_val.is_some() || err_err.is_some()) {
+            break Stop::Finished;
+        }
+        if let Some(e) = err_err.take() {
+            break Stop::OutputExceeded(e);
+        }
+        if let Some(drain_until) = drain_deadline {
+            tokio::select! {
+                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
+                    Ok(Ok(v)) => err_val = Some(v),
+                    Ok(Err(e)) => err_err = Some(e),
+                    Err(join) => err_err = Some(AppError::Internal(format!("{label} stderr reader failed: {join}"))),
+                },
+                _ = tokio::time::sleep_until(drain_until) => {
+                    if let Some(pid) = child_pid {
+                        unsafe {
+                            libc::kill(-(pid as i32), libc::SIGKILL);
+                        }
+                    }
+                    break Stop::Finished;
+                }
+                _ = poll.tick(), if cancel() => break Stop::Cancelled,
+            }
+        } else {
+            tokio::select! {
+                s = child.wait(), if status.is_none() => {
+                    status = Some(s.map_err(|e| AppError::Internal(format!("failed waiting on native {label}: {e}")))?);
+                    drain_deadline = Some(tokio::time::Instant::now() + STDERR_DRAIN_GRACE);
+                }
+                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
+                    Ok(Ok(v)) => err_val = Some(v),
+                    Ok(Err(e)) => err_err = Some(e),
+                    Err(join) => err_err = Some(AppError::Internal(format!("{label} stderr reader failed: {join}"))),
+                },
+                _ = tokio::time::sleep_until(deadline) => break Stop::Timeout,
+                _ = poll.tick(), if cancel() => break Stop::Cancelled,
+            }
+        }
+    };
+
+    err_task.abort();
+
+    let status = match stop {
+        Stop::Finished => {
+            pg_guard.disarm();
+            status.expect("Finished implies a reaped status")
+        }
+        other => {
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            pg_guard.disarm();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(match other {
+                Stop::OutputExceeded(e) => e,
+                Stop::Timeout => AppError::Timeout(format!(
+                    "native scanner {label} timed out after {timeout_secs}s"
+                )),
+                Stop::Cancelled => AppError::Cancelled("scan cancelled by operator".into()),
+                Stop::Finished => unreachable!("Finished is handled above"),
+            });
+        }
+    };
+
+    let report = read_report_bounded(report_path, MAX_STDOUT_BYTES)?;
+    let stderr = String::from_utf8_lossy(&err_val.unwrap_or_default()).to_string();
+    if !status.success() {
+        tracing::warn!(
+            scanner = label,
+            "Native scanner process failed: {}",
+            crate::services::redaction::redact_text(&stderr, 500)
+        );
+    }
+
+    Ok(SandboxOutput {
+        stdout: report,
+        stderr,
+        success: status.success(),
+    })
+}
+
 /// Run one scanner natively over `input`, returning the same [`SandboxOutput`]
 /// shape the container path produces so [`crate::agents::scanner::classify`]
 /// (and therefore the entire Canonical Audit contract) is unchanged.
@@ -519,157 +676,17 @@ pub async fn run_native(
         "Native scanner execution starting"
     );
 
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(&argv)
-        .stdin(Stdio::null())
-        // The report is read back from the file, not stdout; discarding stdout
-        // avoids a full-pipe stall with no memory cost.
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env_clear();
-    for (k, v) in native_env(scanner, scratch.path()) {
-        cmd.env(k, v);
-    }
-    // Apply resource ceilings between fork and exec. A failure here aborts the
-    // spawn (propagated as an io error) so no scanner runs unbounded.
-    unsafe {
-        cmd.pre_exec(apply_resource_limits);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("failed to spawn native scanner: {e}")))?;
-    let child_pid = child.id();
-    let mut pg_guard = ProcessGroupGuard::new(child_pid);
-
-    let stderr_pipe = child.stderr.take();
-    let Some(stderr_pipe) = stderr_pipe else {
-        if let Some(pid) = child_pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-        pg_guard.disarm();
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(AppError::Internal(
-            "failed to capture native scanner stderr".into(),
-        ));
-    };
-
-    let mut err_task = tokio::spawn(crate::services::sandbox::read_capped(
-        stderr_pipe,
-        MAX_STDERR_BYTES,
-        "stderr",
-    ));
-
-    const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(scanner.timeout_secs.max(1));
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-    let mut err_val: Option<Vec<u8>> = None;
-    let mut err_err: Option<AppError> = None;
-    let mut status: Option<std::process::ExitStatus> = None;
-    let mut poll = tokio::time::interval(Duration::from_millis(200));
-
-    enum Stop {
-        Finished,
-        OutputExceeded(AppError),
-        Timeout,
-        Cancelled,
-    }
-
-    let stop = loop {
-        if let (Some(_), true) = (status, err_val.is_some() || err_err.is_some()) {
-            break Stop::Finished;
-        }
-        if let Some(e) = err_err.take() {
-            break Stop::OutputExceeded(e);
-        }
-        if let Some(drain_until) = drain_deadline {
-            tokio::select! {
-                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
-                    Ok(Ok(v)) => err_val = Some(v),
-                    Ok(Err(e)) => err_err = Some(e),
-                    Err(join) => err_err = Some(AppError::Internal(format!("stderr reader failed: {join}"))),
-                },
-                _ = tokio::time::sleep_until(drain_until) => {
-                    if let Some(pid) = child_pid {
-                        unsafe {
-                            libc::kill(-(pid as i32), libc::SIGKILL);
-                        }
-                    }
-                    break Stop::Finished;
-                }
-                _ = poll.tick(), if cancel() => break Stop::Cancelled,
-            }
-        } else {
-            tokio::select! {
-                s = child.wait(), if status.is_none() => {
-                    status = Some(s.map_err(|e| AppError::Internal(format!("failed waiting on native scanner: {e}")))?);
-                    drain_deadline = Some(tokio::time::Instant::now() + STDERR_DRAIN_GRACE);
-                }
-                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
-                    Ok(Ok(v)) => err_val = Some(v),
-                    Ok(Err(e)) => err_err = Some(e),
-                    Err(join) => err_err = Some(AppError::Internal(format!("stderr reader failed: {join}"))),
-                },
-                _ = tokio::time::sleep_until(deadline) => break Stop::Timeout,
-                _ = poll.tick(), if cancel() => break Stop::Cancelled,
-            }
-        }
-    };
-
-    err_task.abort();
-
-    let status = match stop {
-        Stop::Finished => {
-            pg_guard.disarm();
-            // `status` is Some here because the loop only breaks Finished when
-            // both are settled; unwrap safely.
-            status.expect("Finished implies a reaped status")
-        }
-        other => {
-            // Terminate the entire process group (child spawned in its own
-            // session via setsid) so forked grandchildren cannot survive.
-            if let Some(pid) = child.id() {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
-            }
-            pg_guard.disarm();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(match other {
-                Stop::OutputExceeded(e) => e,
-                Stop::Timeout => AppError::Timeout(format!(
-                    "native scanner {} timed out after {}s",
-                    scanner.name, scanner.timeout_secs
-                )),
-                Stop::Cancelled => AppError::Cancelled("scan cancelled by operator".into()),
-                Stop::Finished => unreachable!("Finished is handled above"),
-            });
-        }
-    };
-
-    // Bounded read of the report artifact the scanner wrote.
-    let report = read_report_bounded(&report_path, MAX_STDOUT_BYTES)?;
-
-    let stderr = String::from_utf8_lossy(&err_val.unwrap_or_default()).to_string();
-    if !status.success() {
-        // stderr echoes untrusted repository content; redact and bound it
-        // before it reaches the log, exactly like the container path.
-        tracing::warn!(
-            "Native scanner process failed: {}",
-            crate::services::redaction::redact_text(&stderr, 500)
-        );
-    }
-
-    Ok(SandboxOutput {
-        stdout: report,
-        stderr,
-        success: status.success(),
-    })
+    let env = native_env(scanner, scratch.path());
+    spawn_and_wait_native(
+        scanner.name,
+        &bin,
+        &argv,
+        env,
+        &report_path,
+        scanner.timeout_secs,
+        cancel,
+    )
+    .await
 }
 
 /// Run Trivy in Docker-free filesystem-only mode (`trivy fs`), never image mode.
@@ -726,140 +743,19 @@ pub async fn run_trivy_native(
         "Native Trivy filesystem scan starting"
     );
 
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(&argv)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env_clear();
-    for (k, v) in native_env(scanner, scratch.path()) {
-        cmd.env(k, v);
-    }
-    cmd.env("TRIVY_DISABLE_VEX_NOTICE", "true");
-    cmd.env("TRIVY_NO_PROGRESS", "true");
-    unsafe {
-        cmd.pre_exec(apply_resource_limits);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("failed to spawn trivy: {e}")))?;
-    let child_pid = child.id();
-    let mut pg_guard = ProcessGroupGuard::new(child_pid);
-
-    let Some(stderr_pipe) = child.stderr.take() else {
-        if let Some(pid) = child_pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-        pg_guard.disarm();
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(AppError::Internal("failed to capture trivy stderr".into()));
-    };
-    let mut err_task = tokio::spawn(crate::services::sandbox::read_capped(
-        stderr_pipe,
-        MAX_STDERR_BYTES,
-        "stderr",
-    ));
-
-    const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(scanner.timeout_secs.max(1));
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-    let mut err_val: Option<Vec<u8>> = None;
-    let mut err_err: Option<AppError> = None;
-    let mut status: Option<std::process::ExitStatus> = None;
-    let mut poll = tokio::time::interval(Duration::from_millis(200));
-
-    enum Stop {
-        Finished,
-        OutputExceeded(AppError),
-        Timeout,
-        Cancelled,
-    }
-    let stop = loop {
-        if let (Some(_), true) = (status, err_val.is_some() || err_err.is_some()) {
-            break Stop::Finished;
-        }
-        if let Some(e) = err_err.take() {
-            break Stop::OutputExceeded(e);
-        }
-        if let Some(drain_until) = drain_deadline {
-            tokio::select! {
-                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
-                    Ok(Ok(v)) => err_val = Some(v),
-                    Ok(Err(e)) => err_err = Some(e),
-                    Err(join) => err_err = Some(AppError::Internal(format!("trivy stderr reader failed: {join}"))),
-                },
-                _ = tokio::time::sleep_until(drain_until) => {
-                    if let Some(pid) = child_pid {
-                        unsafe {
-                            libc::kill(-(pid as i32), libc::SIGKILL);
-                        }
-                    }
-                    break Stop::Finished;
-                }
-                _ = poll.tick(), if cancel() => break Stop::Cancelled,
-            }
-        } else {
-            tokio::select! {
-                s = child.wait(), if status.is_none() => {
-                    status = Some(s.map_err(|e| AppError::Internal(format!("failed waiting on trivy: {e}")))?);
-                    drain_deadline = Some(tokio::time::Instant::now() + STDERR_DRAIN_GRACE);
-                }
-                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
-                    Ok(Ok(v)) => err_val = Some(v),
-                    Ok(Err(e)) => err_err = Some(e),
-                    Err(join) => err_err = Some(AppError::Internal(format!("trivy stderr reader failed: {join}"))),
-                },
-                _ = tokio::time::sleep_until(deadline) => break Stop::Timeout,
-                _ = poll.tick(), if cancel() => break Stop::Cancelled,
-            }
-        }
-    };
-    err_task.abort();
-
-    let status = match stop {
-        Stop::Finished => {
-            pg_guard.disarm();
-            status.expect("Finished implies reaped status")
-        }
-        other => {
-            if let Some(pid) = child.id() {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
-            }
-            pg_guard.disarm();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(match other {
-                Stop::OutputExceeded(e) => e,
-                Stop::Timeout => AppError::Timeout(format!(
-                    "native scanner trivy timed out after {}s",
-                    scanner.timeout_secs
-                )),
-                Stop::Cancelled => AppError::Cancelled("scan cancelled by operator".into()),
-                Stop::Finished => unreachable!(),
-            });
-        }
-    };
-
-    let report_body = read_report_bounded(&report_path, MAX_STDOUT_BYTES)?;
-    let stderr = String::from_utf8_lossy(&err_val.unwrap_or_default()).to_string();
-    if !status.success() {
-        tracing::warn!(
-            "Native trivy failed: {}",
-            crate::services::redaction::redact_text(&stderr, 500)
-        );
-    }
-    Ok(SandboxOutput {
-        stdout: report_body,
-        stderr,
-        success: status.success(),
-    })
+    let mut env = native_env(scanner, scratch.path());
+    env.push(("TRIVY_DISABLE_VEX_NOTICE".into(), "true".into()));
+    env.push(("TRIVY_NO_PROGRESS".into(), "true".into()));
+    spawn_and_wait_native(
+        "trivy",
+        &bin,
+        &argv,
+        env,
+        &report_path,
+        scanner.timeout_secs,
+        cancel,
+    )
+    .await
 }
 
 #[cfg(test)]

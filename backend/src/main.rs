@@ -10,6 +10,7 @@ use tracing::{error, info};
 mod agents;
 mod api;
 mod app;
+mod blackbox;
 mod config;
 mod error;
 mod middleware;
@@ -93,17 +94,30 @@ async fn main() -> anyhow::Result<()> {
     // default socket instead of failing. That turned a configuration mistake into
     // a confusing runtime error, or worse, a connection to the wrong database.
     // The error deliberately omits the URL so no credential can reach the log.
-    let connect_options = std::str::FromStr::from_str(&clean_database_url)
-        .map(|opts: sqlx::postgres::PgConnectOptions| opts.statement_cache_capacity(0))
-        .map_err(|e| {
-            anyhow::anyhow!("DATABASE_URL is not a valid PostgreSQL connection URL: {e}")
-        })?;
+    let mut connect_options: sqlx::postgres::PgConnectOptions =
+        std::str::FromStr::from_str(&clean_database_url)
+            .map(|opts: sqlx::postgres::PgConnectOptions| opts.statement_cache_capacity(0))
+            .map_err(|e| {
+                anyhow::anyhow!("DATABASE_URL is not a valid PostgreSQL connection URL: {e}")
+            })?;
+    // Render Blueprint `fromDatabase` injects internal `dpg-*` URLs without an
+    // explicit `?sslmode=require` query parameter. Upgrade to mandatory TLS
+    // (fail-closed if the server refuses TLS) so Render Blueprints boot cleanly
+    // without ever downgrading to plaintext.
+    if std::env::var_os("RENDER").is_some()
+        && crate::config::Settings::is_render_internal_postgres_url_without_sslmode(
+            &clean_database_url,
+        )
+    {
+        info!("Enforcing sslmode=require for Render internal PostgreSQL URL");
+        connect_options = connect_options.ssl_mode(sqlx::postgres::PgSslMode::Require);
+    }
 
     let pool = PgPoolOptions::new()
         .max_connections(settings.database_pool_size)
         .min_connections(1)
-        .acquire_timeout(std::time::Duration::from_secs(30))
-        .idle_timeout(std::time::Duration::from_secs(600))
+        .acquire_timeout(std::time::Duration::from_secs(15))
+        .idle_timeout(std::time::Duration::from_secs(300))
         .max_lifetime(std::time::Duration::from_secs(1800))
         .connect_lazy_with(connect_options);
 
@@ -142,10 +156,36 @@ async fn main() -> anyhow::Result<()> {
     // runs `SELECT 1` so it reported the database as connected regardless.
 
     // 1. Database must actually be reachable before anything depends on it.
-    sqlx::query("SELECT 1").execute(&pool).await.map_err(|e| {
-        error!("Database unreachable at startup: {}", e);
-        anyhow::anyhow!("cannot reach PostgreSQL using DATABASE_URL: {}", e)
-    })?;
+    // Bounded retry handles transient Postgres wake-up during Render cold starts
+    // without masking real connectivity or credential errors.
+    let mut last_db_err = None;
+    for attempt in 1..=5u32 {
+        match sqlx::query("SELECT 1").execute(&pool).await {
+            Ok(_) => {
+                last_db_err = None;
+                break;
+            }
+            Err(e) => {
+                last_db_err = Some(e);
+                if attempt < 5 {
+                    let delay_secs = (1u64 << (attempt - 1)).min(5);
+                    tracing::warn!(
+                        attempt,
+                        delay_secs,
+                        "Database not yet reachable at startup; retrying"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                }
+            }
+        }
+    }
+    if let Some(e) = last_db_err {
+        error!("Database unreachable at startup after 5 attempts: {}", e);
+        return Err(anyhow::anyhow!(
+            "cannot reach PostgreSQL using DATABASE_URL: {}",
+            e
+        ));
+    }
 
     // 2. Schema must be fully migrated. Awaited, not detached, and fatal.
     info!("Running database migrations...");

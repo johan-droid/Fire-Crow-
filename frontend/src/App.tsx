@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { api, getApiBase } from './api/client';
+import { api } from './api/client';
+import { failedResource, loadingResource, readyResource, resourceData } from './api/resource';
 import { useToasts } from './api/toast';
 import type {
   GithubAuthorizedReposResponse,
@@ -28,9 +29,6 @@ const NewAuditModal = lazy(() => import('./features/audits/NewAuditModal').then(
 const AuditInspectorModal = lazy(() =>
   import('./features/audits/AuditInspectorModal').then((m) => ({ default: m.AuditInspectorModal })),
 );
-
-const API_BASE = getApiBase();
-void API_BASE;
 
 const LEGACY_WINDOWS: Record<string, ConsoleWindow> = {
   jobs: 'audits',
@@ -67,8 +65,8 @@ export default function App() {
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [githubInstallations, setGithubInstallations] = useState<GithubInstallationsResponse | null>(null);
-  const [authorizedRepos, setAuthorizedRepos] = useState<GithubAuthorizedReposResponse | null>(null);
+  const [githubInstallations, setGithubInstallations] = useState(() => loadingResource<GithubInstallationsResponse>());
+  const [authorizedRepos, setAuthorizedRepos] = useState(() => loadingResource<GithubAuthorizedReposResponse>());
   const [newAuditPreset, setNewAuditPreset] = useState<{ url: string; branch: string } | null>(null);
   const [inspectedJob, setInspectedJob] = useState<JobResponse | null>(null);
 
@@ -77,38 +75,78 @@ export default function App() {
 
   const userId = user?.user_id ?? null;
   const fetchedForUserRef = useRef<string | null>(null);
+  const dashboardRequestRef = useRef(0);
   const inConsole = location.pathname.startsWith('/console');
 
   const fetchDashboardData = useCallback(async (isRefresh = false) => {
     if (!userId) return;
+    const requestId = ++dashboardRequestRef.current;
     if (isRefresh) setRefreshing(true);
-    else setLoadState('loading');
-    try {
-      const [jobRows, installationsRes, authorizedRes] = await Promise.all([
-        api.listJobs(),
-        api.githubInstallations().catch(() => null),
-        api.githubAuthorizedRepositories().catch(() => null),
-      ]);
-      setJobs(jobRows);
-      setGithubInstallations(installationsRes);
-      setAuthorizedRepos(authorizedRes);
+    else {
+      setLoadState('loading');
       setLoadError(null);
-      setLoadState('ready');
+    }
+    try {
+      const [jobsResult, installationsResult, authorizedResult] = await Promise.allSettled([
+        api.listJobs(),
+        api.githubInstallations(),
+        api.githubAuthorizedRepositories(),
+      ]);
+      if (requestId !== dashboardRequestRef.current) return;
+
+      if (jobsResult.status === 'fulfilled') {
+        setJobs(jobsResult.value);
+        setInspectedJob((current) =>
+          current ? jobsResult.value.find((job) => job.id === current.id) ?? current : null,
+        );
+        setLoadError(null);
+        setLoadState('ready');
+      } else {
+        setLoadError(jobsResult.reason instanceof Error ? jobsResult.reason.message : 'Unable to load audits.');
+        setLoadState('error');
+      }
+
+      setGithubInstallations((previous) =>
+        installationsResult.status === 'fulfilled'
+          ? readyResource(installationsResult.value)
+          : failedResource(
+              previous,
+              installationsResult.reason instanceof Error
+                ? installationsResult.reason.message
+                : 'Unable to load GitHub installation status.',
+            ),
+      );
+      setAuthorizedRepos((previous) =>
+        authorizedResult.status === 'fulfilled'
+          ? readyResource(authorizedResult.value)
+          : failedResource(
+              previous,
+              authorizedResult.reason instanceof Error
+                ? authorizedResult.reason.message
+                : 'Unable to load authorized repositories.',
+            ),
+      );
     } catch (err) {
+      if (requestId !== dashboardRequestRef.current) return;
       setLoadError(err instanceof Error ? err.message : 'Unable to load audits.');
       setLoadState('error');
     } finally {
-      setRefreshing(false);
+      if (requestId === dashboardRequestRef.current) setRefreshing(false);
     }
   }, [userId]);
 
   useEffect(() => {
     if (!userId) {
+      dashboardRequestRef.current += 1;
       fetchedForUserRef.current = null;
       return;
     }
     if (inConsole && fetchedForUserRef.current !== userId) {
       fetchedForUserRef.current = userId;
+      setJobs([]);
+      setLoadError(null);
+      setGithubInstallations(loadingResource());
+      setAuthorizedRepos(loadingResource());
       void fetchDashboardData(false);
     }
   }, [userId, inConsole, fetchDashboardData]);
@@ -149,7 +187,7 @@ export default function App() {
     const target = (location.state as { returnTo?: string } | null)?.returnTo;
     navigate(target && target.startsWith('/console') ? target : '/console', { replace: true });
   };
-  const pickerRepos: GithubRepo[] = (authorizedRepos?.repositories ?? []).map((repo) => ({
+  const pickerRepos: GithubRepo[] = (resourceData(authorizedRepos)?.repositories ?? []).map((repo) => ({
     id: repo.repository_id,
     name: repo.name,
     full_name: repo.full_name,

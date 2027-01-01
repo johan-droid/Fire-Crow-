@@ -20,6 +20,7 @@ import {
 } from 'recharts';
 import type { JobResponse, FindingResponse, ScannerProgress } from '../../api/types';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
+import { scannerLabel } from '../audits/scannerPresentation';
 
 const TOKENS = {
   critical: 'var(--sev-critical)',
@@ -129,8 +130,8 @@ export function FindingsOverTimeChart({ points }: { points: FindingsTimePoint[] 
 }
 
 /**
- * Stacked horizontal bar comparing real execution outcomes across the four
- * FireCrow scanners (Gitleaks, Semgrep, OSV-Scanner, CI/CD).
+ * Stacked horizontal bar comparing real execution outcomes across the six
+ * canonical Black Box scanner adapters.
  * Never treats skipped or unavailable runs as completed.
  */
 export function ScannerExecutionChart({ rows }: { rows: ScannerProgress[] }) {
@@ -141,38 +142,34 @@ export function ScannerExecutionChart({ rows }: { rows: ScannerProgress[] }) {
     return (
       <div className="fc-chart-empty" role="status">
         <p>No scanner telemetry yet</p>
-        <p className="fc-muted-sm">Scanner outcomes appear after durable scan rows are persisted</p>
+        <p className="fc-muted-sm">Scanner outcomes appear when the backend returns execution records</p>
       </div>
     );
   }
 
-  const labels: Record<string, string> = {
-    gitleaks: 'Gitleaks',
-    semgrep: 'Semgrep',
-    osv: 'OSV-Scanner',
-    cicd: 'CI/CD',
-  };
-  const order = ['gitleaks', 'semgrep', 'osv', 'cicd'] as const;
-  const counts: Record<string, { completed: number; failed: number; unavailable: number; skipped: number }> = {};
+  const order = ['native', 'cicd', 'gitleaks', 'osv', 'semgrep', 'trivy'] as const;
+  const counts: Record<string, { completed: number; failed: number; timedOut: number; cancelled: number; unavailable: number; skipped: number }> = {};
   for (const name of order) {
-    counts[name] = { completed: 0, failed: 0, unavailable: 0, skipped: 0 };
+    counts[name] = { completed: 0, failed: 0, timedOut: 0, cancelled: 0, unavailable: 0, skipped: 0 };
   }
   for (const r of rows) {
     const key = (r.scanner_name || '').toLowerCase();
     if (!counts[key]) {
-      counts[key] = { completed: 0, failed: 0, unavailable: 0, skipped: 0 };
+      counts[key] = { completed: 0, failed: 0, timedOut: 0, cancelled: 0, unavailable: 0, skipped: 0 };
     }
     const status = (r.status || '').toLowerCase();
     if (status === 'completed') counts[key].completed++;
-    else if (status === 'failed' || status === 'timed_out' || status === 'cancelled') counts[key].failed++;
+    else if (status === 'failed') counts[key].failed++;
+    else if (status === 'timed_out') counts[key].timedOut++;
+    else if (status === 'cancelled') counts[key].cancelled++;
     else if (status === 'unavailable') counts[key].unavailable++;
     else if (status === 'skipped') counts[key].skipped++;
   }
 
   const data = Object.entries(counts)
-    .filter(([, c]) => c.completed + c.failed + c.unavailable + c.skipped > 0)
+    .filter(([, c]) => c.completed + c.failed + c.timedOut + c.cancelled + c.unavailable + c.skipped > 0)
     .map(([key, c]) => ({
-      scanner: labels[key] ?? key,
+      scanner: scannerLabel(key),
       ...c,
     }));
 
@@ -189,7 +186,7 @@ export function ScannerExecutionChart({ rows }: { rows: ScannerProgress[] }) {
     <div
       style={{ width: '100%', height: 210 }}
       role="img"
-      aria-label="Scanner execution outcomes comparing Gitleaks, Semgrep, OSV-Scanner, and CI/CD"
+      aria-label="Scanner execution outcomes for the canonical scanner adapters"
     >
       <ResponsiveContainer width="100%" height={182}>
         <BarChart data={data} layout="vertical" margin={{ top: 6, right: 14, left: 4, bottom: 4 }}>
@@ -212,6 +209,8 @@ export function ScannerExecutionChart({ rows }: { rows: ScannerProgress[] }) {
           <Tooltip content={<ChartTooltip />} cursor={{ fill: 'rgba(148, 163, 184, 0.06)' }} isAnimationActive={!reducedMotion} />
           <Bar dataKey="completed" stackId="s" fill={TOKENS.completed} name="Completed" {...motion} />
           <Bar dataKey="failed" stackId="s" fill={TOKENS.failed} name="Failed" {...motion} />
+          <Bar dataKey="timedOut" stackId="s" fill={TOKENS.medium} name="Timed out" {...motion} />
+          <Bar dataKey="cancelled" stackId="s" fill={TOKENS.axisText} name="Cancelled" {...motion} />
           <Bar dataKey="unavailable" stackId="s" fill={TOKENS.unavailable} name="Unavailable" {...motion} />
           <Bar dataKey="skipped" stackId="s" fill={TOKENS.skipped} radius={[0, 4, 4, 0]} name="Skipped" {...motion} />
         </BarChart>
@@ -219,6 +218,8 @@ export function ScannerExecutionChart({ rows }: { rows: ScannerProgress[] }) {
       <div className="fc-chart-legend">
         <span><i style={{ background: TOKENS.completed }} />Completed</span>
         <span><i style={{ background: TOKENS.failed }} />Failed</span>
+        <span><i style={{ background: TOKENS.medium }} />Timed out</span>
+        <span><i style={{ background: TOKENS.axisText }} />Cancelled</span>
         <span><i style={{ background: TOKENS.unavailable }} />Unavailable</span>
         <span><i style={{ background: TOKENS.skipped }} />Skipped</span>
       </div>

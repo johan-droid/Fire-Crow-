@@ -49,6 +49,15 @@ export function ReportExportBar({
         type="button"
         className="fc-btn fc-btn-secondary fc-btn-sm"
         disabled={disabled || downloading !== null}
+        onClick={() => onDownload('html')}
+      >
+        <Download size={14} aria-hidden="true" />
+        {downloading === 'html' ? 'Exporting…' : 'HTML'}
+      </button>
+      <button
+        type="button"
+        className="fc-btn fc-btn-secondary fc-btn-sm"
+        disabled={disabled || downloading !== null}
         onClick={() => onDownload('sbom')}
       >
         <Download size={14} aria-hidden="true" />

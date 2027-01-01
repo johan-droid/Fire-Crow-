@@ -440,7 +440,7 @@ fn failed_timeout_cancelled_and_unanalyzed_stay_distinct() {
         outcome: ScannerOutcome::Timeout { limit_secs: 300 },
         findings: Vec::new(),
         execution_record: serde_json::json!({
-            "scanner": "osv", "version": "2.2.4", "mode": "dependency",
+            "scanner": "osv", "version": "2.7.0", "mode": "dependency",
             "image": osv.image, "parser": osv.parser, "snapshot_commit": COMMIT,
             "coverage": "unknown",
         }),

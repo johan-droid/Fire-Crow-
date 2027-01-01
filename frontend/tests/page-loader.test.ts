@@ -28,7 +28,7 @@ describe('PageLoader component & styles', () => {
     assert.ok(indexCss.includes("@import './styles/page-loader.css';"));
   });
 
-  it('follows Obsidian Blue tokens, reduced-motion, forced-colors, and border-area fallback', () => {
+  it('follows shared tokens, reduced-motion, forced-colors, and border-area fallback', () => {
     assert.ok(loaderCss.includes('@property --arc-start'), 'missing @property --arc-start');
     assert.ok(loaderCss.includes('background-clip: border-area'), 'missing border-area ring clip');
     assert.ok(
@@ -38,7 +38,7 @@ describe('PageLoader component & styles', () => {
     assert.ok(loaderCss.includes('@media (forced-colors: active)'), 'missing forced-colors mode');
     assert.ok(loaderCss.includes('@media (prefers-reduced-motion: reduce)'), 'missing reduced-motion rule');
     assert.ok(loaderCss.includes('@media (prefers-reduced-motion: no-preference)'), 'missing opt-in entrance');
-    assert.ok(loaderCss.includes('var(--dash-accent'), 'must use Obsidian Blue accent token');
+    assert.ok(loaderCss.includes('var(--dash-accent'), 'must use the shared brand accent token');
   });
 
   it('guards skeleton shimmer behind prefers-reduced-motion: no-preference', () => {
@@ -56,10 +56,10 @@ describe('PageLoader component & styles', () => {
     assert.ok(appSrc.includes('<PageLoader variant="overlay"'));
   });
 
-  it('wires compact PageLoader into Overview chart suspense and telemetry loading', () => {
+  it('wires compact PageLoader into Overview chart and findings loading', () => {
     assert.ok(overviewSrc.includes('<PageLoader variant="compact" label="Loading chart…"'));
     assert.ok(overviewSrc.includes('<PageLoader variant="compact" label="Loading history…"'));
     assert.ok(overviewSrc.includes('<PageLoader variant="compact" label="Loading findings…"'));
-    assert.ok(overviewSrc.includes('<PageLoader variant="compact" label="Loading scanner runs…"'));
+    assert.ok(!overviewSrc.includes('Loading scanner runs…'), 'scanner state is loaded by the audit inspector');
   });
 });

@@ -12,12 +12,17 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16-alpine
@@ -89,9 +94,11 @@ jobs:
             --test kill_recovery \
             --test platform_authorization \
             --test scan_pipeline \
+            --test blackbox_engine \
             --test canonical_audit \
             --test report \
             --test scan_contract \
+            --test scanner_runtime \
             --test scanner_agents_real \
             --test scanner_terminal_immutability \
             --test github_installation_flow \
@@ -118,6 +125,7 @@ jobs:
 
   cli-workspace:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: .
@@ -136,6 +144,7 @@ jobs:
 
   docker-authz-plugin:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: docker-authz-plugin
@@ -156,6 +165,7 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: frontend
@@ -177,6 +187,7 @@ jobs:
 
   security-audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -186,7 +197,9 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: Rust dependency audit (workspace)
         # .cargo/audit.toml ignores two advisories that only exist in Cargo.lock
         # because Cargo records sqlx's optional mysql/sqlite driver deps, which
@@ -201,6 +214,7 @@ jobs:
 
   compose-config:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Validate compose configuration
@@ -211,6 +225,7 @@ jobs:
 
   docker-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -223,5 +238,14 @@ jobs:
             dockerfile: Dockerfile.authz-plugin
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
       - name: Build ${{ matrix.name }} image
-        run: docker build --file "${{ matrix.dockerfile }}" --tag "firecrow-${{ matrix.name }}:ci" .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          tags: firecrow-${{ matrix.name }}:ci
+          push: false
+          load: false
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

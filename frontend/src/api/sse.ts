@@ -79,5 +79,29 @@ export function sseReconnectDelay(failedAttempt: number): number {
   return Math.min(2000 * 2 ** (failedAttempt - 1), 16000);
 }
 
+/** Apply progress frames without accepting an older snapshot or regressing an attempt. */
+export function mergeAuditProgress(
+  previous: AuditProgress | null,
+  next: AuditProgress,
+): AuditProgress {
+  if (
+    !previous ||
+    previous.audit_execution_id !== next.audit_execution_id ||
+    previous.attempt_number !== next.attempt_number
+  ) {
+    return next;
+  }
+
+  const previousTime = Date.parse(previous.computed_at);
+  const nextTime = Date.parse(next.computed_at);
+  if (Number.isFinite(previousTime) && Number.isFinite(nextTime) && nextTime < previousTime) {
+    return previous;
+  }
+  if (next.progress_percent < previous.progress_percent) {
+    return { ...next, progress_percent: previous.progress_percent };
+  }
+  return next;
+}
+
 /** Reconnect attempts before giving up the stream for polling fallback. */
 export const SSE_MAX_RECONNECTS = 4;

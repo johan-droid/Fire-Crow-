@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api } from '../../api/client';
+import { resourceData, type Resource } from '../../api/resource';
 import type { ToastTone } from '../../api/toast';
 import type {
   GithubAuthorizedReposResponse,
@@ -10,8 +11,8 @@ import { EmptyState, fmtUtc, repoLabel, StatusPill } from '../../dash';
 
 interface ReposViewProps {
   jobs: JobResponse[];
-  installations: GithubInstallationsResponse | null;
-  authorized: GithubAuthorizedReposResponse | null;
+  installations: Resource<GithubInstallationsResponse>;
+  authorized: Resource<GithubAuthorizedReposResponse>;
   onChanged: () => void;
   onInspect: (job: JobResponse) => void;
   onAuditRepo: (repoUrl: string, branch?: string) => void;
@@ -38,9 +39,11 @@ export function ReposView({
     list.push(j);
     byRepo.set(j.repo_url, list);
   }
-  const installationRows = installations?.installations ?? [];
-  const authorizedRepos = authorized?.repositories ?? [];
-  const appConfigured = installations?.app_configured ?? false;
+  const installationsData = resourceData(installations);
+  const authorizedData = resourceData(authorized);
+  const installationRows = installationsData?.installations ?? [];
+  const authorizedRepos = authorizedData?.repositories ?? [];
+  const appConfigured = installationsData?.app_configured ?? false;
 
   const startInstall = () => {
     // Same-tab redirect to GitHub's official installation flow; the backend
@@ -93,21 +96,30 @@ export function ReposView({
           )}
         </div>
 
-        {!installations ? (
+        {installations.status === 'error' && (
+          <div className="fc-calm-note" role="alert">
+            <span>{installations.message}</span>
+            {installationsData && <span> Showing the last successfully loaded connection state.</span>}
+            <button type="button" className="fc-btn fc-btn-secondary fc-btn-sm" onClick={onChanged}>
+              Retry
+            </button>
+          </div>
+        )}
+        {!installationsData && installations.status === 'loading' ? (
           <div className="fc-calm-note">Loading GitHub connection status…</div>
-        ) : !appConfigured ? (
+        ) : installationsData && !appConfigured ? (
           <div className="fc-calm-note" role="status">
             The Fire Crow GitHub App is not configured on this server yet. An administrator must register the
             GitHub App and set its App ID, private key, and slug before private repositories can be connected.
             Public repository URLs can still be audited from Start an audit.
           </div>
-        ) : installationRows.length === 0 ? (
+        ) : installationsData && installationRows.length === 0 ? (
           <div className="fc-calm-note" role="status">
             No GitHub installation is connected. Choose <strong>Connect GitHub</strong> to install the Fire Crow
             GitHub App and select the repositories it may scan. Organization installations may require an
             administrator to approve the request. Private repositories require a connected installation.
           </div>
-        ) : (
+        ) : installationsData ? (
           <ul className="fc-repo-list">
             {installationRows.map((installation) => {
               const busy = busyId === installation.installation_id;
@@ -183,7 +195,7 @@ export function ReposView({
               );
             })}
           </ul>
-        )}
+        ) : null}
       </section>
 
       <section className="panel" aria-labelledby="connected-repos-heading">
@@ -196,17 +208,35 @@ export function ReposView({
           </div>
         </div>
 
-        {!authorized || authorized.status === 'not_connected' ? (
+        {authorized.status === 'error' && (
+          <div className="fc-calm-note" role="alert">
+            <span>{authorized.message}</span>
+            {authorizedData && <span> Showing the last successfully loaded repository list.</span>}
+            <button type="button" className="fc-btn fc-btn-secondary fc-btn-sm" onClick={onChanged}>
+              Retry
+            </button>
+          </div>
+        )}
+        {!authorizedData && authorized.status === 'loading' ? (
+          <div className="fc-calm-note" role="status">Loading authorized repositories…</div>
+        ) : !authorizedData && authorized.status === 'error' ? null : authorizedData?.status === 'not_connected' ? (
           <div className="fc-calm-note">
             GitHub is not connected. Use Connect GitHub above to authorize repositories, or paste any public
             repository URL into Start an audit.
           </div>
-        ) : authorizedRepos.length === 0 ? (
+        ) : authorizedData && (authorizedData.status === 'github_error' || authorizedData.status === 'network_error') ? (
+          <div className="fc-calm-note" role="alert">
+            {authorizedData.message || 'GitHub repository access could not be refreshed.'}
+            <button type="button" className="fc-btn fc-btn-secondary fc-btn-sm" onClick={onChanged}>
+              Retry
+            </button>
+          </div>
+        ) : authorizedData?.status === 'ok' && authorizedRepos.length === 0 ? (
           <div className="fc-calm-note">
             No repositories are currently authorized. Update the repository selection in GitHub, then use Verify
             access to refresh the list.
           </div>
-        ) : (
+        ) : authorizedData?.status === 'ok' ? (
           <ul className="fc-repo-list">
             {authorizedRepos.map((repo) => {
               const url = repo.html_url || `https://github.com/${repo.full_name}`;
@@ -231,7 +261,7 @@ export function ReposView({
               );
             })}
           </ul>
-        )}
+        ) : null}
       </section>
 
       <section className="panel" aria-labelledby="audit-history-heading">

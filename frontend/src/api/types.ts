@@ -60,8 +60,7 @@ export interface JobResponse {
 }
 
 export interface CanonicalReference {
-  type?: string;
-  reference_type?: string;
+  type: string;
   url: string;
 }
 
@@ -156,11 +155,30 @@ export interface DeliveryResponse {
 
 export interface CanonicalProvenance {
   scanner: string;
-  scanner_version?: string;
-  parser?: string;
-  mode?: string;
+  scanner_version: string;
+  parser: string;
+  scanner_image: string;
   rule_id: string;
+  native_fingerprint: string;
+  snapshot_commit: string | null;
 }
+
+export interface CanonicalLocation {
+  file: string;
+  line: number;
+  start_column: number | null;
+  end_line: number | null;
+  end_column: number | null;
+}
+
+export type CanonicalScannerStatus =
+  | 'success_clean'
+  | { success_findings: { finding_count: number } }
+  | { failed: { reason: string } }
+  | { timeout: { limit_secs: number } }
+  | 'cancelled'
+  | { no_files_analyzed: { reason: string } }
+  | { skipped: { reason: string } };
 
 export interface CanonicalScannerRun {
   scanner: string;
@@ -168,11 +186,19 @@ export interface CanonicalScannerRun {
   parser: string;
   mode: string;
   image: string;
-  status: string | Record<string, unknown>;
+  status: CanonicalScannerStatus;
   finding_count: number | null;
   coverage_known: boolean;
   detail: string | null;
   limitations: string[];
+}
+
+export interface FindingCorrelation {
+  correlation_id: string;
+  canonical_id: string;
+  basis: 'exact_canonical_identity';
+  occurrences: number;
+  provenance: CanonicalProvenance[];
 }
 
 export type GraphNodeKind =
@@ -221,17 +247,19 @@ export interface ReportFinding {
   title: string;
   description: string;
   severity: Severity;
-  confidence?: string | null;
-  cwe_id?: string | null;
-  owasp_category?: string | null;
-  remediation?: string | null;
-  evidence?: string | null;
-  evidence_truncated?: boolean;
-  native_id?: string | null;
-  provenance?: CanonicalProvenance | null;
-  location?: { file: string; line: number } | null;
-  references?: CanonicalReference[];
-  scanner_metadata?: Record<string, unknown> | null;
+  confidence: string | null;
+  confidence_source: 'scanner' | 'scanner_default' | 'absent';
+  cwe_id: string | null;
+  owasp_category: string | null;
+  remediation: string | null;
+  evidence: string;
+  evidence_truncated: boolean;
+  native_id: string;
+  provenance: CanonicalProvenance;
+  location: CanonicalLocation;
+  evidence_kind: 'secret' | 'dependency' | 'source' | 'unknown';
+  references: CanonicalReference[];
+  scanner_metadata: Record<string, unknown>;
 }
 
 export type ScannerExecutionStatus =
@@ -243,8 +271,7 @@ export type ScannerExecutionStatus =
   | 'timed_out'
   | 'cancelled'
   | 'unavailable'
-  | 'skipped'
-  | (string & {});
+  | 'skipped';
 
 export type ScannerProgressStage =
   | 'queued'
@@ -255,8 +282,30 @@ export type ScannerProgressStage =
   | 'parsing_results'
   | 'validating_findings'
   | 'persisting_results'
-  | 'completed'
-  | (string & {});
+  | 'completed';
+
+export type ScannerId = 'native' | 'cicd' | 'gitleaks' | 'osv' | 'semgrep' | 'trivy';
+
+export interface ScannerCapabilityHealth {
+  mode?: string;
+  native?: string;
+  cicd?: string;
+  gitleaks?: string;
+  osv?: string;
+  semgrep?: string;
+  trivy?: string;
+  osv_egress_proxy?: string;
+  [key: string]: unknown;
+}
+
+/** `/api/v1/health/deep` is AdminUser-only. Missing scanner keys stay unknown. */
+export interface DeepHealthResponse {
+  status: string;
+  database?: string;
+  local_storage?: string;
+  scanner?: ScannerCapabilityHealth;
+  [key: string]: unknown;
+}
 
 /** Durable per-scanner execution progress from the backend (never fabricated). */
 export interface ScannerProgress {
@@ -349,6 +398,7 @@ export interface GithubAuthorizedReposResponse {
   status: string;
   installations: number;
   count: number;
+  message?: string;
   repositories: GithubAuthorizedRepository[];
 }
 
@@ -384,6 +434,7 @@ export interface CanonicalAuditReport {
   identity: ReportIdentity;
   coverage: {
     state: CoverageState;
+    status: 'complete' | 'partial' | 'absent';
     complete: boolean;
     limitations: string[];
     successful_scanners: string[];
@@ -392,8 +443,14 @@ export interface CanonicalAuditReport {
   };
   summary: ReportSummary;
   findings: ReportFinding[];
-  correlations: unknown[];
-  invalid_findings: unknown[];
+  correlations: FindingCorrelation[];
+  invalid_findings: Array<{
+    id: string;
+    scanner: string | null;
+    file: string | null;
+    reason: string;
+    evidence_chars: number | null;
+  }>;
   limitations: string[];
   disclaimers: string[];
 }
