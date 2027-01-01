@@ -39,9 +39,11 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
     [jobs, selectedJobId],
   );
 
+  const activeJobId = selectedJob?.id ?? null;
+
   // Resolve the latest execution attempt + findings detail for the selected audit.
   useEffect(() => {
-    if (!selectedJob) {
+    if (!activeJobId) {
       setDetail(null);
       setExecutionId(null);
       setLoadError(null);
@@ -53,10 +55,14 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
     setLoading(true);
     setLoadError(null);
     setHistoryWarning(null);
+    // Clear previous job's executionId synchronously so useAuditReport never
+    // requests (jobB, execFromJobA) while the new job's detail is in flight.
+    setDetail(null);
+    setExecutionId(null);
     setFocusedNode(null);
     Promise.allSettled([
-      api.jobDetail(selectedJob.id, controller.signal),
-      api.jobExecutions(selectedJob.id, controller.signal),
+      api.jobDetail(activeJobId, controller.signal),
+      api.jobExecutions(activeJobId, controller.signal),
     ])
       .then(([detailResult, executionsResult]) => {
         if (cancelled) return;
@@ -84,7 +90,7 @@ export function FindingsView({ jobs, onInspect, onNewAudit }: FindingsViewProps)
       cancelled = true;
       controller.abort();
     };
-  }, [selectedJob]);
+  }, [activeJobId]);
 
   const reportState = useAuditReport(selectedJob?.id ?? null, executionId);
 

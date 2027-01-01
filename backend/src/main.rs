@@ -46,16 +46,13 @@ async fn main() -> anyhow::Result<()> {
             if fail_closed {
                 anyhow::bail!("refusing to start: PR_SET_DUMPABLE=0 failed: {err}");
             }
-            eprintln!("warning: failed to set PR_SET_DUMPABLE=0: {err}");
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("warning: failed to set PR_SET_DUMPABLE=0: {err}\n"),
+            );
         }
     }
-    use tracing_subscriber::EnvFilter;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,firecrow_backend=info,tower_http=info")),
-        )
-        .init();
+    crate::utils::init_tracing();
     info!("Fire Crow Backend starting...");
 
     let settings = Settings::new().map_err(|e| {

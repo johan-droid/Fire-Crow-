@@ -46,26 +46,46 @@ fn scanner_run_records(
                     .unwrap_or("")
                     .to_string()
             };
+            let coverage_str = record.get("coverage").and_then(|v| v.as_str());
+            let decision_code = record
+                .get("decision_code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let incomplete_skip = coverage_str == Some("unknown")
+                || matches!(
+                    decision_code,
+                    "SKIP_RESOURCE_LIMIT"
+                        | "SKIP_TIMEOUT_BUDGET"
+                        | "DEFER"
+                        | "SKIP_DEPENDENCY_UNAVAILABLE"
+                );
             let status = if record.get("skipped").and_then(|value| value.as_bool()) == Some(true) {
-                "skipped".to_string()
+                if incomplete_skip {
+                    "failed".to_string()
+                } else {
+                    "skipped".to_string()
+                }
             } else if record.get("error").is_some() {
                 "failed".to_string()
             } else {
-                match record.get("coverage").and_then(|v| v.as_str()) {
+                match coverage_str {
                     Some("unknown") => "failed".to_string(),
+                    Some("partial") => "partial".to_string(),
                     _ => match record.get("finding_count").and_then(|v| v.as_u64()) {
                         Some(0) => "success_clean".to_string(),
                         Some(_) => "success_findings".to_string(),
-                        None => "success_clean".to_string(),
+                        None => "failed".to_string(),
                     },
                 }
             };
             let coverage_known = status.starts_with("success");
             let is_skipped = status == "skipped";
+            let is_partial = status == "partial";
             let detail = record
                 .get("error")
                 .and_then(|v| v.as_str())
                 .or_else(|| record.get("reason").and_then(|v| v.as_str()))
+                .or_else(|| record.get("vuln_skip_reason").and_then(|v| v.as_str()))
                 .map(str::to_string);
             execution::ScannerRunRecord {
                 scanner: name.clone(),
@@ -79,9 +99,13 @@ fn scanner_run_records(
                     .and_then(|v| v.as_i64())
                     .map(|v| v as i32),
                 coverage_known,
-                detail,
+                detail: detail.clone(),
                 limitations: if is_skipped {
                     vec!["scanner not applicable to this repository".to_string()]
+                } else if is_partial {
+                    vec![detail.unwrap_or_else(|| "scanner produced partial coverage".to_string())]
+                } else if !coverage_known {
+                    vec![detail.unwrap_or_else(|| "scanner did not complete".to_string())]
                 } else {
                     Vec::new()
                 },

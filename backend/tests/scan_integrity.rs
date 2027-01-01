@@ -277,22 +277,26 @@ fn frontend_does_not_render_engine_unavailable_as_a_pending_or_clean_scan() {
         .join("frontend/src");
     let modal = std::fs::read_to_string(frontend.join("features/audits/AuditInspectorModal.tsx"))
         .expect("AuditInspectorModal.tsx must be readable");
+    let findings_view =
+        std::fs::read_to_string(frontend.join("features/findings/FindingsView.tsx"))
+            .expect("FindingsView.tsx must be readable");
     let inspector =
         std::fs::read_to_string(frontend.join("features/findings/FindingsInspector.tsx"))
             .expect("FindingsInspector.tsx must be readable");
 
-    // The inspector owning the execution summary must handle engine_unavailable
+    // The audit inspector and findings view must handle engine_unavailable
     // explicitly and say that no scan engine ran — not silence.
     assert!(
         modal.contains("engine_unavailable"),
         "the audit inspector must handle engine_unavailable explicitly"
     );
+    let findings_lower = findings_view.to_lowercase();
     assert!(
-        modal.contains("No scan engine ran"),
+        findings_lower.contains("no scan engine ran"),
         "it must say that no scan engine ran"
     );
     assert!(
-        modal.contains("Not a clean result"),
+        findings_lower.contains("not a clean result"),
         "engine_unavailable must not be presented as a clean result"
     );
 

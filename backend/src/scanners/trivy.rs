@@ -436,6 +436,11 @@ pub fn findings_from_trivy(report: &TrivyReport, source_dir: &Path) -> Vec<Findi
                     }
                 }
                 refs.truncate(8);
+                let canonical_refs: Vec<serde_json::Value> = refs
+                    .into_iter()
+                    .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                    .map(|url| serde_json::json!({ "type": "WEB", "url": url }))
+                    .collect();
 
                 let remediation = match v.fixed_version.as_deref().filter(|f| !f.trim().is_empty())
                 {
@@ -459,7 +464,7 @@ pub fn findings_from_trivy(report: &TrivyReport, source_dir: &Path) -> Vec<Findi
                     "manifest": safe_target,
                     "cvss_score": cvss_score,
                     "fingerprint": fp,
-                    "references": refs,
+                    "references": canonical_refs,
                     "category": "dependency",
                 });
 
@@ -526,6 +531,11 @@ pub fn findings_from_trivy(report: &TrivyReport, source_dir: &Path) -> Vec<Findi
                     }
                 }
                 refs.truncate(8);
+                let canonical_refs: Vec<serde_json::Value> = refs
+                    .into_iter()
+                    .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                    .map(|url| serde_json::json!({ "type": "WEB", "url": url }))
+                    .collect();
 
                 let meta = serde_json::json!({
                     "rule_id": rule_id,
@@ -534,7 +544,7 @@ pub fn findings_from_trivy(report: &TrivyReport, source_dir: &Path) -> Vec<Findi
                     "fingerprint": fp,
                     "start_line": line,
                     "end_line": m.cause.as_ref().and_then(|c| c.end_line),
-                    "references": refs,
+                    "references": canonical_refs,
                 });
 
                 let evidence = redact_text(

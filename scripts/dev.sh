@@ -267,7 +267,7 @@ cmd_setup() {
   log ""
   log "Human actions dev.sh cannot do for you:"
   log "  - GitHub OAuth locally needs a GitHub OAuth App with callback"
-  log "    http://localhost:3000/auth/callback and GITHUB_CLIENT_ID/SECRET in"
+  log "    http://localhost:8000/api/v1/auth/github/callback and GITHUB_CLIENT_ID/SECRET in"
   log "    backend/.env.local. Without it, login stays BLOCKED (no bypass added)."
   log "  - Without scanner engines, jobs finish as engine_unavailable."
   log "    That is honest plumbing signal, not a clean audit."

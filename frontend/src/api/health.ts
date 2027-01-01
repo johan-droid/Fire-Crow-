@@ -36,8 +36,10 @@ export interface HealthObservation {
 /**
  * Classify one health observation. Truthful by construction:
  * - A 200 /health proves reachability only; it never implies the database or scanners.
- * - /ready's own verdict decides online vs degraded (503/degraded means the
- *   dependency check failed, the service is not ready to audit).
+ * - /ready's own JSON verdict decides online vs degraded (503/degraded means
+ *   the dependency check failed, the service is not ready to audit).
+ * - Gateway failures and other unexpected 5xx responses do not prove that a
+ *   backend dependency is unhealthy.
  * - An uninterpretable 2xx is `unknown`, never `online`: absence of proof of
  *   failure is not proof of health, and a green badge must be earned.
  */
@@ -50,21 +52,29 @@ export function classifyHealth(obs: HealthObservation, which: 'simple' | 'ready'
   }
   if (obs.status === null) return 'unknown';
 
-  // Any 5xx (503 included): the service answered, and itself reports it is not
-  // healthy. Only a 4xx means the route/method/contract is wrong.
-  if (obs.status >= 500) return 'degraded';
+  const bodyStatus =
+    obs.body && typeof obs.body === 'object' && !Array.isArray(obs.body) && typeof obs.body.status === 'string'
+      ? obs.body.status.trim().toLowerCase()
+      : '';
+
+  // A gateway can return 502/504 while the backend is unreachable. Do not
+  // describe that as a dependency failure reported by the backend. The
+  // backend's readiness contract is specifically 503 + { status: "degraded" }.
+  if (obs.status === 502 || obs.status === 504) return 'offline';
+  if (obs.status >= 500) {
+    return which === 'ready' && obs.status === 503 && bodyStatus === 'degraded' ? 'degraded' : 'unknown';
+  }
   if (obs.status >= 400 && obs.status < 500) return 'unknown';
 
   if (!obs.body || typeof obs.body !== 'object' || Array.isArray(obs.body)) return 'unknown';
 
-  const status = typeof obs.body.status === 'string' ? obs.body.status.trim().toLowerCase() : '';
   if (which === 'ready') {
-    if (status === 'ready') return 'online';
-    if (status === 'degraded') return 'degraded';
+    if (bodyStatus === 'ready') return 'online';
+    if (bodyStatus === 'degraded') return 'degraded';
     return 'unknown';
   }
-  if (status === 'up' || status === 'healthy' || status === 'ok') return 'online';
-  if (status === 'unhealthy') return 'degraded';
+  if (bodyStatus === 'up' || bodyStatus === 'healthy' || bodyStatus === 'ok') return 'online';
+  if (bodyStatus === 'unhealthy') return 'degraded';
   return 'unknown';
 }
 

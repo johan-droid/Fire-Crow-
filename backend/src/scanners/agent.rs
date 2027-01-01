@@ -1094,7 +1094,23 @@ async fn try_run_agent_task(
                 None,
             )
             .await?;
-            let completion_state = if finding_count > 0 {
+            let reported_coverage = result
+                .execution_record
+                .get("coverage")
+                .and_then(|v| v.as_str());
+            let is_partial_coverage = reported_coverage == Some("partial");
+            let persisted_coverage = if is_partial_coverage {
+                "partial"
+            } else {
+                "known"
+            };
+            let completion_state = if is_partial_coverage {
+                if finding_count > 0 {
+                    "completed_partial_with_findings"
+                } else {
+                    "completed_partial"
+                }
+            } else if finding_count > 0 {
                 "completed_with_findings"
             } else {
                 "completed_clean"
@@ -1121,7 +1137,7 @@ async fn try_run_agent_task(
                 ScannerExecutionStatus::Completed,
                 Some(ProgressStage::Completed),
                 Some(finding_count as i32),
-                Some("known"),
+                Some(persisted_coverage),
                 None,
                 None,
                 Some(serde_json::json!({
@@ -1130,7 +1146,7 @@ async fn try_run_agent_task(
                     "detected_version": detected_version,
                     "profile": profile.as_str(),
                     "decision_code": "RUN",
-                    "indeterminate": false,
+                    "indeterminate": is_partial_coverage,
                 })),
             )
             .await?;

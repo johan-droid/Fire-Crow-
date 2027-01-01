@@ -204,9 +204,11 @@ pub fn build_app(state: Arc<AppState>, serve_frontend: bool) -> Router {
     let app = app.layer(from_fn(crate::middleware::http_logger::http_audit_logger));
 
     // 5. CatchPanicLayer: Recover from internal unwinds (including inside
-    // http_audit_logger) and map cleanly to 500. Must sit OUTSIDE
-    // http_audit_logger (in Axum, the last `.layer()` is outermost).
-    let app = app.layer(tower_http::catch_panic::CatchPanicLayer::new());
+    // http_audit_logger) with a non-panicking, sanitized JSON 500 handler.
+    // Must sit OUTSIDE http_audit_logger (in Axum, the last `.layer()` is outermost).
+    let app = app.layer(tower_http::catch_panic::CatchPanicLayer::custom(
+        crate::middleware::error_sanitizer::SafePanicHandler,
+    ));
 
     // 4. cloudflare_middleware: Extract CF-Connecting-IP only if peer matches verified Cloudflare CIDRs
     let app = app.layer(from_fn(

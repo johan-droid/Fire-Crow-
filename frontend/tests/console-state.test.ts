@@ -154,12 +154,13 @@ describe('auditFilterCounts', () => {
       job({ id: 'e', status: 'failed' }),
       job({ id: 'f', status: 'cancelled' }),
       job({ id: 'g', status: 'partial' }),
+      job({ id: 'h', status: 'engine_unavailable' }),
     ];
     assert.deepEqual(auditFilterCounts(rows), {
-      all: 7,
+      all: 8,
       completed: 2,
       running: 2,
-      needs_attention: 2,
+      needs_attention: 4,
     });
   });
 });

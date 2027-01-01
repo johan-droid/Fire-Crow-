@@ -7,6 +7,9 @@ import { join } from 'node:path';
 // (429/5xx/network) is indeterminate, never proof of sign-out. Only an
 // explicit 401 may clear the user.
 const hook = readFileSync(join(process.cwd(), 'src', 'hooks', 'useSession.ts'), 'utf8');
+const app = readFileSync(join(process.cwd(), 'src', 'App.tsx'), 'utf8');
+const loginContainer = readFileSync(join(process.cwd(), 'src', 'features', 'auth', 'LoginContainer.tsx'), 'utf8');
+const loginPage = readFileSync(join(process.cwd(), 'src', 'LoginPage.tsx'), 'utf8');
 const toast = readFileSync(join(process.cwd(), 'src', 'api', 'toast.ts'), 'utf8');
 
 describe('session verification sign-out contract', () => {
@@ -28,6 +31,13 @@ describe('session verification sign-out contract', () => {
       !window.includes('setUser(null)'),
       'indeterminate session read must not clear the signed-in user',
     );
+  });
+  it('shows an indeterminate session check and offers a real retry action', () => {
+    assert.ok(app.includes('sessionCheckFailed={Boolean(sessionError)}'), 'App must pass an indeterminate check to sign-in');
+    assert.ok(app.includes('onRetrySession={() => void refreshSession()}'), 'retry must rerun session verification');
+    assert.ok(loginContainer.includes('sessionCheckFailed={sessionCheckFailed}'), 'login container must forward the check state');
+    assert.ok(loginPage.includes('Unable to verify the current session.'), 'sign-in must distinguish API failure from signed-out');
+    assert.ok(loginPage.includes('Retry session check'), 'retry action must be visible and named');
   });
   it('runs session bootstrap once without re-firing on unstable callbacks', () => {
     assert.ok(

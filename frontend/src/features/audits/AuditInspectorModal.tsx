@@ -92,6 +92,9 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
   });
   const reportState = useAuditReport(job?.id ?? null, selectedExecId, onNotify, reportReloadKey);
   const currentJobId = job?.id ?? null;
+  const initialJobStatus = job?.status ?? null;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
   const hasTerminalStreamUpdate = Boolean(
     stream.job &&
       stream.job.id === currentJobId &&
@@ -119,7 +122,7 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
   }, [currentJobId, hasTerminalStreamUpdate]);
 
   useEffect(() => {
-    if (!job) {
+    if (!currentJobId) {
       setDetail(null);
       setExecutions([]);
       setPhases([]);
@@ -136,16 +139,24 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
     setLoading(true);
     setModalError(null);
     setDetailWarnings([]);
+    // Clear previous job's derived state synchronously so useAuditReport never
+    // sends cross-job (jobB, execFromJobA) requests while the new job loads.
+    setDetail(null);
+    setExecutions([]);
+    setPhases([]);
+    setSelectedExecId(null);
     setInitialProgress(null);
     setInitialScanners([]);
-    setTab(job.status === 'queued' || job.status === 'running' ? 'scanners' : 'findings');
+    setTab(
+      initialJobStatus === 'queued' || initialJobStatus === 'running' ? 'scanners' : 'findings',
+    );
     setGraphFocus(null);
 
     Promise.allSettled([
-      api.jobDetail(job.id, controller.signal),
-      api.jobExecutions(job.id, controller.signal),
-      api.jobPhases(job.id, controller.signal),
-      api.jobProgress(job.id, controller.signal),
+      api.jobDetail(currentJobId, controller.signal),
+      api.jobExecutions(currentJobId, controller.signal),
+      api.jobPhases(currentJobId, controller.signal),
+      api.jobProgress(currentJobId, controller.signal),
     ])
       .then(([detailResult, executionsResult, phasesResult, progressResult]) => {
         if (cancelled) return;
@@ -174,7 +185,7 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : 'Unable to load audit details.';
           setModalError(msg);
-          onNotify('error', msg);
+          onNotifyRef.current('error', msg);
         }
       })
       .finally(() => {
@@ -185,7 +196,9 @@ export function AuditInspectorModal({ job, onClose, onMutated, onNotify }: Audit
       cancelled = true;
       controller.abort();
     };
-  }, [job, onNotify]);
+    // Depend only on job ID so parent object-reference refreshes do not reset tab/focus.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentJobId]);
 
   const effectiveJob = stream.job ?? detail?.job ?? job;
   const effectivePhases = stream.phases.length > 0 ? stream.phases : phases;

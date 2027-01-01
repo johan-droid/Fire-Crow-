@@ -74,7 +74,7 @@ fn raw_entry(rule: &str, file: &str, line: i64, secret: &str, match_text: &str) 
 
 #[test]
 fn clean_repository_is_success_with_zero_findings_and_known_coverage() {
-    for body in ["[]", "null", ""] {
+    for body in ["[]", "null"] {
         let result = classify(&scanner(), &input(), run(true, body, ""));
         assert_eq!(
             result.outcome,
@@ -84,6 +84,11 @@ fn clean_repository_is_success_with_zero_findings_and_known_coverage() {
         assert!(result.usable() && result.analyzed());
         assert_eq!(result.execution_record["finding_count"], 0);
     }
+
+    // Empty stdout on exit 0 means no report file was produced: fail closed.
+    let missing = classify(&scanner(), &input(), run(true, "", ""));
+    assert!(matches!(missing.outcome, ScannerOutcome::Failed { .. }));
+    assert_eq!(missing.execution_record["detail"], "missing_report");
 }
 
 #[test]
@@ -196,7 +201,13 @@ fn every_secret_shape_redacts_to_no_raw_credential() {
             !evidence.contains(secret),
             "raw secret leaked for {secret:?}"
         );
-        assert!(evidence.contains("[REDACTED]"), "evidence: {evidence}");
+        assert!(
+            evidence.contains("[REDACTED]") || evidence.contains("[URL_CREDS_REDACTED]"),
+            "evidence: {evidence}"
+        );
+        if secret == DB_PASSWORD {
+            assert!(!evidence.contains("admin"), "username leaked: {evidence}");
+        }
     }
 }
 

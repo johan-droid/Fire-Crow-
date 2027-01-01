@@ -73,7 +73,9 @@ fn binary_spec(scanner_name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Hard limits for `scanner_version()` probes.
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Cold Python startup for `semgrep --version` takes ~4.5s under a cleared env,
+/// so 3s killed valid local installations with SIGKILL.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSION_PROBE_MAX_BYTES: usize = 4096;
 
 /// Probe the real installed version string of a native scanner binary.

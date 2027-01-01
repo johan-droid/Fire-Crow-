@@ -688,10 +688,22 @@ impl Settings {
                     .into(),
             ));
         }
-        if app_key_set && !is_rsa_private_key_pem(&settings.github_app_private_key) {
-            return Err(ConfigError::Message(
-                "GITHUB_APP_PRIVATE_KEY is not an RSA private key PEM.".into(),
-            ));
+        if app_key_set {
+            let Some(normalized) = normalize_pem(&settings.github_app_private_key) else {
+                return Err(ConfigError::Message(
+                    "GITHUB_APP_PRIVATE_KEY is not an RSA private key PEM.".into(),
+                ));
+            };
+            if !(normalized.contains("BEGIN RSA PRIVATE KEY")
+                || normalized.contains("BEGIN PRIVATE KEY"))
+            {
+                return Err(ConfigError::Message(
+                    "GITHUB_APP_PRIVATE_KEY is not an RSA private key PEM.".into(),
+                ));
+            }
+            // Persist normalized newlines so AppIdentity::from_settings and mint_jwt
+            // receive a valid PEM when operators supply single-line `\n`-escaped env vars.
+            settings.github_app_private_key = normalized;
         }
 
         // FC-OPS-EMAIL-001: a Resend key with no sender address anywhere fails
@@ -1300,5 +1312,38 @@ mod free_tier_security_config_tests {
     fn workspace_dir_resolves_to_a_path() {
         let dir = workspace_dir();
         assert!(!dir.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn normalize_pem_converts_literal_newlines_and_validate_persists_it() {
+        let escaped = "-----BEGIN PRIVATE KEY-----\\nMIIBVAIBADAN\\n-----END PRIVATE KEY-----";
+        let normalized = normalize_pem(escaped).expect("escaped PEM must normalize");
+        assert!(normalized.contains('\n'), "expected real newlines");
+        assert!(!normalized.contains("\\n"), "expected escapes removed");
+        assert!(normalized.contains("BEGIN PRIVATE KEY"));
+
+        let mut settings = Config::builder()
+            .set_default("secret_key", "a".repeat(64))
+            .unwrap()
+            .set_default("encryption_key", "b".repeat(64))
+            .unwrap()
+            .set_default(
+                "database_url",
+                "postgres://firecrow:pw@127.0.0.1:5432/firecrow",
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap();
+        settings.debug = true;
+        settings.github_app_id = 12345;
+        settings.github_app_private_key = escaped.to_string();
+        Settings::validate(&mut settings).expect("validate should accept escaped PEM");
+        assert!(
+            settings.github_app_private_key.contains('\n')
+                && !settings.github_app_private_key.contains("\\n"),
+            "validate must persist the normalized PEM onto settings"
+        );
     }
 }

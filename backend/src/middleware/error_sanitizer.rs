@@ -71,10 +71,89 @@ pub async fn error_sanitizer(
     }
 }
 
+/// Panic handler for `tower_http::catch_panic::CatchPanicLayer`.
+///
+/// Unlike `DefaultResponseForPanic`, this handler:
+/// - Never lets a failing or panicking tracing subscriber trigger a second
+///   panic outside `catch_unwind` (which previously caused hyper to drop the
+///   TCP connection with zero bytes).
+/// - Never logs the raw panic payload (which may contain internal paths, DB
+///   URLs, or user data).
+/// - Returns the same sanitized JSON 500 response as [`error_sanitizer`] so
+///   panics caught outside `error_sanitizer` cannot leak details.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SafePanicHandler;
+
+impl tower_http::catch_panic::ResponseForPanic for SafePanicHandler {
+    type ResponseBody = Body;
+
+    fn response_for_panic(
+        &mut self,
+        err: Box<dyn std::any::Any + Send + 'static>,
+    ) -> Response<Self::ResponseBody> {
+        let panic_kind = if err.is::<String>() {
+            "string"
+        } else if err.is::<&str>() {
+            "str"
+        } else {
+            "unknown"
+        };
+
+        // Best-effort structured log only: a broken or panicking subscriber
+        // must never abort panic recovery.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::error!(
+                target: "http_panic",
+                panic_kind,
+                "HTTP service panicked; returning sanitized 500 response"
+            );
+        }));
+
+        build_sanitized_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &axum::http::HeaderMap::new(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::build_sanitized_response;
-    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+    use super::{build_sanitized_response, SafePanicHandler};
+    use axum::{
+        body::to_bytes,
+        http::{header, HeaderMap, HeaderValue, StatusCode},
+        middleware::from_fn,
+        routing::get,
+        Router,
+    };
+    use tower_http::catch_panic::CatchPanicLayer;
+    use tracing::span;
+
+    /// A subscriber whose event hook always panics, simulating an unavailable
+    /// or misbehaving logger during panic recovery.
+    struct AlwaysPanicSubscriber;
+
+    impl tracing::Subscriber for AlwaysPanicSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {
+            panic!("logger unavailable");
+        }
+
+        fn enter(&self, _span: &span::Id) {}
+
+        fn exit(&self, _span: &span::Id) {}
+    }
 
     #[test]
     fn sanitized_response_preserves_json_content_type_and_drops_stale_framing_headers() {
@@ -101,5 +180,121 @@ mod tests {
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
         assert!(resp.headers().get(header::TRANSFER_ENCODING).is_none());
         assert_eq!(resp.headers().get("x-request-id").unwrap(), "req-123");
+    }
+
+    #[tokio::test]
+    async fn panic_in_handler_returns_sanitized_json_500_and_subsequent_requests_succeed() {
+        let app = Router::new()
+            .route(
+                "/boom",
+                get(|| async {
+                    panic!("super_secret_token=leak_me");
+                    #[allow(unreachable_code)]
+                    "never"
+                }),
+            )
+            .route("/ok", get(|| async { "ok" }))
+            .layer(from_fn(crate::middleware::http_logger::http_audit_logger))
+            .layer(CatchPanicLayer::custom(SafePanicHandler))
+            .layer(from_fn(
+                crate::middleware::security_headers::security_headers_middleware,
+            ))
+            .layer(from_fn(
+                crate::middleware::request_id::request_id_middleware,
+            ));
+
+        let server = axum_test::TestServer::new(app).unwrap();
+
+        let boom = server.get("/boom").await;
+        boom.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            boom.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert!(boom.headers().get("x-request-id").is_some());
+        assert_eq!(
+            boom.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        let body = boom.text();
+        assert_eq!(body, r#"{"detail":"Internal server error"}"#);
+        assert!(!body.contains("super_secret_token"));
+        assert!(!body.contains("leak_me"));
+
+        let ok = server.get("/ok").await;
+        ok.assert_status(StatusCode::OK);
+        assert_eq!(ok.text(), "ok");
+    }
+
+    #[test]
+    fn safe_panic_handler_recovers_when_logger_itself_panics() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(AlwaysPanicSubscriber, || {
+            let resp = tower_http::catch_panic::ResponseForPanic::response_for_panic(
+                &mut SafePanicHandler,
+                Box::new("secret=do_not_expose".to_string()),
+            );
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "application/json"
+            );
+            let bytes = rt
+                .block_on(to_bytes(resp.into_body(), 1024))
+                .expect("read sanitized body");
+            assert_eq!(
+                std::str::from_utf8(&bytes).unwrap(),
+                r#"{"detail":"Internal server error"}"#
+            );
+        });
+    }
+
+    #[test]
+    fn router_recovers_from_logger_panic_and_serves_next_request() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(AlwaysPanicSubscriber, || {
+            let app = Router::new()
+                .route(
+                    "/boom",
+                    get(|| async {
+                        panic!("internal db url leak");
+                        #[allow(unreachable_code)]
+                        "never"
+                    }),
+                )
+                .route("/ok", get(|| async { "still-alive" }))
+                .layer(from_fn(crate::middleware::http_logger::http_audit_logger))
+                .layer(CatchPanicLayer::custom(SafePanicHandler));
+
+            let server = axum_test::TestServer::new(app).unwrap();
+
+            rt.block_on(async {
+                let res1 = server.get("/boom").await;
+                res1.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    res1.headers().get(header::CONTENT_TYPE).unwrap(),
+                    "application/json"
+                );
+                assert_eq!(res1.text(), r#"{"detail":"Internal server error"}"#);
+
+                // Second request where the handler itself is healthy, even though
+                // `http_audit_logger` triggers the panicking subscriber.
+                let res2 = server.get("/ok").await;
+                res2.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    res2.headers().get(header::CONTENT_TYPE).unwrap(),
+                    "application/json"
+                );
+                assert_eq!(res2.text(), r#"{"detail":"Internal server error"}"#);
+            });
+        });
     }
 }

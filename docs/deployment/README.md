@@ -54,6 +54,6 @@ Before executing a production deployment, ensure you have:
 - [ ] Vercel account with project linked to repository
 - [ ] Render account with permission to spawn Docker-based web services
 - [ ] Managed PostgreSQL 16 database with SSL enabled
-- [ ] GitHub OAuth App registered with callback `https://api.firecrow.dev/api/auth/github/callback`
+- [ ] GitHub OAuth App registered with callback `https://api.firecrow.dev/api/v1/auth/github/callback`
 - [ ] Google Gemini API key with Gemini 1.5 Flash access
 - [ ] Verified scanner container images pulled and cached on the backend host

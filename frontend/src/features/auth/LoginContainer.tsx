@@ -7,6 +7,8 @@ interface LoginContainerProps {
   onMfaChallenge: (token: string | null) => void;
   onNavigateLanding: () => void;
   onSignedIn: (profile?: { user_id?: string; username?: string; email?: string | null }) => Promise<void>;
+  sessionCheckFailed: boolean;
+  onRetrySession: () => void;
 }
 
 export function LoginContainer({
@@ -14,6 +16,8 @@ export function LoginContainer({
   onMfaChallenge,
   onNavigateLanding,
   onSignedIn,
+  sessionCheckFailed,
+  onRetrySession,
 }: LoginContainerProps) {
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -50,6 +54,8 @@ export function LoginContainer({
       }}
       error={error}
       isSubmitting={isSubmitting}
+      sessionCheckFailed={sessionCheckFailed}
+      onRetrySession={onRetrySession}
     />
   );
 }

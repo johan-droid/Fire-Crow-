@@ -128,6 +128,26 @@ pub fn canonical_audit(
     })
 }
 
+/// True when a `Skipped` outcome actually reflects missing execution capacity
+/// or unavailable tooling rather than a genuinely inapplicable repository.
+fn is_incomplete_skip(result: &ScannerResult) -> bool {
+    let coverage = result
+        .execution_record
+        .get("coverage")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let decision_code = result
+        .execution_record
+        .get("decision_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    coverage == "unknown"
+        || matches!(
+            decision_code,
+            "SKIP_RESOURCE_LIMIT" | "SKIP_TIMEOUT_BUDGET" | "DEFER" | "SKIP_DEPENDENCY_UNAVAILABLE"
+        )
+}
+
 /// Map one scanner execution onto the unified canonical status.
 fn canonical_status(result: &ScannerResult) -> CanonicalScannerStatus {
     match &result.outcome {
@@ -160,14 +180,19 @@ fn canonical_status(result: &ScannerResult) -> CanonicalScannerStatus {
             limit_secs: *limit_secs,
         },
         ScannerOutcome::Cancelled => CanonicalScannerStatus::Cancelled,
-        ScannerOutcome::Skipped => CanonicalScannerStatus::Skipped {
-            reason: result
+        ScannerOutcome::Skipped => {
+            let reason = result
                 .execution_record
                 .get("reason")
                 .and_then(|value| value.as_str())
                 .unwrap_or("scanner is not applicable to this repository")
-                .to_string(),
-        },
+                .to_string();
+            if is_incomplete_skip(result) {
+                CanonicalScannerStatus::Failed { reason }
+            } else {
+                CanonicalScannerStatus::Skipped { reason }
+            }
+        }
     }
 }
 
@@ -185,6 +210,12 @@ fn canonical_scanner_runs(results: &[&ScannerResult]) -> Vec<CanonicalScannerRun
                     .unwrap_or("")
                     .to_string()
             };
+            let is_partial = result
+                .execution_record
+                .get("coverage")
+                .and_then(|v| v.as_str())
+                == Some("partial");
+            let coverage_known = status.coverage_known() && !is_partial;
             let mut limitations = Vec::new();
             if !status.coverage_known() {
                 limitations.push(format!(
@@ -192,6 +223,23 @@ fn canonical_scanner_runs(results: &[&ScannerResult]) -> Vec<CanonicalScannerRun
                     result.scanner,
                     status.as_str()
                 ));
+            } else if is_partial {
+                let extra = result
+                    .execution_record
+                    .get("vuln_skip_reason")
+                    .or_else(|| result.execution_record.get("reason"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                match extra {
+                    Some(msg) => limitations.push(format!(
+                        "scanner {} produced partial coverage ({msg})",
+                        result.scanner
+                    )),
+                    None => limitations.push(format!(
+                        "scanner {} produced partial coverage",
+                        result.scanner
+                    )),
+                }
             }
             if result.scanner == "semgrep" {
                 if let Some(rejected) = result
@@ -214,7 +262,7 @@ fn canonical_scanner_runs(results: &[&ScannerResult]) -> Vec<CanonicalScannerRun
                 image: text("image"),
                 status: status.clone(),
                 finding_count: status.finding_count(),
-                coverage_known: status.coverage_known(),
+                coverage_known,
                 detail: match &status {
                     CanonicalScannerStatus::Failed { reason }
                     | CanonicalScannerStatus::NoFilesAnalyzed { reason }
@@ -880,6 +928,8 @@ pub fn ensure_expected_scanner_results(
             "semgrep" => crate::agents::scanner::Scanner::semgrep(),
             "osv" => crate::agents::scanner::Scanner::osv(),
             "cicd" => crate::scanners::cicd::cicd_scanner(),
+            "native" => crate::scanners::native_engine::native_scanner(),
+            "trivy" => crate::scanners::trivy::trivy_scanner(),
             other => crate::agents::scanner::Scanner {
                 name: Box::leak(other.to_string().into_boxed_str()),
                 version: "unknown",
@@ -1112,5 +1162,84 @@ mod expected_scanner_tests {
             crate::services::evidence_normalizer::score_findings_weighted(coverage.complete, &[]),
             None
         );
+    }
+
+    #[test]
+    fn resource_limit_skip_degrades_coverage_instead_of_completing() {
+        let input = ScanInput::from_dir(std::path::Path::new("."));
+        let gitleaks = success_result(
+            &Scanner::gitleaks(),
+            &input,
+            Vec::new(),
+            serde_json::json!({ "coverage": "known", "finding_count": 0 }),
+        );
+        let mut semgrep = crate::scanners::skipped_result(
+            &Scanner::semgrep(),
+            &input,
+            "insufficient memory budget",
+        );
+        semgrep.execution_record["coverage"] = serde_json::json!("unknown");
+        semgrep.execution_record["decision_code"] = serde_json::json!("SKIP_RESOURCE_LIMIT");
+        let runs = canonical_scanner_runs(&[&gitleaks, &semgrep]);
+        let cov = canonical_coverage(&runs);
+        assert_eq!(cov.status, CoverageStatus::Partial);
+        assert!(!cov.complete);
+        let semgrep_run = runs.iter().find(|r| r.scanner == "semgrep").unwrap();
+        assert!(matches!(
+            semgrep_run.status,
+            CanonicalScannerStatus::Failed { .. }
+        ));
+        assert!(!semgrep_run.coverage_known);
+    }
+
+    #[test]
+    fn partial_coverage_success_never_counts_as_complete() {
+        let input = ScanInput::from_dir(std::path::Path::new("."));
+        let gitleaks = success_result(
+            &Scanner::gitleaks(),
+            &input,
+            Vec::new(),
+            serde_json::json!({ "coverage": "known", "finding_count": 0 }),
+        );
+        let trivy = success_result(
+            &crate::scanners::trivy::trivy_scanner(),
+            &input,
+            Vec::new(),
+            serde_json::json!({
+                "coverage": "partial",
+                "finding_count": 0,
+                "vuln_scan_skipped": true,
+                "vuln_skip_reason": "vulnerability DB unavailable"
+            }),
+        );
+        let runs = canonical_scanner_runs(&[&gitleaks, &trivy]);
+        let cov = canonical_coverage(&runs);
+        assert_eq!(cov.status, CoverageStatus::Partial);
+        assert!(!cov.complete);
+        let trivy_run = runs.iter().find(|r| r.scanner == "trivy").unwrap();
+        assert!(!trivy_run.coverage_known);
+        assert!(trivy_run
+            .limitations
+            .iter()
+            .any(|l| l.contains("vulnerability DB unavailable")));
+    }
+
+    #[test]
+    fn not_applicable_skip_remains_excluded_from_denominator() {
+        let input = ScanInput::from_dir(std::path::Path::new("."));
+        let gitleaks = success_result(
+            &Scanner::gitleaks(),
+            &input,
+            Vec::new(),
+            serde_json::json!({ "coverage": "known", "finding_count": 0 }),
+        );
+        let mut osv =
+            crate::scanners::skipped_result(&Scanner::osv(), &input, "no lockfiles found");
+        osv.execution_record["coverage"] = serde_json::json!("not_applicable");
+        osv.execution_record["decision_code"] = serde_json::json!("SKIP_UNSUPPORTED_ECOSYSTEM");
+        let runs = canonical_scanner_runs(&[&gitleaks, &osv]);
+        let cov = canonical_coverage(&runs);
+        assert_eq!(cov.status, CoverageStatus::Complete);
+        assert!(cov.complete);
     }
 }

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useId, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { filterFindings, isSafeExternalUrl, type ExplorerFinding } from '../../api/explorer';
 import { severityClass } from '../../dash';
@@ -44,6 +44,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
   const [minCvss, setMinCvss] = useState(0);
   const [page, setPage] = useState(1);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const instanceId = useId();
 
   const baseRows = useMemo(() => {
     if (!focusKey && !focusLabel) return rows;
@@ -128,6 +129,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
         <Dropdown
           trigger={<span>{confidence === 'all' ? 'All confidence' : confidence}</span>}
           label="Filter by confidence"
+          triggerLabel="Filter by confidence"
           triggerClassName="form-input"
         >
           {CONFIDENCES.map((c) => (
@@ -148,7 +150,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
 
       {rows.length > 0 && hasCvssData && (
         <RangeFilter
-          id="findings-min-cvss"
+          id={`${instanceId}-findings-min-cvss`}
           label="Minimum CVSS"
           value={minCvss}
           valueText={cvssValueText(minCvss)}
@@ -183,7 +185,7 @@ export function FindingsInspector({ rows, sourceLabel, focusKey = null, focusLab
               {pageSlice.rows.map((f) => {
                 const isExpanded = expandedKey === f.key;
                 const isCritical = f.severity.toLowerCase() === 'critical';
-                const detailId = `finding-detail-${f.key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+                const detailId = `${instanceId}-finding-detail-${f.key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
                 const toggle = () => setExpandedKey((cur) => (cur === f.key ? null : f.key));
                 const locationText = f.file
                   ? `${f.file}${f.line !== null ? `:${f.line}` : ''}`

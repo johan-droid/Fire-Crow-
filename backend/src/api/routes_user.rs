@@ -17,6 +17,7 @@ pub async fn export_user_data(
     State(state): State<Arc<crate::AppState>>,
     user: crate::middleware::auth::AuthenticatedUser,
 ) -> Result<Json<serde_json::Value>> {
+    crate::middleware::auth::require_mfa_assurance(state.pool(), &user).await?;
     let activities =
         crate::services::user_activity::list_user_activities(state.pool(), &user.user_id, 1000)
             .await?;
@@ -34,6 +35,8 @@ pub async fn delete_user(
     Json<serde_json::Value>,
 )> {
     use axum_extra::extract::cookie::Cookie;
+
+    crate::middleware::auth::require_mfa_assurance(state.pool(), &user).await?;
 
     let family_ttl = crate::services::auth::REFRESH_TOKEN_TTL_SECONDS + 3600;
     let access_ttl = state.settings().jwt_access_token_expire_minutes * 60;

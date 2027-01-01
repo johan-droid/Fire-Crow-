@@ -141,7 +141,7 @@ export default function AccountDeletionCancel({
                 cursor: 'pointer',
               }}
             >
-              Keep my account
+              Leave deletion pending
             </button>
           </div>
         </section>

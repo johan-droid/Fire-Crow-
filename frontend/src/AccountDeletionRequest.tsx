@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertCircle, ShieldAlert, Trash2 } from 'lucide-react';
 import { BrandMark } from './BrandMark';
@@ -46,11 +46,24 @@ export default function AccountDeletionRequest({
   }, []);
 
   const handleCancel = useCallback(() => {
-    if (cancelUrl) navigate(cancelUrl);
+    if (!cancelUrl) return;
+    try {
+      const parsed = new URL(cancelUrl, window.location.origin);
+      if (parsed.origin === window.location.origin) {
+        navigate(`${parsed.pathname}${parsed.search}${parsed.hash}`);
+      } else {
+        window.location.assign(parsed.toString());
+      }
+    } catch {
+      navigate(cancelUrl);
+    }
   }, [cancelUrl, navigate]);
 
+  useEffect(() => {
+    if (!user) onNavigateLogin();
+  }, [user, onNavigateLogin]);
+
   if (!user) {
-    onNavigateLogin();
     return null;
   }
 
@@ -180,7 +193,8 @@ export default function AccountDeletionRequest({
             Cancel deletion
           </button>
           <p style={{ color: '#6b7280', fontSize: 14, marginTop: 12 }}>
-            A confirmation email was sent to {user.email || 'the address on file'}.{' '}
+            If email delivery is configured on this server, a confirmation email will be sent to{' '}
+            {user.email || 'the address on file'}.{' '}
             <em style={{ color: '#4a4540' }}>
               Email acceptance is not proof of inbox delivery.
             </em>

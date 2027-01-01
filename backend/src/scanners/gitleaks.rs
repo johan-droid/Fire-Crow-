@@ -9,9 +9,11 @@ pub(crate) fn classify_gitleaks(
     input: &ScanInput,
     out: &SandboxOutput,
 ) -> ScannerResult {
-    // No bytes on a non-zero exit means the scanner died before the
-    // `cat` could stream the artifact: a missing report, never clean.
-    if (out.stdout.trim().is_empty() || out.stdout.trim() == "null") && !out.success {
+    // Empty stdout means the report artifact was never produced — fail closed
+    // even on exit 0. Only an explicit `null` on exit 0 is accepted as clean
+    // (some gitleaks versions emit `null` when zero secrets are found).
+    let trimmed = out.stdout.trim();
+    if trimmed.is_empty() || (trimmed == "null" && !out.success) {
         return failed_result(
             scanner,
             input,
@@ -242,5 +244,43 @@ impl ScannerAdapter for GitleaksAdapter {
 
     fn scanner_spec(&self) -> Scanner {
         Scanner::gitleaks()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_stdout_on_exit_zero_fails_closed_as_missing_report() {
+        let scanner = Scanner::gitleaks();
+        let input = ScanInput::from_dir(std::path::Path::new("."));
+        let out = SandboxOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let res = classify_gitleaks(&scanner, &input, &out);
+        assert!(matches!(res.outcome, ScannerOutcome::Failed { .. }));
+        assert_eq!(
+            res.execution_record.get("detail").and_then(|v| v.as_str()),
+            Some("missing_report")
+        );
+    }
+
+    #[test]
+    fn null_stdout_on_exit_zero_is_accepted_as_clean() {
+        let scanner = Scanner::gitleaks();
+        let input = ScanInput::from_dir(std::path::Path::new("."));
+        let out = SandboxOutput {
+            success: true,
+            stdout: "null".to_string(),
+            stderr: String::new(),
+        };
+        let res = classify_gitleaks(&scanner, &input, &out);
+        assert!(matches!(
+            res.outcome,
+            ScannerOutcome::Success { finding_count: 0 }
+        ));
     }
 }

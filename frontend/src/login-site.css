@@ -166,6 +166,8 @@ html:has(.lg), body:has(.lg) { background: var(--lg-bg); overflow-x: hidden; }
   line-height: 1.5;
 }
 .lg-error svg { flex: none; margin-top: 3px; }
+.lg-session-check-content { display: grid; min-width: 0; gap: 6px; }
+.lg-session-check-content .lg-link { justify-self: start; }
 
 /* ─── Conditional MFA challenge (post-OAuth, when enrolled) ──────── */
 .lg-form { display: grid; gap: 14px; margin-top: 24px; }

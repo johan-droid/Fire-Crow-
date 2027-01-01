@@ -87,6 +87,9 @@ fn cidr_contains_v4(ip: Ipv4Addr, network: Ipv4Addr, bits: u8) -> bool {
 }
 
 fn cidr_contains_v6(ip: Ipv6Addr, network: Ipv6Addr, bits: u8) -> bool {
+    if bits == 0 {
+        return true;
+    }
     let net = network;
     let ip_u = u128::from(ip);
     let net_u = u128::from(net);
@@ -402,4 +405,17 @@ pub async fn cloudflare_middleware(mut req: Request, next: Next) -> Result<Respo
     }
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod cidr_tests {
+    use super::ip_in_cidr;
+    use std::net::IpAddr;
+
+    #[test]
+    fn ipv6_prefix_zero_matches_without_shift_overflow() {
+        let any_v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let net_v6: IpAddr = "::".parse().unwrap();
+        assert!(ip_in_cidr(any_v6, net_v6, 0));
+    }
 }

@@ -95,7 +95,7 @@ const matchesStatus = (job: JobResponse, status: AuditStatusFilter): boolean => 
     case 'running':
       return job.status === 'running' || job.status === 'queued';
     case 'needs_attention':
-      return job.status === 'failed' || job.status === 'cancelled';
+      return isIncomplete(job.status);
     default:
       return true;
   }

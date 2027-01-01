@@ -60,7 +60,7 @@ export default function App() {
   }, [navigate]);
   const handleSignedInRedirect = useCallback(() => navigate('/console', { replace: true }), [navigate]);
 
-  const { user, setUser, sessionChecked, exchanging, logout, refreshSession } = useSession(handleMfa, handleSignedInRedirect, notify);
+  const { user, setUser, sessionChecked, sessionError, exchanging, logout, refreshSession } = useSession(handleMfa, handleSignedInRedirect, notify);
   const [jobs, setJobs] = useState<JobResponse[]>([]);
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -233,7 +233,14 @@ export default function App() {
     }
     return (
       <>
-        <LoginContainer mfaToken={mfaToken} onMfaChallenge={setMfaToken} onNavigateLanding={() => navigate('/')} onSignedIn={onSignedIn} />
+        <LoginContainer
+          mfaToken={mfaToken}
+          onMfaChallenge={setMfaToken}
+          onNavigateLanding={() => navigate('/')}
+          onSignedIn={onSignedIn}
+          sessionCheckFailed={Boolean(sessionError)}
+          onRetrySession={() => void refreshSession()}
+        />
         <ToastStack toasts={toasts} onDismiss={dismiss} />
       </>
     );
@@ -250,7 +257,7 @@ export default function App() {
     return <PageLoader variant="fullscreen" label="Checking session…" />;
   }
   if (!user) {
-    return <Navigate to="/login" replace state={{ returnTo: location.pathname }} />;
+    return <Navigate to="/login" replace state={{ returnTo: location.pathname + location.search }} />;
   }
 
   const openWindow = (w: ConsoleWindow) => navigate(w === 'overview' ? '/console' : `/console/${w}`);

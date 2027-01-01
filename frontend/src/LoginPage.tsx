@@ -40,6 +40,8 @@ export interface LoginPageProps {
   mfaToken?: string | null;
   onMfaVerify?: (code: string) => Promise<void>;
   onMfaCancel?: () => void;
+  sessionCheckFailed?: boolean;
+  onRetrySession?: () => void;
   error: string;
   isSubmitting?: boolean;
 }
@@ -51,6 +53,8 @@ export default function LoginPage({
   mfaToken,
   onMfaVerify,
   onMfaCancel,
+  sessionCheckFailed = false,
+  onRetrySession,
   error,
   isSubmitting: parentSubmitting = false,
 }: LoginPageProps) {
@@ -115,6 +119,20 @@ export default function LoginPage({
               <div className="lg-error" role="alert">
                 <AlertCircle size={16} aria-hidden="true" />
                 <span>{error}</span>
+              </div>
+            )}
+
+            {sessionCheckFailed && !mfaToken && (
+              <div className="lg-error" role="alert">
+                <AlertCircle size={16} aria-hidden="true" />
+                <div className="lg-session-check-content">
+                  <span>Unable to verify the current session. Check backend status, then retry before starting a new sign-in.</span>
+                  {onRetrySession && (
+                    <button type="button" className="lg-link" onClick={onRetrySession}>
+                      Retry session check
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

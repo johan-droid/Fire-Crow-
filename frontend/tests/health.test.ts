@@ -46,8 +46,11 @@ describe('classifyHealth — truthful online/degraded/offline/unknown', () => {
     assert.equal(classifyHealth({ status: 404, body: { detail: 'x' }, transportError: false }, 'ready'), 'unknown');
     assert.equal(classifyHealth({ status: 401, body: { detail: 'x' }, transportError: false }, 'ready'), 'unknown');
   });
-  it('any 5xx the service reports is degraded', () => {
-    assert.equal(classifyHealth({ status: 500, body: null, transportError: false }, 'ready'), 'degraded');
+  it('gateway errors are offline and unexpected 5xx responses are unknown', () => {
+    assert.equal(classifyHealth({ status: 502, body: null, transportError: false }, 'ready'), 'offline');
+    assert.equal(classifyHealth({ status: 504, body: null, transportError: false }, 'ready'), 'offline');
+    assert.equal(classifyHealth({ status: 500, body: null, transportError: false }, 'ready'), 'unknown');
+    assert.equal(classifyHealth({ status: 503, body: null, transportError: false }, 'ready'), 'unknown');
   });
   it('no state text may be inferred from /health freshness fields (unimplemented)', () => {
     // jitter: unknown keys must not synthesize online

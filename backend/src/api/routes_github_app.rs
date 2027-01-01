@@ -420,26 +420,34 @@ pub async fn verify_installation(
             .fetch_optional(state.pool())
             .await
             .map_err(AppError::Database)?;
-    if let Some((encrypted_opt, github_id_raw)) = user_token_row {
-        if let Some(user_token) = encrypted_opt
-            .and_then(|enc| state.crypto().decrypt_secret(&enc).ok())
-            .filter(|t| !t.trim().is_empty())
-        {
-            let user_github_id = github_id_raw
-                .as_deref()
-                .and_then(|raw| raw.trim().parse::<i64>().ok())
-                .filter(|id| *id > 0);
-            verify_installation_access_for_user(
-                state.pool(),
-                &api_base,
-                &user.user_id,
-                user_github_id,
-                &user_token,
-                &info,
+    let (encrypted_opt, github_id_raw) = user_token_row.ok_or_else(|| {
+        AppError::Forbidden(
+            "Sign in with GitHub once to link your GitHub account before verifying installations."
+                .into(),
+        )
+    })?;
+    let user_token = encrypted_opt
+        .and_then(|enc| state.crypto().decrypt_secret(&enc).ok())
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::Forbidden(
+                "Sign in with GitHub once to link your GitHub account before verifying installations."
+                    .into(),
             )
-            .await?;
-        }
-    }
+        })?;
+    let user_github_id = github_id_raw
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|id| *id > 0);
+    verify_installation_access_for_user(
+        state.pool(),
+        &api_base,
+        &user.user_id,
+        user_github_id,
+        &user_token,
+        &info,
+    )
+    .await?;
     set_installation_suspended(state.pool(), installation_id, info.suspended).await?;
     if info.suspended {
         return Err(AppError::Forbidden(
