@@ -754,11 +754,6 @@ pub(crate) fn merge_into(record: &mut serde_json::Value, extra: serde_json::Valu
     }
 }
 
-// Run the secret scanner over `input` and return its result.
-//
-// The scanner's declared name, version, mode, and limits come from
-// [`Scanner::gitleaks`]; the parser is gitleaks' report format.
-
 pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -767,27 +762,9 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-// Run the dependency scanner over `input` and return its result.
-//
-// V3 enforcement point, G1 topology (FC-ZT-SEC-001 §4): the OSV container is
-// attached ONLY to the internal `scanners-internal` network (no external
-// route exists there), but it still never runs without a validated
-// filtering proxy — the sidecar is the sole path out, and the proxy env is
-// its address, not the boundary.
-// A missing or malformed `OSV_EGRESS_PROXY` yields `Failed` with zero
-// findings — unknown coverage, never "clean" — before Docker is touched.
-// The proxy itself must allowlist `api.osv.dev:443`/`osv.dev:443` and deny
-// everything else (metadata, loopback, RFC 1918, redirects to elsewhere);
-// the machine-readable rule is
-// [`crate::services::egress_policy::evaluate_egress_target`]. The Docker
-// socket proxy is *not* egress control: it filters Docker API calls, not
-// container network traffic.
-
 pub(crate) fn non_empty(value: &str) -> Option<String> {
     (!value.trim().is_empty()).then(|| value.trim().to_string())
 }
-
-// Run the static-analysis scanner over `input` and return its result.
 
 pub(crate) fn severity_rank(severity: &Severity) -> u8 {
     match severity {
@@ -798,9 +775,6 @@ pub(crate) fn severity_rank(severity: &Severity) -> u8 {
         Severity::Info | Severity::Unknown => 0,
     }
 }
-
-// First `database_specific.cwe_ids` entry when the advisory carries one
-// (preserved, never invented).
 
 /// The scanner reports the path it saw (`/scan/aws.env`); the product should record
 /// `aws.env`, not an internal container path. Traversal segments (`..`) are dropped

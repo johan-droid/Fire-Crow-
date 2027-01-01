@@ -5,7 +5,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tower_http::trace::TraceLayer;
 use tracing::{error, info};
 
 mod agents;
@@ -24,11 +23,6 @@ mod utils;
 mod workers;
 
 use config::Settings;
-use error::AppError;
-use middleware::cors::cors_layer;
-use services::auth;
-use services::csrf::CsrfStore;
-use services::storage::StorageService;
 use services::telemetry::init_registry;
 use sqlx::postgres::PgPoolOptions;
 pub use state::AppState;

@@ -31,16 +31,12 @@ pub fn components_from_audit(
             .unwrap_or("generic")
             .to_ascii_lowercase();
         let purl = make_purl(&ecosystem, name, version);
-        let scope = match meta.get("direct").and_then(|v| v.as_bool()) {
-            Some(false) => "required",
-            _ => "required",
-        };
         map.entry(purl.clone()).or_insert_with(|| SbomComponent {
             ecosystem,
             name: name.to_string(),
             version: version.to_string(),
             purl,
-            scope: scope.to_string(),
+            scope: "required".to_string(),
         });
     }
     map.into_values().collect()

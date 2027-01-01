@@ -1,4 +1,3 @@
-use crate::error::{AppError, Result};
 use chrono::Utc;
 use otpauth::TOTP;
 use rand::Rng;
@@ -68,23 +67,5 @@ impl MfaService {
     pub fn hash_recovery_code(code: &str) -> String {
         use sha2::Digest;
         format!("{:x}", sha2::Sha256::digest(code.as_bytes()))
-    }
-
-    pub async fn log_event(
-        pool: &sqlx::PgPool,
-        user_id: &str,
-        action: &str,
-        success: bool,
-        ip_hash: Option<&str>,
-    ) -> Result<()> {
-        let id = uuid::Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO mfa_audit_logs (id, user_id, action, success, ip_hash, created_at) VALUES ($1, $2, $3, $4, $5, $6)"
-        )
-        .bind(id).bind(user_id).bind(action).bind(success).bind(ip_hash).bind(Utc::now().naive_utc())
-        .execute(pool)
-        .await
-        .map_err(AppError::Database)?;
-        Ok(())
     }
 }

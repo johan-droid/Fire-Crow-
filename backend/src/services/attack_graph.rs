@@ -476,11 +476,3 @@ fn find_package_imports(root: &Path, packages: &[String]) -> BTreeMap<String, Ve
     }
     hits
 }
-
-/// JSON helper for API/report consumers.
-pub fn attack_graph_body(
-    findings: &[CanonicalAuditFinding],
-    source_dir: Option<&Path>,
-) -> serde_json::Value {
-    serde_json::to_value(build_attack_graph(findings, source_dir)).unwrap_or_default()
-}

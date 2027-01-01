@@ -5,7 +5,7 @@ use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, TokenData, Validation};
 use redis::aio::MultiplexedConnection;
 use redis::AsyncCommands;
@@ -54,13 +54,6 @@ pub enum TokenType {
 /// short enough to bound a stolen challenge. Single-use via family
 /// revocation on successful redemption.
 pub const MFA_CHALLENGE_TTL_MINUTES: i64 = 5;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OAuthState {
-    pub state: String,
-    pub redirect_uri: String,
-    pub created_at: DateTime<Utc>,
-}
 
 pub fn hash_password(password: &str) -> Result<String> {
     let salt = SaltString::generate(&mut OsRng);
@@ -672,23 +665,6 @@ pub async fn create_exchange_code(
         .bind(expires_at)
         .execute(pool).await.map_err(AppError::Database)?;
     Ok(())
-}
-
-pub fn verify_oauth_state(state: &str, stored: &str) -> bool {
-    use subtle::ConstantTimeEq;
-    state.as_bytes().ct_eq(stored.as_bytes()).unwrap_u8() == 1
-}
-
-pub fn encrypt_provider_token(crypto: &Arc<CryptoManager>, token: &str) -> Result<String> {
-    crypto
-        .encrypt_secret(token)
-        .map_err(|e| AppError::Internal(e.to_string()))
-}
-
-pub fn decrypt_provider_token(crypto: &Arc<CryptoManager>, token: &str) -> Result<String> {
-    crypto
-        .decrypt_secret(token)
-        .map_err(|e| AppError::Internal(e.to_string()))
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@
 use crate::models::Severity;
 use crate::schemas::audit_state::Finding;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Version tag for every canonical audit document. Consumers must reject
 /// documents whose version they do not understand.
@@ -423,23 +423,4 @@ pub fn validate_snapshot_commit(commit: Option<&str>) -> Result<Option<String>, 
             }
         }
     }
-}
-
-/// Stable severity name for summary keys.
-pub fn severity_name(severity: &Severity) -> &'static str {
-    severity.as_str()
-}
-
-/// Collect distinct scanner names in sorted order.
-pub fn sorted_scanners<'a, I>(scanners: I) -> Vec<String>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    for scanner in scanners {
-        if !scanner.trim().is_empty() {
-            names.insert(scanner.to_string());
-        }
-    }
-    names.into_iter().collect()
 }

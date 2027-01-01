@@ -20,11 +20,6 @@ pub struct SubmitJobRequest {
     pub custom_email: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct EmailReportRequest {
-    pub email: Option<String>,
-}
-
 /// Query string for a report download.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ReportQuery {

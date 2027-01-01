@@ -2,7 +2,6 @@
 
 use crate::error::{AppError, Result};
 use axum::async_trait;
-use mime_guess::MimeGuess;
 
 use aws_credential_types::Credentials;
 use aws_sdk_s3::config::{Builder as ConfigBuilder, Region};
@@ -392,47 +391,6 @@ impl StorageService {
         } else {
             self.local_backend.download(key).await
         }
-    }
-
-    pub async fn upload_artifact(
-        &self,
-        data: Vec<u8>,
-        artifact_type: &str,
-        file_name: &str,
-        job_id: &str,
-    ) -> Result<(String, String)> {
-        use sha2::{Digest, Sha256};
-        if job_id.trim().is_empty()
-            || job_id.contains('/')
-            || job_id.contains('\\')
-            || job_id.contains("..")
-            || artifact_type.trim().is_empty()
-            || artifact_type.contains('/')
-            || artifact_type.contains('\\')
-            || artifact_type.contains("..")
-            || file_name.trim().is_empty()
-            || file_name.contains('/')
-            || file_name.contains('\\')
-            || file_name.contains("..")
-        {
-            return Err(AppError::BadRequest("Invalid artifact path segment".into()));
-        }
-        let key = format!(
-            "artifacts/{}/{}/{}",
-            job_id.trim(),
-            artifact_type.trim(),
-            file_name.trim()
-        );
-        let sha256 = format!("{:x}", Sha256::digest(&data));
-        let content_type = MimeGuess::from_path(file_name)
-            .first_or_octet_stream()
-            .to_string();
-        if let Some(s3) = &self.s3_backend {
-            s3.upload(data, &key, &content_type).await?;
-        } else {
-            self.local_backend.upload(data, &key, &content_type).await?;
-        }
-        Ok((key, sha256))
     }
 }
 

@@ -517,14 +517,3 @@ fn delivery_error(error: AppError) -> DeliveryError {
         _ => DeliveryError::Transport,
     }
 }
-
-/// Whether an execution is eligible for delivery.
-///
-/// A finalized execution with a deterministic report is eligible; a running one is
-/// not, and is refused before any state is written.
-pub fn ensure_eligible(report: &CanonicalAuditReport) -> Result<()> {
-    if report.identity.execution_id.trim().is_empty() {
-        return Err(AppError::NotFound("execution not found".into()));
-    }
-    Ok(())
-}

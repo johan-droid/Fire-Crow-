@@ -24,7 +24,6 @@ pub mod remediation_planner;
 pub mod reporter;
 pub mod sandbox;
 pub mod security_log;
-pub mod session;
 pub mod storage;
 pub mod telemetry;
 pub mod tenant_service;
