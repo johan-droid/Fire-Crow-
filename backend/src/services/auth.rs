@@ -26,6 +26,15 @@ pub struct TokenClaims {
     pub token_type: TokenType,
     // NEW: tenant_id for multi-tenancy isolation
     pub tenant_id: String,
+    /// Authentication Methods References (`["pwd"]`, `["pwd", "mfa"]`, `["pwd", "recovery"]`).
+    #[serde(default)]
+    pub amr: Vec<String>,
+    /// True only when a second factor (TOTP or recovery code) was verified for this session.
+    #[serde(default)]
+    pub mfa_verified: bool,
+    /// Unix timestamp of initial authentication (propagated across refresh rotations).
+    #[serde(default)]
+    pub auth_time: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,6 +144,31 @@ pub fn create_access_token(
     token_family: &str,
     expire_minutes: i64,
 ) -> Result<(String, String)> {
+    create_access_token_with_assurance(
+        user_id,
+        username,
+        secret,
+        tenant_id,
+        token_family,
+        expire_minutes,
+        vec!["pwd".into()],
+        false,
+        Some(Utc::now().timestamp()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_access_token_with_assurance(
+    user_id: &str,
+    username: &str,
+    secret: &str,
+    tenant_id: &str,
+    token_family: &str,
+    expire_minutes: i64,
+    amr: Vec<String>,
+    mfa_verified: bool,
+    auth_time: Option<i64>,
+) -> Result<(String, String)> {
     let (encoding_key, _) = build_jwt_keys(secret)?;
     let now = Utc::now();
     let jti = Uuid::new_v4().to_string();
@@ -148,6 +182,9 @@ pub fn create_access_token(
         token_family: token_family.to_string(),
         token_type: TokenType::Access,
         tenant_id: tenant_id.into(),
+        amr,
+        mfa_verified,
+        auth_time,
     };
     let token = jsonwebtoken::encode(&Header::default(), &claims, &encoding_key)
         .map_err(|e| AppError::Internal(format!("JWT encode error: {e}")))?;
@@ -160,6 +197,29 @@ pub fn create_refresh_token(
     secret: &str,
     tenant_id: &str,
     token_family: &str,
+) -> Result<(String, String)> {
+    create_refresh_token_with_assurance(
+        user_id,
+        username,
+        secret,
+        tenant_id,
+        token_family,
+        vec!["pwd".into()],
+        false,
+        Some(Utc::now().timestamp()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_refresh_token_with_assurance(
+    user_id: &str,
+    username: &str,
+    secret: &str,
+    tenant_id: &str,
+    token_family: &str,
+    amr: Vec<String>,
+    mfa_verified: bool,
+    auth_time: Option<i64>,
 ) -> Result<(String, String)> {
     let (encoding_key, _) = build_jwt_keys(secret)?;
     let now = Utc::now();
@@ -175,6 +235,9 @@ pub fn create_refresh_token(
         token_family: token_family.into(),
         token_type: TokenType::Refresh,
         tenant_id: tenant_id.into(),
+        amr,
+        mfa_verified,
+        auth_time,
     };
     let token = jsonwebtoken::encode(&Header::default(), &claims, &encoding_key)
         .map_err(|e| AppError::Internal(format!("JWT encode error: {e}")))?;
@@ -203,6 +266,9 @@ pub fn create_mfa_challenge_token(
         token_family: Uuid::new_v4().to_string(),
         token_type: TokenType::Mfachallenge,
         tenant_id: tenant_id.into(),
+        amr: vec!["pwd".into()],
+        mfa_verified: false,
+        auth_time: Some(now.timestamp()),
     };
     let token = jsonwebtoken::encode(&Header::default(), &claims, &encoding_key)
         .map_err(|e| AppError::Internal(format!("JWT encode error: {e}")))?;
@@ -211,7 +277,7 @@ pub fn create_mfa_challenge_token(
 
 pub fn validate_token(token: &str, secret: &str) -> Result<TokenData<TokenClaims>> {
     let (_, decoding_key) = build_jwt_keys(secret)?;
-    let mut validation = Validation::default();
+    let mut validation = Validation::new(jsonwebtoken::Algorithm::HS256);
     validation.validate_exp = true;
     validation.validate_nbf = true;
     let data = jsonwebtoken::decode::<TokenClaims>(token, &decoding_key, &validation).map_err(
@@ -253,7 +319,12 @@ pub async fn validate_token_with_anti_replay(
         }
         .await;
         match redis_revoked {
-            Ok(is_revoked) => is_revoked,
+            Ok(true) => true,
+            Ok(false) => {
+                // Always consult PostgreSQL `token_revocations` even on Redis miss
+                // to eliminate split-brain revocation across restarts/failovers.
+                is_revoked_in_db(pool, &data.claims.jti, &data.claims.token_family).await?
+            }
             Err(err) => {
                 tracing::warn!(
                     "revocation lookup failed in Redis, falling back to database: {err}"
@@ -310,9 +381,12 @@ pub async fn validate_access_token(
 /// Atomically consume a refresh-token `jti` so concurrent presentations of
 /// the same token cannot both succeed (V2 rotation single-flight).
 ///
-/// Returns `true` when this call is the first consumer. Redis uses a single
-/// `SET .. NX EX` round-trip; the database path relies on the unique `jti`
-/// constraint with `ON CONFLICT DO NOTHING` and inspects `rows_affected`.
+/// Returns `true` when this call is the first consumer. PostgreSQL
+/// `token_revocations` is ALWAYS the durable authority (unique `jti` constraint
+/// with `ON CONFLICT DO NOTHING`, inspecting `rows_affected`), so replay
+/// protection survives Redis restarts, evictions, and failovers. When Redis is
+/// available, it is also updated with `SET .. NX EX` so a JTI previously
+/// revoked in Redis alone is still rejected.
 pub async fn consume_jti_once(
     redis: Option<&MultiplexedConnection>,
     pool: &sqlx::PgPool,
@@ -320,33 +394,49 @@ pub async fn consume_jti_once(
     token_family: &str,
     ttl_seconds: i64,
 ) -> Result<bool> {
+    let id = Uuid::new_v4().to_string();
+    let expires_at = Utc::now().naive_utc() + Duration::seconds(ttl_seconds);
+    let n = sqlx::query(
+        "INSERT INTO token_revocations (id, jti, token_family, expires_at) VALUES ($1, $2, $3, $4) ON CONFLICT (jti) DO NOTHING",
+    )
+    .bind(id)
+    .bind(jti)
+    .bind(token_family)
+    .bind(expires_at)
+    .execute(pool)
+    .await
+    .map_err(AppError::Database)?
+    .rows_affected();
+    if n == 0 {
+        return Ok(false);
+    }
+
     if let Some(r) = redis {
         let mut conn = r.clone();
         let key = format!("firecrow:revoked_jti:{jti}");
-        let set: Option<String> = redis::cmd("SET")
+        let set_res: std::result::Result<Option<String>, redis::RedisError> = redis::cmd("SET")
             .arg(&key)
             .arg("1")
             .arg("EX")
             .arg(ttl_seconds)
             .arg("NX")
             .query_async(&mut conn)
-            .await
-            .map_err(|e| AppError::RedisError(e.to_string()))?;
-        Ok(set.as_deref() == Some("OK"))
-    } else {
-        let id = Uuid::new_v4().to_string();
-        let expires_at = Utc::now().naive_utc() + Duration::seconds(ttl_seconds);
-        let n = sqlx::query("INSERT INTO token_revocations (id, jti, token_family, expires_at) VALUES ($1, $2, $3, $4) ON CONFLICT (jti) DO NOTHING")
-            .bind(id)
-            .bind(jti)
-            .bind(token_family)
-            .bind(expires_at)
-            .execute(pool)
-            .await
-            .map_err(AppError::Database)?
-            .rows_affected();
-        Ok(n == 1)
+            .await;
+        match set_res {
+            Ok(Some(ref ok)) if ok == "OK" => {}
+            Ok(_) => {
+                // Already present in Redis (e.g., revoked before DB mirror).
+                return Ok(false);
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Failed to mirror consumed JTI to Redis (DB consumption succeeded): {e}"
+                );
+            }
+        }
     }
+
+    Ok(true)
 }
 
 async fn is_family_revoked(
@@ -356,18 +446,25 @@ async fn is_family_revoked(
 ) -> Result<bool> {
     if let Some(r) = redis {
         let mut conn = r.clone();
-        let exists: bool = redis::AsyncCommands::exists(
-            &mut conn,
-            format!("firecrow:revoked_family:{token_family}"),
-        )
-        .await
-        .unwrap_or(false);
-        if exists {
-            return Ok(true);
+        let redis_exists: std::result::Result<bool, redis::RedisError> =
+            redis::AsyncCommands::exists(
+                &mut conn,
+                format!("firecrow:revoked_family:{token_family}"),
+            )
+            .await;
+        match redis_exists {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(err) => {
+                tracing::error!(
+                    "Redis family revocation check failed, relying on authoritative DB check: {err}"
+                );
+            }
         }
     }
     // The database is always consulted: a family revoked while Redis was
     // down (or via the DB fallback path) must stay dead after failover.
+    // Fails closed on DB error.
     let (count,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM token_revocations WHERE token_family = $1 AND expires_at > NOW()",
     )
@@ -378,16 +475,14 @@ async fn is_family_revoked(
     Ok(count > 0)
 }
 
-/// V1+V2: the single gate for the refresh endpoint. Enforces signature,
-/// expiry, purpose (`Refresh`), single-use rotation, and session liveness.
+/// Single-use refresh-token consumption paired with family-wide replay
+/// containment (`HIGH-01` / RFC 9700 §4.14.2).
 ///
-/// Ordering is load-bearing. The family-liveness check runs *before* the
-/// atomic consume: two tabs refreshing one session concurrently must yield
-/// exactly one successor, not zero. (Burning the family on a lost consume
-/// race would kill the legitimate winner too, turning a routine double
-/// refresh into a logout.) Replays still fail closed — a rotated family is
-/// already revoked by the rotation itself, and a consumed `jti` can never be
-/// consumed twice — but a lost race costs only the loser, never the session.
+/// Normal rotation consumes only `data.claims.jti` (stored under a
+/// `consumed:`-prefixed family tag so the active successor sharing
+/// `data.claims.token_family` remains valid). Replaying an already-consumed
+/// refresh token immediately revokes the entire `token_family` in PostgreSQL
+/// and Redis, killing the successor session as well.
 pub async fn consume_refresh_token(
     token: &str,
     secret: &str,
@@ -399,20 +494,52 @@ pub async fn consume_refresh_token(
     if is_family_revoked(redis, pool, &data.claims.token_family).await? {
         return Err(AppError::TokenRevoked);
     }
+    // Require an active user_sessions row when a row exists for this family.
+    let (total_sessions, active_sessions): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_revoked = false AND expires_at > NOW()) FROM user_sessions WHERE token_family = $1",
+    )
+    .bind(&data.claims.token_family)
+    .fetch_one(pool)
+    .await
+    .map_err(AppError::Database)?;
+    if total_sessions > 0 && active_sessions == 0 {
+        return Err(AppError::TokenRevoked);
+    }
     let now = Utc::now().timestamp();
     let ttl_seconds = (data.claims.exp - now).clamp(
         60,
         REFRESH_TOKEN_TTL_SECONDS + REVOCATION_TTL_MARGIN_SECONDS,
     );
-    let first = consume_jti_once(
-        redis,
-        pool,
-        &data.claims.jti,
-        &data.claims.token_family,
-        ttl_seconds,
-    )
-    .await?;
+    let consumed_tag = format!("consumed:{}", data.claims.token_family);
+    let first = consume_jti_once(redis, pool, &data.claims.jti, &consumed_tag, ttl_seconds).await?;
     if !first {
+        let family_ttl = REFRESH_TOKEN_TTL_SECONDS + REVOCATION_TTL_MARGIN_SECONDS;
+        if let Err(e) = revoke_token_in_db(
+            pool,
+            &format!("replay:{}", data.claims.jti),
+            &data.claims.token_family,
+            family_ttl,
+        )
+        .await
+        {
+            tracing::error!("Failed to revoke replayed token family in DB: {e}");
+        }
+        if let Err(e) = sqlx::query(
+            "UPDATE user_sessions
+                SET is_revoked = true, revocation_reason = 'refresh_token_replay'
+              WHERE token_family = $1 AND is_revoked = false",
+        )
+        .bind(&data.claims.token_family)
+        .execute(pool)
+        .await
+        {
+            tracing::error!("Failed to revoke replayed user_sessions row in DB: {e}");
+        }
+        if let Some(r) = redis {
+            if let Err(e) = revoke_token_family(r, &data.claims.token_family, family_ttl).await {
+                tracing::error!("Failed to revoke replayed token family in Redis: {e}");
+            }
+        }
         return Err(AppError::TokenRevoked);
     }
     Ok(data)
@@ -562,4 +689,61 @@ pub fn decrypt_provider_token(crypto: &Arc<CryptoManager>, token: &str) -> Resul
     crypto
         .decrypt_secret(token)
         .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+    const TEST_SECRET: &str = "unit-test-secret-that-is-long-enough-32-bytes";
+
+    fn sample_claims() -> TokenClaims {
+        let now = Utc::now();
+        TokenClaims {
+            sub: "user-1".into(),
+            username: "alice".into(),
+            exp: (now + Duration::minutes(15)).timestamp(),
+            nbf: now.timestamp() - 5,
+            iat: now.timestamp(),
+            jti: Uuid::new_v4().to_string(),
+            token_family: Uuid::new_v4().to_string(),
+            token_type: TokenType::Access,
+            tenant_id: "tenant-1".into(),
+            amr: vec!["pwd".into()],
+            mfa_verified: false,
+            auth_time: Some(now.timestamp()),
+        }
+    }
+
+    #[test]
+    fn validate_token_accepts_hs256() {
+        let claims = sample_claims();
+        let token = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .expect("encode HS256 token");
+        let parsed = validate_token(&token, TEST_SECRET).expect("HS256 token must verify");
+        assert_eq!(parsed.header.alg, Algorithm::HS256);
+        assert_eq!(parsed.claims.sub, "user-1");
+    }
+
+    #[test]
+    fn validate_token_rejects_non_hs256_algorithms() {
+        let claims = sample_claims();
+        for alg in [Algorithm::HS384, Algorithm::HS512] {
+            let token = jsonwebtoken::encode(
+                &Header::new(alg),
+                &claims,
+                &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            )
+            .expect("encode non-HS256 token");
+            assert!(
+                validate_token(&token, TEST_SECRET).is_err(),
+                "validate_token must reject {alg:?} tokens"
+            );
+        }
+    }
 }

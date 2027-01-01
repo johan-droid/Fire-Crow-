@@ -512,6 +512,7 @@ pub fn classify(scanner: &Scanner, input: &ScanInput, run: Result<SandboxOutput>
             GITLEAKS_PARSER => gitleaks::classify_gitleaks(scanner, input, &out),
             OSV_PARSER => osv::classify_osv(scanner, input, &out),
             SEMGREP_PARSER => semgrep::classify_semgrep(scanner, input, &out),
+            trivy::TRIVY_PARSER => trivy::classify_trivy(scanner, input, &out),
             unknown => failed_result(
                 scanner,
                 input,
@@ -549,16 +550,20 @@ pub fn classify(scanner: &Scanner, input: &ScanInput, run: Result<SandboxOutput>
 pub mod agent;
 pub mod cicd;
 pub mod gitleaks;
+pub mod native_engine;
 pub mod osv;
 pub mod runner;
 pub mod semgrep;
+pub mod trivy;
 
 pub use agent::*;
 pub use cicd::*;
 pub use gitleaks::*;
+pub use native_engine::*;
 pub use osv::*;
 pub use runner::*;
 pub use semgrep::*;
+pub use trivy::*;
 
 /// Capability metadata advertised by a deterministic [`ScannerAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]

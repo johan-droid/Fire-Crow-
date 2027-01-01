@@ -64,12 +64,29 @@ impl S3StorageBackend {
     }
 }
 
+/// Validate a storage object key to prevent path traversal, null bytes,
+/// backslashes, empty segments, and leading/trailing slashes.
+fn validate_storage_key(key: &str) -> Result<()> {
+    if key.is_empty()
+        || key.starts_with('/')
+        || key.ends_with('/')
+        || key.contains('\\')
+        || key.contains('\0')
+    {
+        return Err(AppError::Forbidden("Invalid key".into()));
+    }
+    for segment in key.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(AppError::Forbidden("Invalid key".into()));
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl StorageBackend for S3StorageBackend {
     async fn upload(&self, data: Vec<u8>, key: &str, content_type: &str) -> Result<String> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(AppError::Forbidden("Invalid key".into()));
-        }
+        validate_storage_key(key)?;
         tracing::info!(
             "Cloudflare R2 / S3 uploading object: bucket={}, key={}, size={}",
             self.bucket,
@@ -91,9 +108,7 @@ impl StorageBackend for S3StorageBackend {
     }
 
     async fn download(&self, key: &str) -> Result<Vec<u8>> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(AppError::Forbidden("Invalid key".into()));
-        }
+        validate_storage_key(key)?;
         tracing::info!(
             "Cloudflare R2 / S3 downloading object: bucket={}, key={}",
             self.bucket,
@@ -114,28 +129,34 @@ impl StorageBackend for S3StorageBackend {
                 }
             })?;
 
-        // F-02-10 (ZT-06-10): reject oversized objects before collecting the
-        // body into memory. S3/R2 always answers with Content-Length; if the
-        // header were ever absent the collect proceeds as before (comment
-        // documents the residual).
+        // F-02-10 (ZT-06-10): reject oversized objects both from Content-Length
+        // and while streaming chunk-by-chunk (so a missing/lying Content-Length
+        // cannot exhaust memory).
+        let max_bytes = crate::agents::fetch::MAX_DOWNLOAD_BYTES;
         if output
             .content_length()
-            .is_some_and(|len| len > crate::agents::fetch::MAX_DOWNLOAD_BYTES as i64)
+            .is_some_and(|len| len > max_bytes as i64)
         {
             return Err(AppError::PayloadTooLarge);
         }
 
-        let data = output.body.collect().await.map_err(|e| {
-            AppError::StorageError(format!("Failed reading R2 response body: {}", e))
-        })?;
+        let mut stream = output.body;
+        let mut data = Vec::new();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                AppError::StorageError(format!("Failed reading R2 response body: {}", e))
+            })?;
+            if (data.len().saturating_add(chunk.len())) as u64 > max_bytes {
+                return Err(AppError::PayloadTooLarge);
+            }
+            data.extend_from_slice(&chunk);
+        }
 
-        Ok(data.into_bytes().to_vec())
+        Ok(data)
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(AppError::Forbidden("Invalid key".into()));
-        }
+        validate_storage_key(key)?;
         tracing::info!(
             "Cloudflare R2 / S3 deleting object: bucket={}, key={}",
             self.bucket,
@@ -152,11 +173,11 @@ impl StorageBackend for S3StorageBackend {
     }
 
     async fn presigned_url(&self, key: &str, expires_secs: i64) -> Result<String> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(AppError::Forbidden("Invalid key".into()));
-        }
+        validate_storage_key(key)?;
+        // Clamp to 1s..=1h so negative values cannot wrap to a huge u64.
+        let clamped_secs = expires_secs.clamp(1, 3600) as u64;
         let expires = aws_sdk_s3::presigning::PresigningConfig::expires_in(
-            std::time::Duration::from_secs(expires_secs as u64),
+            std::time::Duration::from_secs(clamped_secs),
         )
         .map_err(|e| AppError::StorageError(format!("Invalid expiration: {}", e)))?;
         let presigned = self
@@ -181,34 +202,81 @@ impl LocalStorageBackend {
         std::fs::create_dir_all(&base).ok();
         Self { base_dir: base }
     }
+
+    fn resolve_safe_path(&self, key: &str, must_exist: bool) -> Result<std::path::PathBuf> {
+        validate_storage_key(key)?;
+        let canonical_base = std::fs::canonicalize(&self.base_dir)
+            .map_err(|e| AppError::StorageError(format!("{e}")))?;
+
+        let mut candidate = canonical_base.clone();
+        for segment in key.split('/') {
+            candidate.push(segment);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(AppError::Forbidden("Symlinks are not allowed".into()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(AppError::StorageError(format!("{e}"))),
+            }
+        }
+
+        if must_exist {
+            let canonical_target = std::fs::canonicalize(&candidate).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    AppError::NotFound("Stored object not found".into())
+                } else {
+                    AppError::StorageError(format!("{e}"))
+                }
+            })?;
+            if !canonical_target.starts_with(&canonical_base) {
+                return Err(AppError::Forbidden("Invalid key".into()));
+            }
+            Ok(canonical_target)
+        } else {
+            if !candidate.starts_with(&canonical_base) {
+                return Err(AppError::Forbidden("Invalid key".into()));
+            }
+            Ok(candidate)
+        }
+    }
 }
 
 #[async_trait]
 impl StorageBackend for LocalStorageBackend {
     async fn upload(&self, data: Vec<u8>, key: &str, _content_type: &str) -> Result<String> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(AppError::Forbidden("Invalid key".into()));
-        }
-        let path = self.base_dir.join(key);
+        let path = self.resolve_safe_path(key, false)?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            std::fs::create_dir_all(parent).map_err(|e| AppError::StorageError(format!("{e}")))?;
         }
-        std::fs::write(&path, data).map_err(|e| AppError::StorageError(format!("{e}")))?;
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&path)
+            .map_err(|e| AppError::StorageError(format!("{e}")))?;
+        file.write_all(&data)
+            .map_err(|e| AppError::StorageError(format!("{e}")))?;
         Ok(key.to_string())
     }
 
     async fn download(&self, key: &str) -> Result<Vec<u8>> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(AppError::Forbidden("Invalid key".into()));
+        use std::io::Read;
+        let path = self.resolve_safe_path(key, true)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let path = self.base_dir.join(key);
-        // F-02-10 (ZT-06-10): bound the read before materializing the buffer —
-        // an unbounded fs::read let one oversized artifact exhaust memory.
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if len > crate::agents::fetch::MAX_DOWNLOAD_BYTES {
-            return Err(AppError::PayloadTooLarge);
-        }
-        std::fs::read(path).map_err(|e| {
+        let file = opts.open(&path).map_err(|e| {
             // A DB row whose backing object is gone (retention sweep, manual
             // deletion, half-completed upload) is a missing resource, not a
             // server fault: 404 lets the client distinguish "no such artifact"
@@ -218,22 +286,36 @@ impl StorageBackend for LocalStorageBackend {
             } else {
                 AppError::StorageError(format!("{e}"))
             }
-        })
+        })?;
+        // F-02-10 (ZT-06-10) & MED-20: check fstat on the open descriptor (no
+        // TOCTOU) and enforce the ceiling with a bounded read in case the file
+        // grows while being read.
+        let max_bytes = crate::agents::fetch::MAX_DOWNLOAD_BYTES;
+        if let Ok(meta) = file.metadata() {
+            if meta.len() > max_bytes {
+                return Err(AppError::PayloadTooLarge);
+            }
+        }
+        let mut buf = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| AppError::StorageError(format!("{e}")))?;
+        if buf.len() as u64 > max_bytes {
+            return Err(AppError::PayloadTooLarge);
+        }
+        Ok(buf)
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(AppError::Forbidden("Invalid key".into()));
-        }
-        std::fs::remove_file(self.base_dir.join(key))
-            .map_err(|e| AppError::StorageError(format!("{e}")))
+        let path = self.resolve_safe_path(key, true)?;
+        std::fs::remove_file(path).map_err(|e| AppError::StorageError(format!("{e}")))
     }
 
     async fn presigned_url(&self, key: &str, _expires_secs: i64) -> Result<String> {
-        if key.contains("..") || key.starts_with('/') {
-            return Err(AppError::Forbidden("Invalid key".into()));
-        }
-        Ok(format!("file:///{}", self.base_dir.join(key).display()))
+        validate_storage_key(key)?;
+        Err(AppError::NotImplemented(
+            "presigned URLs require S3/R2 storage".into(),
+        ))
     }
 }
 
@@ -304,6 +386,14 @@ impl StorageService {
         })
     }
 
+    pub async fn download_artifact(&self, key: &str) -> Result<Vec<u8>> {
+        if let Some(s3) = &self.s3_backend {
+            s3.download(key).await
+        } else {
+            self.local_backend.download(key).await
+        }
+    }
+
     pub async fn upload_artifact(
         &self,
         data: Vec<u8>,
@@ -343,14 +433,6 @@ impl StorageService {
             self.local_backend.upload(data, &key, &content_type).await?;
         }
         Ok((key, sha256))
-    }
-
-    pub async fn download_artifact(&self, key: &str) -> Result<Vec<u8>> {
-        if let Some(s3) = &self.s3_backend {
-            s3.download(key).await
-        } else {
-            self.local_backend.download(key).await
-        }
     }
 }
 
@@ -496,5 +578,67 @@ mod tests {
             svc.s3_backend.is_some(),
             "full R2 config must select S3, not local"
         );
+    }
+
+    #[tokio::test]
+    async fn local_storage_rejects_traversal_and_refuses_file_presigned_url() {
+        let dir = std::env::temp_dir().join(format!("fc-storage-sec-{}", uuid::Uuid::new_v4()));
+        let backend = LocalStorageBackend::new(&dir);
+
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../secret",
+            "a/../b",
+            "a\\b",
+            "a//b",
+            "a/./b",
+            "a\0b",
+            "trailing/",
+        ] {
+            assert!(
+                matches!(backend.download(bad).await, Err(AppError::Forbidden(_))),
+                "download must reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    backend.upload(b"x".to_vec(), bad, "text/plain").await,
+                    Err(AppError::Forbidden(_))
+                ),
+                "upload must reject {bad:?}"
+            );
+            assert!(
+                matches!(backend.delete(bad).await, Err(AppError::Forbidden(_))),
+                "delete must reject {bad:?}"
+            );
+        }
+
+        let err = backend
+            .presigned_url("artifacts/job1/report.bin", 60)
+            .await
+            .expect_err("local presigned_url must not return file://");
+        assert!(
+            matches!(err, AppError::NotImplemented(_)),
+            "expected NotImplemented, got {err:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = std::env::temp_dir().join(format!("fc-outside-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&target, b"outside").unwrap();
+            let link = dir.join("escape.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = backend
+                .download("escape.txt")
+                .await
+                .expect_err("symlink escape must be rejected");
+            assert!(
+                matches!(err, AppError::Forbidden(_)),
+                "expected Forbidden for symlink, got {err:?}"
+            );
+            let _ = std::fs::remove_file(&target);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

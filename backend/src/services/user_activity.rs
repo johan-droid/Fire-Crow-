@@ -20,6 +20,7 @@ pub async fn list_user_activities(
     user_id: &str,
     limit: i64,
 ) -> Result<Vec<UserActivityEvent>> {
+    let limit = limit.clamp(1, 200);
     sqlx::query_as::<_, UserActivityEvent>(
         "SELECT id, user_id, action, details_json, created_at FROM user_activity_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2"
     )

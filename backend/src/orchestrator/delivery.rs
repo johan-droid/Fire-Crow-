@@ -179,11 +179,11 @@ pub async fn resolve_delivery_version(
     destination_ref: &str,
 ) -> Result<i32> {
     // Reclaim stale 'sending' deliveries orphaned by crashed workers (> 5 mins)
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE audit_deliveries
             SET status = 'failed',
                 failure_class = 'timeout',
-                failure_reason = 'delivery attempt timed out in sending state'
+                completed_at = NOW()
           WHERE execution_id = $1 AND channel = $2 AND destination_ref = $3
             AND status = 'sending'
             AND created_at < NOW() - INTERVAL '5 minutes'",
@@ -192,7 +192,16 @@ pub async fn resolve_delivery_version(
     .bind(channel)
     .bind(destination_ref)
     .execute(pool)
-    .await;
+    .await
+    .map_err(|error| {
+        tracing::warn!(
+            execution_id = %execution_id,
+            channel,
+            error = %error,
+            "failed to reclaim stale sending deliveries"
+        );
+        AppError::Database(error)
+    })?;
 
     let latest: Option<(i32, String)> = sqlx::query_as(
         "SELECT delivery_version, status
@@ -236,11 +245,11 @@ pub async fn resolve_delivery_version(
 /// the message.
 async fn claim_delivery(pool: &PgPool, key: &DeliveryKey) -> Result<()> {
     // Auto-reclaim stale 'sending' for this exact key if orphaned (> 5 mins)
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE audit_deliveries
             SET status = 'failed',
                 failure_class = 'timeout',
-                failure_reason = 'delivery attempt timed out in sending state'
+                completed_at = NOW()
           WHERE execution_id = $1 AND channel = $2 AND destination_ref = $3
             AND delivery_version = $4 AND status = 'sending'
             AND created_at < NOW() - INTERVAL '5 minutes'",
@@ -250,7 +259,17 @@ async fn claim_delivery(pool: &PgPool, key: &DeliveryKey) -> Result<()> {
     .bind(&key.destination_ref)
     .bind(key.delivery_version)
     .execute(pool)
-    .await;
+    .await
+    .map_err(|error| {
+        tracing::warn!(
+            execution_id = %key.execution_id,
+            channel = key.channel,
+            delivery_version = key.delivery_version,
+            error = %error,
+            "failed to reclaim stale sending delivery during claim"
+        );
+        AppError::Database(error)
+    })?;
 
     let inserted = sqlx::query(
         "INSERT INTO audit_deliveries
@@ -319,14 +338,14 @@ async fn finish_delivery(
         "failed"
     };
 
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE audit_deliveries
             SET status = $5,
                 provider_message_id = $6,
                 failure_class = $7,
                 completed_at = NOW()
           WHERE execution_id = $1 AND channel = $2 AND destination_ref = $3
-            AND delivery_version = $4",
+            AND delivery_version = $4 AND status = 'sending'",
     )
     .bind(&key.execution_id)
     .bind(key.channel)
@@ -337,7 +356,21 @@ async fn finish_delivery(
     .bind(failure_class)
     .execute(pool)
     .await
-    .map_err(AppError::Database)?;
+    .map_err(AppError::Database)?
+    .rows_affected();
+    if updated != 1 {
+        tracing::warn!(
+            execution_id = %key.execution_id,
+            channel = key.channel,
+            delivery_version = key.delivery_version,
+            target_status = status,
+            "delivery row is no longer in 'sending' state; refusing overwrite"
+        );
+        return Err(AppError::Conflict(format!(
+            "delivery for execution {} on {} (version {}) is no longer sending",
+            key.execution_id, key.channel, key.delivery_version
+        )));
+    }
     Ok(())
 }
 
@@ -394,18 +427,20 @@ where
     }
 }
 
-/// Deliver one execution's report by email.
-pub async fn deliver_execution_email(
+/// Deliver one execution's report by email, returning both the outcome and
+/// the exact `delivery_version` attempted or already sent.
+pub async fn deliver_execution_email_with_version(
     pool: &PgPool,
-    job_id: &str,
+    _job_id: &str,
     execution_id: &str,
     recipient: &str,
     mailer: &crate::services::email::EmailService,
     artifact: &EmailArtifact,
-) -> Result<DeliveryOutcome> {
+) -> Result<(DeliveryOutcome, i32)> {
     let already_sent: Option<(i32,)> = sqlx::query_as(
         "SELECT delivery_version FROM audit_deliveries
           WHERE execution_id = $1 AND channel = $2 AND destination_ref = $3 AND status = 'sent'
+          ORDER BY delivery_version DESC
           LIMIT 1",
     )
     .bind(execution_id)
@@ -415,8 +450,8 @@ pub async fn deliver_execution_email(
     .await
     .map_err(AppError::Database)?;
 
-    if already_sent.is_some() {
-        return Ok(DeliveryOutcome::AlreadySent);
+    if let Some((version,)) = already_sent {
+        return Ok((DeliveryOutcome::AlreadySent, version));
     }
 
     let delivery_version =
@@ -430,21 +465,43 @@ pub async fn deliver_execution_email(
 
     if let Some(existing) = delivery_state(pool, &key).await? {
         if existing.status == "sent" {
-            return Ok(DeliveryOutcome::AlreadySent);
+            return Ok((DeliveryOutcome::AlreadySent, delivery_version));
         }
     }
 
     // SMTP returns no message id, so this channel records none. Resend returns
     // an id, which is recorded so acceptance can later be correlated with
     // provider webhook events (delivered / bounced / complained).
-    deliver(pool, &key, || async move {
+    let outcome = deliver(pool, &key, || async move {
         let message_id = mailer
-            .send_artifact(recipient, artifact)
+            .send_artifact_versioned(recipient, artifact, delivery_version)
             .await
             .map_err(delivery_error)?;
         Ok(message_id)
     })
-    .await
+    .await?;
+    Ok((outcome, delivery_version))
+}
+
+/// Deliver one execution's report by email.
+pub async fn deliver_execution_email(
+    pool: &PgPool,
+    job_id: &str,
+    execution_id: &str,
+    recipient: &str,
+    mailer: &crate::services::email::EmailService,
+    artifact: &EmailArtifact,
+) -> Result<DeliveryOutcome> {
+    let (outcome, _) = deliver_execution_email_with_version(
+        pool,
+        job_id,
+        execution_id,
+        recipient,
+        mailer,
+        artifact,
+    )
+    .await?;
+    Ok(outcome)
 }
 
 /// Narrow an [`AppError`] to the delivery class the delivery row records.

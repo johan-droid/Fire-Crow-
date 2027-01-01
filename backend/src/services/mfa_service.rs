@@ -2,6 +2,7 @@ use crate::error::{AppError, Result};
 use chrono::Utc;
 use otpauth::TOTP;
 use rand::Rng;
+use subtle::ConstantTimeEq;
 
 pub struct MfaService;
 
@@ -15,14 +16,31 @@ impl MfaService {
         (auth_secret, uri)
     }
 
-    pub fn verify_totp(secret: &str, token: &str) -> bool {
-        let code: u32 = match token.parse() {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
+    /// Verify a 6-digit TOTP code across `[-1, 0, +1]` 30-second steps using
+    /// constant-time comparison and return the matched time-step index so
+    /// callers can durably reject replayed codes (`LOW-03`).
+    pub fn verify_totp_step(secret: &str, token: &str) -> Option<i64> {
+        let trimmed = token.trim();
+        if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let totp = TOTP::new(secret);
-        let timestamp = Utc::now().timestamp() as u64;
-        totp.verify(code, 1, timestamp)
+        let now_step = Utc::now().timestamp().div_euclid(30);
+        for offset in -1i64..=1i64 {
+            let step = now_step + offset;
+            if step < 0 {
+                continue;
+            }
+            let expected = format!("{:06}", totp.generate(30, (step as u64).saturating_mul(30)));
+            if trimmed.as_bytes().ct_eq(expected.as_bytes()).into() {
+                return Some(step);
+            }
+        }
+        None
+    }
+
+    pub fn verify_totp(secret: &str, token: &str) -> bool {
+        Self::verify_totp_step(secret, token).is_some()
     }
 
     pub fn generate_recovery_codes(count: i32) -> (Vec<String>, Vec<String>) {

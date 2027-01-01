@@ -1,4 +1,5 @@
 pub mod account_email_templates;
+pub mod admission;
 pub mod attack_graph;
 pub mod auth;
 pub mod crypto;

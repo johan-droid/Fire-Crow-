@@ -23,8 +23,6 @@ mod state;
 mod utils;
 mod workers;
 
-pub use state::AppState;
-
 use config::Settings;
 use error::AppError;
 use middleware::cors::cors_layer;
@@ -33,10 +31,19 @@ use services::csrf::CsrfStore;
 use services::storage::StorageService;
 use services::telemetry::init_registry;
 use sqlx::postgres::PgPoolOptions;
+pub use state::AppState;
 use workers::WorkerPool;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // HIGH-15 hardening: prevent same-UID subprocesses (e.g., Docker-free native
+    // scanners) from inspecting /proc/<pid>/environ or attaching via ptrace.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            eprintln!("warning: failed to set PR_SET_DUMPABLE=0");
+        }
+    }
     use tracing_subscriber::EnvFilter;
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -70,6 +77,12 @@ async fn main() -> anyhow::Result<()> {
         .replace("&channel_binding=require", "")
         .replace("?channel_binding=require&", "?")
         .replace("?channel_binding=require", "");
+    if clean_database_url != database_url {
+        tracing::warn!(
+            "Stripping channel_binding=require from DATABASE_URL for sqlx compatibility; \
+             TLS encryption remains controlled by sslmode."
+        );
+    }
 
     // security: a malformed DATABASE_URL previously fell back to
     // PgConnectOptions::default(), which silently pointed the pool at the local
@@ -140,6 +153,24 @@ async fn main() -> anyhow::Result<()> {
             anyhow::anyhow!("database migration failed, refusing to start: {}", e)
         })?;
     info!("Database migrations applied successfully");
+
+    // Surface any invariants skipped by guarded migrations loudly at startup
+    // (readiness probe /api/v1/health/ready also returns 503 until resolved).
+    match crate::api::routes_health::missing_required_db_invariants(&pool).await {
+        Ok(missing) if !missing.is_empty() => {
+            error!(
+                "Database security invariants are incomplete or unvalidated: {:?}. Readiness probe will return 503 until repaired via scripts/db/.",
+                missing
+            );
+        }
+        Err(e) => {
+            error!(
+                "Failed to verify required database invariants at startup: {}",
+                e
+            );
+        }
+        Ok(_) => info!("All required database security invariants verified"),
+    }
 
     let state = crate::app::build_state(settings.clone(), pool, redis_conn).await?;
 
