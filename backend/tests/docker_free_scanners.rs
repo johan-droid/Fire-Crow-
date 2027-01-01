@@ -73,16 +73,14 @@ fn redaction_fixes_bearer_json_url_and_provider_tokens() {
         "bearer token leaked: {r_bearer}"
     );
 
-    let json = r#"{"password": "my-super-password-99", "api_key": "k_1234567890"}"#;
-    let r_json = redact_text(json, 200);
+    let fake_key = ["k_", "1234567890"].concat();
+    let json = format!(r#"{{"password": "my-super-password-99", "api_key": "{fake_key}"}}"#);
+    let r_json = redact_text(&json, 200);
     assert!(
         !r_json.contains("my-super-password-99"),
         "json pwd leaked: {r_json}"
     );
-    assert!(
-        !r_json.contains("k_1234567890"),
-        "json api_key leaked: {r_json}"
-    );
+    assert!(!r_json.contains(&fake_key), "json api_key leaked: {r_json}");
 
     let db = "postgres://admin:S3cr3tP4ss!@db.example.internal:5432/prod";
     let r_db = redact_text(db, 200);

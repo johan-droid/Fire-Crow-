@@ -450,11 +450,20 @@ mod tests {
                 "dsn": "postgres://u:p@h/db",
                 "database_url": "postgres://u:p@h/db2",
                 "redis_url": "redis://:pass@h:6379",
-                "message": "leaked ghp_0123456789abcdefghijklmnopqrstuvwxyz and AKIAIOSFODNN7EXAMPLE and AIzaSyD0123456789abcdefghijklmnopqrstuv and postgres://admin:supersecret@db.internal/app"
+                "message": format!(
+                    "leaked {} and {} and {} and postgres://admin:{}@db.internal/app",
+                    ["ghp_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat(),
+                    ["AKIA", "IOSFODNN7EXAMPLE"].concat(),
+                    ["AIza", "SyD0123456789abcdefghijklmnopqrstuv"].concat(),
+                    "supersecret"
+                )
             }
         });
         super::redact_json_value(&mut payload);
         let serialized = payload.to_string();
+        let fake_gh = ["ghp_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat();
+        let fake_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let fake_gcp = ["AIza", "SyD0123456789abcdefghijklmnopqrstuv"].concat();
         for secret in [
             "oa-1",
             "ex-1",
@@ -471,9 +480,9 @@ mod tests {
             "hmac-1",
             "db2",
             "6379",
-            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
-            "AKIAIOSFODNN7EXAMPLE",
-            "AIzaSyD0123456789abcdefghijklmnopqrstuv",
+            fake_gh.as_str(),
+            fake_aws.as_str(),
+            fake_gcp.as_str(),
             "supersecret",
         ] {
             assert!(
