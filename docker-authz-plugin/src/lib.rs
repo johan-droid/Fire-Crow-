@@ -20,8 +20,8 @@ use std::sync::Mutex;
 /// split `fromImage=name&tag=tag` must recombine to exactly one of these
 /// before it is allowed (gap 7).
 pub const APPROVED_IMAGES: &[&str] = &[
-    "ghcr.io/gitleaks/gitleaks:v8.18.4",
-    "ghcr.io/google/osv-scanner:v2.2.4",
+    "ghcr.io/gitleaks/gitleaks:v8.30.1",
+    "ghcr.io/google/osv-scanner:v2.7.0",
     "semgrep/semgrep:1.96.0",
 ];
 
@@ -1542,10 +1542,7 @@ impl Plugin {
                     match v.as_str() {
                         Some("") => {}
                         _ => {
-                            return deny(
-                                "create-cgroup",
-                                format!("{key} must be absent or empty"),
-                            )
+                            return deny("create-cgroup", format!("{key} must be absent or empty"))
                         }
                     }
                 }
@@ -1698,7 +1695,10 @@ impl Plugin {
         // CRIT-02: Healthcheck and Shell overrides denied.
         if let Some(v) = obj.get("Healthcheck") {
             if !v.is_null() {
-                return deny("create-healthcheck", "Healthcheck override is denied".into());
+                return deny(
+                    "create-healthcheck",
+                    "Healthcheck override is denied".into(),
+                );
             }
         }
         if let Some(v) = obj.get("Shell") {
@@ -1937,7 +1937,10 @@ impl Plugin {
                     return deny("create-ulimits", "Ulimits must be an array or null".into());
                 };
                 if list.len() > 4 {
-                    return deny("create-ulimits", "Ulimits entry count exceeds limit (4)".into());
+                    return deny(
+                        "create-ulimits",
+                        "Ulimits entry count exceeds limit (4)".into(),
+                    );
                 }
                 for entry in list {
                     let Some(obj) = entry.as_object() else {
@@ -2093,8 +2096,7 @@ impl Plugin {
         };
         match obj.get("Id").and_then(|v| v.as_str()) {
             Some(id)
-                if (12..=128).contains(&id.len())
-                    && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                if (12..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
             {
                 if let Ok(mut guard) = self.registry.lock() {
                     guard.insert(id.to_string());

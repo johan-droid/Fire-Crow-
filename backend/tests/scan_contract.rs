@@ -529,7 +529,7 @@ fn every_contract_rule_is_listed_and_unique() {
 #[test]
 fn gitleaks_scanner_descriptor_matches_the_pinned_image() {
     let scanner = Scanner::gitleaks();
-    assert_eq!(scanner.image, "ghcr.io/gitleaks/gitleaks:v8.18.4");
+    assert_eq!(scanner.image, "ghcr.io/gitleaks/gitleaks:v8.30.1");
     assert!(!scanner.version.is_empty());
     assert_eq!(scanner.mode, "secret");
 }

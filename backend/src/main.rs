@@ -32,10 +32,20 @@ use workers::WorkerPool;
 async fn main() -> anyhow::Result<()> {
     // HIGH-15 hardening: prevent same-UID subprocesses (e.g., Docker-free native
     // scanners) from inspecting /proc/<pid>/environ or attaching via ptrace.
+    // Fail closed in cloud production or native scanner mode.
     #[cfg(target_os = "linux")]
     unsafe {
         if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
-            eprintln!("warning: failed to set PR_SET_DUMPABLE=0");
+            let err = std::io::Error::last_os_error();
+            let fail_closed = ["RENDER", "FLY_APP_NAME", "RAILWAY_ENVIRONMENT", "K_SERVICE"]
+                .iter()
+                .any(|k| std::env::var_os(k).is_some())
+                || std::env::var("SCANNER_EXECUTION_MODE")
+                    .is_ok_and(|v| v.eq_ignore_ascii_case("native"));
+            if fail_closed {
+                anyhow::bail!("refusing to start: PR_SET_DUMPABLE=0 failed: {err}");
+            }
+            eprintln!("warning: failed to set PR_SET_DUMPABLE=0: {err}");
         }
     }
     use tracing_subscriber::EnvFilter;

@@ -55,7 +55,7 @@ fn success_reports_the_scanners_own_count() {
     assert_eq!(result.findings.len(), 1);
     assert!(result.analyzed() && result.usable());
     assert_eq!(result.scanner, "gitleaks");
-    assert_eq!(result.version, "8.18.4");
+    assert_eq!(result.version, "8.30.1");
     assert_eq!(result.mode, "secret");
 }
 
@@ -79,9 +79,9 @@ fn successful_run_records_identity_limits_and_input() {
     let result = classify(&gitleaks(), &input(), ok(&one_finding_report()));
     let record = &result.execution_record;
     assert_eq!(record["scanner"], "gitleaks");
-    assert_eq!(record["version"], "8.18.4");
+    assert_eq!(record["version"], "8.30.1");
     assert_eq!(record["mode"], "secret");
-    assert_eq!(record["image"], "ghcr.io/gitleaks/gitleaks:v8.18.4");
+    assert_eq!(record["image"], "ghcr.io/gitleaks/gitleaks:v8.30.1");
     assert_eq!(record["parser"], "gitleaks-json-v1");
     assert_eq!(record["timeout_secs"], 300);
     assert_eq!(record["cpus"], 1.0);
@@ -210,9 +210,9 @@ async fn a_cancelled_scan_is_not_a_failed_scan() {
 fn scanner_descriptor_carries_every_declared_field() {
     let s = Scanner::gitleaks();
     assert_eq!(s.name, "gitleaks");
-    assert_eq!(s.version, "8.18.4");
+    assert_eq!(s.version, "8.30.1");
     assert_eq!(s.mode, "secret");
-    assert_eq!(s.image, "ghcr.io/gitleaks/gitleaks:v8.18.4");
+    assert_eq!(s.image, "ghcr.io/gitleaks/gitleaks:v8.30.1");
     assert!(!s.image.contains("latest"), "the image must stay pinned");
     assert_eq!(s.parser, "gitleaks-json-v1");
     assert_eq!(s.timeout_secs, 300);

@@ -93,7 +93,7 @@ fn b64(s: &str) -> String {
 const TLS: &str = r#""UserAuthNMethod":"TLS","User":"firecrow-backend""#;
 
 fn create_body(extra: &str) -> String {
-    format!(r#"{{"Image":"ghcr.io/gitleaks/gitleaks:v8.18.4","Cmd":["true"]{extra}}}"#)
+    format!(r#"{{"Image":"ghcr.io/gitleaks/gitleaks:v8.30.1","Cmd":["true"]{extra}}}"#)
 }
 
 /// The full compliant scanner spec (every field the frozen matrix requires).
@@ -386,15 +386,15 @@ fn versioned_pull_is_allowed() {
     // Gap 7: an embedded tag and a `tag` parameter must agree; a bare
     // fromImage ref without tag must be exact.
     let json = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4&tag=v8.18.4",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1&tag=v8.30.1",{TLS}}}"#
     );
     assert_eq!(allow_rule(&json), "pull-allowed");
     let json = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1",{TLS}}}"#
     );
     assert_eq!(allow_rule(&json), "pull-allowed");
     let json = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4&tag=latest",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1&tag=latest",{TLS}}}"#
     );
     assert_eq!(deny_rule(&json), "pull-image");
 }
@@ -635,7 +635,12 @@ fn fixture_cli_sandbox_shape_is_allowed() {
     // encoded as JSON null (= none), SecurityOpt the bare
     // `no-new-privileges` spelling, RestartPolicy `{"Name":"no"}`.
     let v = fixture("create_cli_sandbox_shape");
-    let parsed = parse_request(&v).unwrap();
+    let mut parsed = parse_request(&v).unwrap();
+    // Preserve the verbatim wire-capture fixture on disk while substituting the
+    // currently approved gitleaks image tag inside the decoded request body.
+    if let Some(body) = parsed.body.take() {
+        parsed.body = Some(body.replace("v8.18.4", "v8.30.1"));
+    }
     let d = plugin().decide(&parsed);
     assert!(d.allow, "rule={} msg={}", d.rule, d.msg);
     assert_eq!(d.rule, "create-allowed");
@@ -743,7 +748,9 @@ fn lifecycle_ops_require_registered_or_scanner_name() {
     );
     // Register an id via a base64 allowed create response, then allowed.
     let cid1 = "000000000001000000000001";
-    assert!(p.observe(&json!({"ResponseBody": b64(&format!(r#"{{"Id":"{cid1}","Warnings":[]}}"#))})));
+    assert!(
+        p.observe(&json!({"ResponseBody": b64(&format!(r#"{{"Id":"{cid1}","Warnings":[]}}"#))}))
+    );
     assert_eq!(
         start(&format!("/v1.52/containers/{cid1}/start")).rule,
         "target-registered"
@@ -785,8 +792,9 @@ fn registry_only_narrows_never_widens() {
         r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/containers/{scan}/start",{TLS}}}"#
     );
     assert_eq!(p.decide(&req(&json)).rule, "target-name");
-    let json =
-        format!(r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/containers/{cid9}/start",{TLS}}}"#);
+    let json = format!(
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/containers/{cid9}/start",{TLS}}}"#
+    );
     assert_eq!(p.decide(&req(&json)).rule, "target-registered");
 }
 
@@ -807,9 +815,9 @@ fn dangerous_endpoints_are_denied_on_strict_channel() {
         "/v1.52/images/prune",
         "/v1.52/commit",
         "/v1.52/images/load",
-        "/v1.52/images/ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4",
-        "/v1.52/images/ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4/tag",
-        "/v1.52/images/ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4/push",
+        "/v1.52/images/ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1",
+        "/v1.52/images/ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1/tag",
+        "/v1.52/images/ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1/push",
         "/v1.52/containers/json",
         "/v1.52/containers/cid-1/json",
         "/v1.52/containers/cid-1/logs",
@@ -827,7 +835,7 @@ fn dangerous_endpoints_are_denied_on_strict_channel() {
         "/v1.52/auth",
         "/v1.52/nodes",
         "/v1.52/plugins",
-        "/v1.52/distribution/images/ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4/get",
+        "/v1.52/distribution/images/ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1/get",
         "/v1.52/session",
         "/v1.52/info",
         "/v1.52/events",
@@ -845,7 +853,7 @@ fn dangerous_endpoints_are_denied_on_strict_channel() {
             || ep.contains("update")
         {
             "POST"
-        } else if ep.contains("images/") && ep.contains("v8.18.4") && !ep.contains("create") {
+        } else if ep.contains("images/") && ep.contains("v8.30.1") && !ep.contains("create") {
             "DELETE"
         } else {
             "GET"
@@ -899,11 +907,11 @@ fn pull_allowlist_enforced() {
     // Gap 7: split/duplicate/conflicting tag parameters.
     let base = "ghcr.io%2Fgitleaks%2Fgitleaks";
     let json = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage={base}&tag=v8.18.4",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage={base}&tag=v8.30.1",{TLS}}}"#
     );
     assert_eq!(allow_rule(&json), "pull-allowed");
     let json = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage={base}%3Av8.18.4&tag=v8.18.4",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage={base}%3Av8.30.1&tag=v8.30.1",{TLS}}}"#
     );
     assert_eq!(allow_rule(&json), "pull-allowed");
     let json = format!(
@@ -911,11 +919,11 @@ fn pull_allowlist_enforced() {
     );
     assert_eq!(deny_rule(&json), "pull-image");
     let json = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage={base}%3Av8.18.4&tag=v9.9.9",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage={base}%3Av8.30.1&tag=v9.9.9",{TLS}}}"#
     );
     assert_eq!(deny_rule(&json), "pull-image");
     let json = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage={base}&tag=v8.18.4&tag=v8.18.4",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage={base}&tag=v8.30.1&tag=v8.30.1",{TLS}}}"#
     );
     assert_eq!(deny_rule(&json), "pull-image");
 }
@@ -972,14 +980,14 @@ fn phase2_tmpfs_binds_volumes_and_image_network_binding_enforced() {
 
     // osv-scanner cannot attach to network mode none (must match pinned network).
     let osv_wrong_net = mutate(&compliant, |v| {
-        v["Image"] = json!("ghcr.io/google/osv-scanner:v2.2.4");
+        v["Image"] = json!("ghcr.io/google/osv-scanner:v2.7.0");
         v["HostConfig"]["NetworkMode"] = json!("none");
     });
     assert_eq!(deny_rule(&create_req("", &osv_wrong_net)), "create-network");
 
     // osv-scanner on scanners-internal passes.
     let osv_ok = mutate(&compliant, |v| {
-        v["Image"] = json!("ghcr.io/google/osv-scanner:v2.2.4");
+        v["Image"] = json!("ghcr.io/google/osv-scanner:v2.7.0");
         v["HostConfig"]["NetworkMode"] = json!("scanners-internal");
     });
     assert_eq!(allow_rule(&create_req("", &osv_ok)), "create-allowed");
@@ -1029,8 +1037,7 @@ fn crit01_miscased_and_unknown_keys_are_denied() {
         (
             "create-unknown-field",
             mutate(&compliant, |v| {
-                v["HostConfig"]["mounts"] =
-                    json!([{"Type":"bind","Source":"/","Target":"/host"}]);
+                v["HostConfig"]["mounts"] = json!([{"Type":"bind","Source":"/","Target":"/host"}]);
             }),
         ),
         (
@@ -1074,15 +1081,18 @@ fn crit01_duplicate_and_case_folded_json_keys_are_denied() {
     use docker_authz_plugin::{parse_json_strict, parse_request_bytes};
 
     // Exact duplicate Privileged key inside HostConfig.
-    let dup_priv = r#"{"Image":"ghcr.io/gitleaks/gitleaks:v8.18.4","Cmd":["true"],"User":"65534:65534","HostConfig":{"Privileged":false,"Privileged":true,"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
+    let dup_priv = r#"{"Image":"ghcr.io/gitleaks/gitleaks:v8.30.1","Cmd":["true"],"User":"65534:65534","HostConfig":{"Privileged":false,"Privileged":true,"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
     assert_eq!(deny_rule(&create_req("", dup_priv)), "create-duplicate-key");
 
     // Case-folded duplicate Privileged key inside HostConfig.
-    let fold_priv = r#"{"Image":"ghcr.io/gitleaks/gitleaks:v8.18.4","Cmd":["true"],"User":"65534:65534","HostConfig":{"Privileged":false,"privileged":true,"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
-    assert_eq!(deny_rule(&create_req("", fold_priv)), "create-duplicate-key");
+    let fold_priv = r#"{"Image":"ghcr.io/gitleaks/gitleaks:v8.30.1","Cmd":["true"],"User":"65534:65534","HostConfig":{"Privileged":false,"privileged":true,"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
+    assert_eq!(
+        deny_rule(&create_req("", fold_priv)),
+        "create-duplicate-key"
+    );
 
     // Duplicate top-level Image key.
-    let dup_img = r#"{"Image":"bad","Image":"ghcr.io/gitleaks/gitleaks:v8.18.4","Cmd":["true"],"User":"65534:65534","HostConfig":{"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
+    let dup_img = r#"{"Image":"bad","Image":"ghcr.io/gitleaks/gitleaks:v8.30.1","Cmd":["true"],"User":"65534:65534","HostConfig":{"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
     assert_eq!(deny_rule(&create_req("", dup_img)), "create-duplicate-key");
 
     // Unicode case-folding edge case: Kelvin sign U+212A folds to 'k' in Go.
@@ -1097,7 +1107,10 @@ fn crit01_duplicate_and_case_folded_json_keys_are_denied() {
 
     // Duplicate & case-folded keys in the AuthZReq envelope (wire bytes).
     let env_dup = br#"{"RequestMethod":"GET","RequestUri":"/version","requesturi":"/containers/create","UserAuthNMethod":"TLS","User":"firecrow-backend"}"#;
-    assert_eq!(parse_request_bytes(env_dup).unwrap_err(), "duplicate-json-key");
+    assert_eq!(
+        parse_request_bytes(env_dup).unwrap_err(),
+        "duplicate-json-key"
+    );
 
     let env_both_uri = br#"{"RequestMethod":"GET","RequestUri":"/version","RequestURI":"/version","UserAuthNMethod":"TLS","User":"firecrow-backend"}"#;
     assert_eq!(
@@ -1259,7 +1272,7 @@ fn crit02_critical_isolation_fields_and_resource_limits_are_enforced() {
         (
             "create-shell",
             mutate(&compliant, |v| {
-                v["Shell"] = json!(["/bin/sh","-c"]);
+                v["Shell"] = json!(["/bin/sh", "-c"]);
             }),
         ),
         // LogConfig arbitrary driver.
@@ -1272,7 +1285,8 @@ fn crit02_critical_isolation_fields_and_resource_limits_are_enforced() {
         (
             "create-logconfig",
             mutate(&compliant, |v| {
-                v["HostConfig"]["LogConfig"] = json!({"Type":"json-file","Config":{"max-size":"10m"}});
+                v["HostConfig"]["LogConfig"] =
+                    json!({"Type":"json-file","Config":{"max-size":"10m"}});
             }),
         ),
         // Resource limits: negative/unlimited and excessive values.
@@ -1373,12 +1387,12 @@ fn med09_path_traversal_query_params_lifecycle_binds_and_plugin_name() {
 
     // Unknown pull query param (fromSrc) denied; fragment stripped cleanly.
     let from_src = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4&fromSrc=https://evil.example",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1&fromSrc=https://evil.example",{TLS}}}"#
     );
     assert_eq!(deny_rule(&from_src), "pull-image");
 
     let pull_frag = format!(
-        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4#frag",{TLS}}}"#
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.30.1#frag",{TLS}}}"#
     );
     assert_eq!(allow_rule(&pull_frag), "pull-allowed");
 
@@ -1453,7 +1467,13 @@ fn round2_hostconfig_resource_ulimits_and_tmpfs_bounds() {
     base["HostConfig"]["Ulimits"] = json!([]);
 
     // Tmpfs: deny traversal, dot segments, duplicate slashes, trailing slash, >4 entries.
-    for dest in ["/work/../etc", "/work/./sub", "/work//sub", "/work/sub/", "/work\\x"] {
+    for dest in [
+        "/work/../etc",
+        "/work/./sub",
+        "/work//sub",
+        "/work/sub/",
+        "/work\\x",
+    ] {
         base["HostConfig"]["Tmpfs"] = json!({dest: "rw,noexec,nosuid,nodev,size=16m"});
         assert_eq!(
             deny_rule(&create_req("", &base.to_string())),
@@ -1468,7 +1488,10 @@ fn round2_hostconfig_resource_ulimits_and_tmpfs_bounds() {
         "/work/d": "rw,noexec,nosuid,nodev,size=8m",
         "/work/e": "rw,noexec,nosuid,nodev,size=8m",
     });
-    assert_eq!(deny_rule(&create_req("", &base.to_string())), "create-tmpfs");
+    assert_eq!(
+        deny_rule(&create_req("", &base.to_string())),
+        "create-tmpfs"
+    );
     base["HostConfig"]["Tmpfs"] = json!({"/work/sub": "rw,noexec,nosuid,nodev,size=16m"});
     assert_eq!(
         allow_rule(&create_req("", &base.to_string())),
@@ -1491,7 +1514,11 @@ fn round2_hostconfig_resource_ulimits_and_tmpfs_bounds() {
         ("IOMaximumBandwidth", json!(-1), "create-resources"),
         ("IOMaximumIOps", json!(999_999), "create-resources"),
         ("BlkioWeight", json!(5), "create-resources"),
-        ("BlkioDeviceReadBps", json!([{"Path":"/dev/sda","Rate":1}]), "create-resources"),
+        (
+            "BlkioDeviceReadBps",
+            json!([{"Path":"/dev/sda","Rate":1}]),
+            "create-resources",
+        ),
     ] {
         let mut spec: Value = serde_json::from_str(&compliant_body()).unwrap();
         spec["HostConfig"][field] = val;

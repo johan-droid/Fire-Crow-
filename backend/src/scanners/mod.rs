@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Pinned to a specific tag, never `latest`: a scanner that changes underneath
 /// Fire Crow makes an audit result impossible to reproduce.
-pub const GITLEAKS_IMAGE: &str = "ghcr.io/gitleaks/gitleaks:v8.18.4";
+pub const GITLEAKS_IMAGE: &str = "ghcr.io/gitleaks/gitleaks:v8.30.1";
 /// Container path the repository is mounted at (read-only). Re-exported from
 /// the sandbox so the mount contract has one definition.
 pub use crate::services::sandbox::SCAN_MOUNT as SOURCE_MOUNT;
@@ -50,7 +50,7 @@ pub const GITLEAKS_REPORT_PATH: &str = "/work/gitleaks.json";
 /// execution record so a finding stays traceable to its reader.
 pub const GITLEAKS_PARSER: &str = "gitleaks-json-v1";
 /// The pinned OSV-Scanner image: dependency vulnerabilities, never `latest`.
-pub const OSV_IMAGE: &str = "ghcr.io/google/osv-scanner:v2.2.4";
+pub const OSV_IMAGE: &str = "ghcr.io/google/osv-scanner:v2.7.0";
 /// Container path of the OSV JSON artifact, same file-handshake as gitleaks.
 pub const OSV_REPORT_PATH: &str = "/work/osv.json";
 /// Parser for the OSV artifact.
@@ -267,7 +267,7 @@ impl Scanner {
     pub fn gitleaks() -> Self {
         Self {
             name: SCANNER_NAME,
-            version: "8.18.4",
+            version: "8.30.1",
             mode: SCANNER_MODE,
             image: GITLEAKS_IMAGE,
             entrypoint: Some("sh"),
@@ -325,7 +325,7 @@ impl Scanner {
     fn osv_inner(proxy: Option<&str>) -> Self {
         Self {
             name: OSV_SCANNER_NAME,
-            version: "2.2.4",
+            version: "2.7.0",
             mode: OSV_SCANNER_MODE,
             image: OSV_IMAGE,
             entrypoint: Some("sh"),

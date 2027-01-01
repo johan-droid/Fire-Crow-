@@ -10,7 +10,7 @@ services:
     dockerContext: .
     region: oregon
     plan: free
-    healthCheckPath: /health
+    healthCheckPath: /api/v1/health/ready
     # PORT is intentionally NOT pinned here: Render injects the runtime port
     # into the container environment, and the Rust service reads it via the
     # `config` crate's prefix-less Environment source (backend/src/config.rs
@@ -79,12 +79,13 @@ services:
         sync: false
       - key: GITHUB_CLIENT_SECRET
         sync: false
-      # Render Free has no Docker daemon. Run the Docker-free native engine
-      # packaged in backend/Dockerfile (native Rust + Gitleaks 8.30.1 +
-      # OSV-Scanner 2.7.0 when OSV_EGRESS_PROXY is configured) sequentially
-      # with resource-aware admission control. Process-level isolation only.
-      # Semgrep and Trivy (opt-in INSTALL_TRIVY=true) are NOT bundled in the
-      # default free-tier image due to memory/disk constraints on 512 MB.
+      # Render Free has no Docker daemon (512 MB RAM total). Default image
+      # runs the Docker-free native engine: Native Rust + Gitleaks 8.30.1 +
+      # OSV-Scanner 2.7.0 (when OSV_EGRESS_PROXY is configured). Process-level
+      # isolation only (NO filesystem/network namespaces; weaker than Docker).
+      # Semgrep (estimated 240 MB > SCANNER_MEMORY_BUDGET_MB=200) and Trivy
+      # (INSTALL_TRIVY=false by default) are NOT bundled on Render Free and
+      # report unavailable / partial coverage — never clean.
       - key: SCANNER_EXECUTION_MODE
         value: "native"
       # Required for OSV-Scanner in native mode; OSV fails closed when unset.

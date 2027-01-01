@@ -122,10 +122,10 @@ ENV CONTAINER=true
 EXPOSE 8000
 
 # Shell form (not exec/JSON form) so $PORT expands at container runtime:
-# the probe follows wherever the platform told the app to listen. Render's
-# own healthCheckPath (/health, see render.yaml) probes independently of this.
+# probes /api/v1/health/ready so DB outages or missing/unvalidated security
+# invariants fail the health check (HTTP 503) rather than reporting healthy.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
-  CMD sh -c 'curl -f http://localhost:${PORT:-8000}/health || exit 1'
+  CMD sh -c 'curl -f http://localhost:${PORT:-8000}/api/v1/health/ready || exit 1'
 
 # Phase A (F1): never root. Port 8000 needs no privilege; the workspace the
 # backend writes to is owned by this user (see above).

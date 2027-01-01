@@ -32,8 +32,18 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     env:
       DATABASE_URL: postgres://firecrow:firecrow_ci_password@127.0.0.1:5432/firecrow
+      TEST_REDIS_URL: redis://127.0.0.1:6379
     defaults:
       run:
         working-directory: backend
@@ -88,6 +98,8 @@ jobs:
             --test auth_rate_limits \
             --test csrf_origin_policy \
             --test deletion_lifecycle \
+            --test closure_invariants \
+            --test redis_security \
             --test docker_free_scanners \
             --test exchange_code_atomicity \
             --test exchange_log_redaction \
@@ -196,3 +208,20 @@ jobs:
           printf 'POSTGRES_PASSWORD=fake\nREDIS_PASSWORD=fake\nSECRET_KEY=%s\nENCRYPTION_KEY=%s\n' "$(openssl rand -base64 48)" "$(openssl rand -base64 48)" > .env
           docker compose config -q
           rm -f .env
+
+  docker-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: backend
+            dockerfile: backend/Dockerfile
+          - name: egress-proxy
+            dockerfile: Dockerfile.egress-proxy
+          - name: authz-plugin
+            dockerfile: Dockerfile.authz-plugin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.name }} image
+        run: docker build --file "${{ matrix.dockerfile }}" --tag "firecrow-${{ matrix.name }}:ci" .

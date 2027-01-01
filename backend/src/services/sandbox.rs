@@ -617,8 +617,8 @@ pub fn validate_pinned_image(image: &str) -> Result<()> {
 /// Nothing else gets egress because nothing stronger is representable.
 /// `none` scanners stay `none`: the internal network would be a widening.
 pub const APPROVED_SCANNER_EXECUTIONS: [(&str, NetworkMode); 3] = [
-    ("ghcr.io/gitleaks/gitleaks:v8.18.4", NetworkMode::None),
-    ("ghcr.io/google/osv-scanner:v2.2.4", NetworkMode::Filtered),
+    ("ghcr.io/gitleaks/gitleaks:v8.30.1", NetworkMode::None),
+    ("ghcr.io/google/osv-scanner:v2.7.0", NetworkMode::Filtered),
     ("semgrep/semgrep:1.96.0", NetworkMode::None),
 ];
 
@@ -1454,7 +1454,7 @@ mod cli_version_tests {
     #[test]
     fn assert_hardened_argv_rejects_volumes_from_forms() {
         let spec = super::SandboxSpec::new(
-            "ghcr.io/gitleaks/gitleaks:v8.18.4",
+            "ghcr.io/gitleaks/gitleaks:v8.30.1",
             vec!["detect".into()],
             vec![],
             30,

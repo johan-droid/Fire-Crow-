@@ -68,9 +68,9 @@ impl Scanner {
         Self {
             kind: ScannerKind::Gitleaks,
             name: "gitleaks".to_string(),
-            version: "8.18.4".to_string(),
+            version: "8.30.1".to_string(),
             mode: "secret".to_string(),
-            image: "ghcr.io/gitleaks/gitleaks:v8.18.4".to_string(),
+            image: "ghcr.io/gitleaks/gitleaks:v8.30.1".to_string(),
         }
     }
 }
