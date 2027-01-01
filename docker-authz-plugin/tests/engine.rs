@@ -647,6 +647,40 @@ fn fixture_cli_sandbox_shape_is_allowed() {
 }
 
 #[test]
+fn approved_new_tags_accepted_and_old_tags_rejected_on_wire() {
+    // Decode real base64 wire create payloads end-to-end via parse_request + decide:
+    // new pinned tags must be accepted; retired tags must be rejected.
+    fn with_image(image: &str, network: &str) -> String {
+        let mut body: Value = serde_json::from_str(&compliant_body()).unwrap();
+        body["Image"] = json!(image);
+        body["HostConfig"]["NetworkMode"] = json!(network);
+        create_req("", &serde_json::to_string(&body).unwrap())
+    }
+
+    for (img, net) in [
+        ("ghcr.io/gitleaks/gitleaks:v8.30.1", "none"),
+        ("ghcr.io/google/osv-scanner:v2.7.0", "scanners-internal"),
+    ] {
+        let req =
+            docker_authz_plugin::parse_request_bytes(with_image(img, net).as_bytes()).unwrap();
+        let d = plugin().decide(&req);
+        assert!(d.allow, "expected {img} allowed: {} ({})", d.rule, d.msg);
+        assert_eq!(d.rule, "create-allowed");
+    }
+
+    for (old, net) in [
+        ("ghcr.io/gitleaks/gitleaks:v8.18.4", "none"),
+        ("ghcr.io/google/osv-scanner:v2.2.4", "scanners-internal"),
+    ] {
+        let req =
+            docker_authz_plugin::parse_request_bytes(with_image(old, net).as_bytes()).unwrap();
+        let d = plugin().decide(&req);
+        assert!(!d.allow, "expected retired tag {old} rejected");
+        assert_eq!(d.rule, "create-image");
+    }
+}
+
+#[test]
 fn null_list_fields_mean_none_but_mistyped_non_null_denied() {
     // Docker's canonical encoding of "no additions" for nullable list fields
     // is JSON null (wire-captured). Null and [] are equivalent to absent and
