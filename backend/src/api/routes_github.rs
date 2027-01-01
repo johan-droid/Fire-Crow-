@@ -109,7 +109,21 @@ pub async fn github_webhook(
             "ignored",
         )),
     };
-    let (response, outcome) = outcome?;
+    let (response, outcome) = match outcome {
+        Ok(res) => res,
+        Err(err) => {
+            if let Err(mark_err) =
+                mark_webhook_outcome(state.pool(), delivery_id, "failed_transient").await
+            {
+                tracing::error!(
+                    delivery_id = %delivery_id,
+                    error = %mark_err,
+                    "Failed to mark webhook delivery outcome as failed_transient"
+                );
+            }
+            return Err(err);
+        }
+    };
     mark_webhook_outcome(state.pool(), delivery_id, outcome).await?;
     Ok(response)
 }
@@ -224,6 +238,18 @@ async fn handle_revision_event(
             Some(row) if !row.suspended => row.installed_by_user_id.clone(),
             _ => return ignored("push installation is unknown or suspended"),
         };
+
+    // HIGH-04: never queue webhook-triggered jobs for deactivated or deleted owners.
+    let owner_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_active = true AND deleted_at IS NULL)",
+    )
+    .bind(&installer)
+    .fetch_one(state.pool())
+    .await
+    .map_err(AppError::Database)?;
+    if !owner_active {
+        return ignored("installation owner account is inactive or deleted");
+    }
 
     let authorized = authorize_installation_repo(
         state.pool(),
@@ -430,7 +456,7 @@ async fn handle_installation_event(
                 "processed",
             ))
         }
-        "created" | "new_permissions_accepted" => {
+        "created" => {
             let installation = payload.get("installation").expect("checked above");
             let account = installation
                 .get("account")
@@ -444,20 +470,32 @@ async fn handle_installation_event(
                 })?;
             let account_login = account.get("login").and_then(|v| v.as_str()).unwrap_or("");
             let account_type = account.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            // The installing GitHub user, resolved to the Fire Crow account
-            // linked by OAuth. No link, no owner, no row.
+            // The installing GitHub user, resolved to the active, non-deleted
+            // Fire Crow account linked by OAuth. No link, no owner, no row.
             let sender_github_id = payload
                 .get("sender")
                 .and_then(|v| v.get("id"))
                 .and_then(|v| v.as_i64())
+                .filter(|id| *id > 0)
                 .map(|id| id.to_string())
                 .unwrap_or_default();
-            let installer: Option<(String,)> =
-                sqlx::query_as("SELECT id FROM users WHERE github_id = $1")
-                    .bind(&sender_github_id)
-                    .fetch_optional(pool)
-                    .await
-                    .map_err(AppError::Database)?;
+            if sender_github_id.is_empty() {
+                return Ok((
+                    Json(serde_json::json!({
+                        "status": "acknowledged",
+                        "registered": false,
+                        "reason": "installing GitHub account is not linked to a Fire Crow user",
+                    })),
+                    "ignored",
+                ));
+            }
+            let installer: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM users WHERE github_id = $1 AND is_active = true AND deleted_at IS NULL",
+            )
+            .bind(&sender_github_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(AppError::Database)?;
             let Some((installer,)) = installer.filter(|(id,)| !id.is_empty()) else {
                 return Ok((
                     Json(serde_json::json!({
@@ -480,6 +518,48 @@ async fn handle_installation_event(
             Ok((
                 Json(serde_json::json!({
                     "status": "installed",
+                    "registered": true,
+                })),
+                "processed",
+            ))
+        }
+        "new_permissions_accepted" => {
+            // HIGH-04: never overwrite installed_by_user_id on an existing
+            // installation when permissions are updated.
+            let installation = payload.get("installation").expect("checked above");
+            let account = installation
+                .get("account")
+                .ok_or_else(|| AppError::BadRequest("installation event has no account".into()))?;
+            let account_id = account
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .filter(|id| *id > 0)
+                .ok_or_else(|| {
+                    AppError::BadRequest("installation event has no account ID".into())
+                })?;
+            let account_login = account.get("login").and_then(|v| v.as_str()).unwrap_or("");
+            let account_type = account.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let updated = crate::services::github_app::update_installation_metadata(
+                pool,
+                installation_id,
+                account_id,
+                account_login,
+                account_type,
+            )
+            .await?;
+            if updated.is_none() {
+                return Ok((
+                    Json(serde_json::json!({
+                        "status": "ignored",
+                        "registered": false,
+                        "reason": "installation is not registered",
+                    })),
+                    "ignored",
+                ));
+            }
+            Ok((
+                Json(serde_json::json!({
+                    "status": "permissions_updated",
                     "registered": true,
                 })),
                 "processed",
@@ -517,6 +597,19 @@ async fn handle_installation_repositories_event(
         .ok_or_else(|| {
             AppError::BadRequest("installation_repositories event has no installation ID".into())
         })?;
+    // MED-17: ignore events for unknown installations rather than hitting an FK 500.
+    if crate::services::github_app::get_installation(pool, installation_id)
+        .await?
+        .is_none()
+    {
+        return Ok((
+            Json(serde_json::json!({
+                "status": "ignored",
+                "reason": "installation is not registered",
+            })),
+            "ignored",
+        ));
+    }
     let key = if action == "removed" {
         "repositories_removed"
     } else {

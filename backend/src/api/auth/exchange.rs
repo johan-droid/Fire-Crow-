@@ -22,22 +22,33 @@ pub async fn exchange_token(
             .await?
             .ok_or_else(|| AppError::BadRequest("Invalid or expired exchange code".into()))?;
 
-    let db_user: Option<crate::models::User> = sqlx::query_as("SELECT * FROM users WHERE id = $1")
-        .bind(&user_id)
-        .fetch_optional(state.pool())
-        .await
-        .map_err(AppError::Database)?;
-    let tenant_id = db_user
-        .as_ref()
-        .and_then(|u| u.tenant_id.clone())
-        .unwrap_or_default();
+    type ExchangeUserRow = (
+        bool,
+        Option<chrono::NaiveDateTime>,
+        bool,
+        Option<String>,
+        Option<String>,
+    );
+    let db_user: Option<ExchangeUserRow> = sqlx::query_as(
+        "SELECT is_active, deleted_at, mfa_enabled, tenant_id, email FROM users WHERE id = $1",
+    )
+    .bind(&user_id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(AppError::Database)?;
+    let Some((is_active, deleted_at, user_mfa_enabled, tenant_opt, email)) = db_user else {
+        return Err(AppError::InvalidCredentials);
+    };
+    if !is_active || deleted_at.is_some() {
+        return Err(AppError::Forbidden("Account is deactivated".into()));
+    }
+    let tenant_id = tenant_opt.unwrap_or_default();
 
     // P0-A (ZT-01-1 / ZT-01-5): cookies only; tokens are never echoed in the
     // body. An exchange code is only a *first* factor (it proves the caller
     // completed the upstream OAuth step), so an MFA-enabled account must still
     // redeem a second factor before a session is minted — otherwise GitHub
     // login would bypass TOTP entirely. Mirrors the login() MFA branch.
-    let user_mfa_enabled = db_user.as_ref().map(|u| u.mfa_enabled).unwrap_or(false);
     if user_mfa_enabled {
         let (challenge, _) = crate::services::auth::create_mfa_challenge_token(
             &user_id,
@@ -45,7 +56,7 @@ pub async fn exchange_token(
             &state.settings().secret_key,
             &tenant_id,
         )?;
-        let _ = crate::services::security_log::record_security_event(
+        if let Err(e) = crate::services::security_log::record_security_event(
             state.pool(),
             Some(&user_id),
             None,
@@ -53,7 +64,13 @@ pub async fn exchange_token(
             Some("{\"via\":\"exchange\"}"),
             None,
         )
-        .await;
+        .await
+        {
+            tracing::error!(
+                "Failed to record mfa_challenge_issued security event for {}: {e}",
+                user_id
+            );
+        }
         return Ok((
             jar,
             Json(serde_json::json!({
@@ -64,9 +81,9 @@ pub async fn exchange_token(
         ));
     }
 
-    // `session_response` mints the shared-family token pair and both cookies.
-    let email = db_user.as_ref().and_then(|u| u.email.clone());
-    session_response(&state, jar, &user_id, &username, &tenant_id, email)
+    // `session_response` mints the shared-family token pair, records the session
+    // family in `user_sessions`, and sets both cookies.
+    session_response(&state, jar, &user_id, &username, &tenant_id, email).await
 }
 
 pub async fn refresh_token(
@@ -96,38 +113,69 @@ pub async fn refresh_token(
     )
     .await?;
 
-    // Rotation retires the whole predecessor family (including the previous
-    // access token, which shares it since V2) with a TTL covering the
-    // longest-lived token the family can hold.
-    let old_family = claims.claims.token_family.clone();
-    let family_ttl = crate::services::auth::REFRESH_TOKEN_TTL_SECONDS + 3600;
-    if let Some(redis) = state.redis() {
-        let _ = crate::services::auth::revoke_token_family(redis, &old_family, family_ttl).await;
+    // Verify the account is still active and not deleted, and refresh tenant_id
+    // from the database rather than trusting a potentially stale claim.
+    let user_row: Option<(bool, Option<chrono::NaiveDateTime>, Option<String>)> =
+        sqlx::query_as("SELECT is_active, deleted_at, tenant_id FROM users WHERE id = $1")
+            .bind(&claims.claims.sub)
+            .fetch_optional(state.pool())
+            .await
+            .map_err(AppError::Database)?;
+    let Some((is_active, deleted_at, tenant_opt)) = user_row else {
+        return Err(AppError::InvalidCredentials);
+    };
+    if !is_active || deleted_at.is_some() {
+        return Err(AppError::Forbidden("Account is deactivated".into()));
     }
-    let _ = crate::services::auth::revoke_token_in_db(
-        state.pool(),
-        &claims.claims.jti,
-        &old_family,
-        family_ttl,
-    )
-    .await;
 
-    let new_family = uuid::Uuid::new_v4().to_string();
-    let tenant_id = claims.claims.tenant_id.clone();
-    let (access_token_str, _) = crate::services::auth::create_access_token(
+    // HIGH-01: preserve `token_family` across rotations so replaying an older
+    // refresh token from this chain triggers family-wide revocation in
+    // `consume_refresh_token`, invalidating the active successor session too.
+    // The predecessor refresh `jti` was already consumed durably by
+    // `consume_refresh_token`; extend the `user_sessions` expiry in place.
+    let token_family = claims.claims.token_family.clone();
+    let new_expires_at = chrono::Utc::now().naive_utc()
+        + chrono::Duration::seconds(crate::services::auth::REFRESH_TOKEN_TTL_SECONDS);
+    let updated = sqlx::query(
+        "UPDATE user_sessions SET expires_at = $1 WHERE token_family = $2 AND is_revoked = false",
+    )
+    .bind(new_expires_at)
+    .bind(&token_family)
+    .execute(state.pool())
+    .await
+    .map_err(AppError::Database)?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::TokenRevoked);
+    }
+
+    let tenant_id = tenant_opt.unwrap_or_default();
+    // Propagate session assurance strictly from the validated refresh token:
+    // refresh rotation never upgrades `mfa_verified` from false to true.
+    let amr = if claims.claims.amr.is_empty() {
+        vec!["pwd".into()]
+    } else {
+        claims.claims.amr.clone()
+    };
+    let (access_token_str, _) = crate::services::auth::create_access_token_with_assurance(
         &claims.claims.sub,
         &claims.claims.username,
         &state.settings().secret_key,
         &tenant_id,
-        &new_family,
+        &token_family,
         state.settings().jwt_access_token_expire_minutes,
+        amr.clone(),
+        claims.claims.mfa_verified,
+        claims.claims.auth_time,
     )?;
-    let (refresh_token_str, _) = crate::services::auth::create_refresh_token(
+    let (refresh_token_str, _) = crate::services::auth::create_refresh_token_with_assurance(
         &claims.claims.sub,
         &claims.claims.username,
         &state.settings().secret_key,
         &tenant_id,
-        &new_family,
+        &token_family,
+        amr,
+        claims.claims.mfa_verified,
+        claims.claims.auth_time,
     )?;
 
     let cookie_name = state.settings().auth_cookie_name.clone();
@@ -177,17 +225,20 @@ pub async fn request_account_deletion(
         state.settings(),
     )
     .await?;
-    let base = state.settings().backend_base_url.trim_end_matches('/');
+    let frontend = state.settings().frontend_url.trim_end_matches('/');
     Ok(Json(serde_json::json!({
         "status": "requested",
         "deadline": deadline,
-        "cancel_url": format!("{}/auth/account/deletion-cancel?token={}", base, token),
+        "cancel_url": format!("{}/account/deletion-cancel?token={}", frontend, token),
     })))
 }
 
 /// Cancel a deletion request. The `token` is a single-purpose capability bound
 /// to the request; it must belong to the authenticated account and the request
 /// must still be `requested`.
+///
+/// Accepts `token` from the JSON request body (`{"token": "..."}`), falling
+/// back to the `?token=...` query parameter for backward compatibility.
 ///
 /// This is a POST (state-changing), so it is CSRF-protected and cannot be
 /// triggered by merely loading a link. The email confirmation link opens a
@@ -196,14 +247,23 @@ pub async fn request_account_deletion(
 pub async fn cancel_account_deletion(
     State(state): State<Arc<crate::AppState>>,
     user: crate::middleware::auth::AuthenticatedUser,
-    Query(params): Query<CancelDeletionParams>,
+    Query(params): Query<OptionalCancelDeletionParams>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>> {
-    let cancelled = crate::services::deletion_lifecycle::cancel_deletion(
-        state.pool(),
-        &user.user_id,
-        &params.token,
-    )
-    .await?;
+    let body_token = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<CancelDeletionParams>(&body)
+            .ok()
+            .map(|p| p.token)
+    };
+    let token = body_token
+        .or(params.token)
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("Missing cancellation token".into()))?;
+    let cancelled =
+        crate::services::deletion_lifecycle::cancel_deletion(state.pool(), &user.user_id, &token)
+            .await?;
     Ok(Json(serde_json::json!({
         "status": if cancelled { "cancelled" } else { "not_found" },
     })))
@@ -212,6 +272,11 @@ pub async fn cancel_account_deletion(
 #[derive(serde::Deserialize)]
 pub struct CancelDeletionParams {
     pub token: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct OptionalCancelDeletionParams {
+    pub token: Option<String>,
 }
 
 /// Resend delivery webhook.
@@ -255,7 +320,12 @@ pub async fn resend_webhook(
         .map_err(|_| AppError::BadRequest("Unable to read webhook body".into()))?
         .to_vec();
 
-    if !verify_resend_signature(secret, signature, &body_bytes) {
+    if !verify_resend_signature_at(
+        secret,
+        signature,
+        &body_bytes,
+        chrono::Utc::now().timestamp(),
+    ) {
         return Err(AppError::BadRequest(
             "Invalid Resend webhook signature".into(),
         ));
@@ -297,6 +367,31 @@ pub async fn resend_webhook(
     Ok(Json(serde_json::json!({"status": "processed"})))
 }
 
+/// Maximum allowed clock skew / replay window for Resend webhook timestamps.
+const RESEND_WEBHOOK_MAX_SKEW_SECONDS: i64 = 300;
+
+/// Verify a Resend webhook signature and enforce a ±300 second timestamp window.
+pub(crate) fn verify_resend_signature_at(
+    secret: &str,
+    signature: &str,
+    body: &[u8],
+    now_ts: i64,
+) -> bool {
+    let Some((timestamp, _)) = parse_resend_signature(signature) else {
+        return false;
+    };
+    let Ok(ts) = timestamp.parse::<i64>() else {
+        return false;
+    };
+    let Some(delta) = now_ts.checked_sub(ts) else {
+        return false;
+    };
+    if delta.saturating_abs() > RESEND_WEBHOOK_MAX_SKEW_SECONDS {
+        return false;
+    }
+    verify_resend_signature(secret, signature, body)
+}
+
 /// Verify a Resend webhook signature.
 ///
 /// Expects `Resend-Signature: t=<timestamp>,v1=<hex>` where `v1` is
@@ -334,3 +429,59 @@ pub(crate) fn parse_resend_signature(signature: &str) -> Option<(&str, &str)> {
 
 /// HMAC-SHA256 type alias for webhook verification.
 type HmacSha256 = Hmac<Sha256>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sign(secret: &str, timestamp: &str, body: &[u8]) -> String {
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC key");
+        mac.update(timestamp.as_bytes());
+        mac.update(b".");
+        mac.update(body);
+        format!(
+            "t={timestamp},v1={}",
+            hex::encode(mac.finalize().into_bytes())
+        )
+    }
+
+    #[test]
+    fn resend_timestamp_within_window_is_accepted() {
+        let now = 1_750_000_000;
+        let body = br#"{"type":"email.delivered","data":{"id":"msg_1"}}"#;
+        let sig = sign("whsec_test", &(now - 299).to_string(), body);
+        assert!(verify_resend_signature_at("whsec_test", &sig, body, now));
+
+        let sig_future = sign("whsec_test", &(now + 300).to_string(), body);
+        assert!(verify_resend_signature_at(
+            "whsec_test",
+            &sig_future,
+            body,
+            now
+        ));
+    }
+
+    #[test]
+    fn resend_timestamp_outside_window_or_invalid_is_rejected() {
+        let now = 1_750_000_000;
+        let body = br#"{"type":"email.delivered","data":{"id":"msg_1"}}"#;
+        let stale = sign("whsec_test", &(now - 301).to_string(), body);
+        assert!(!verify_resend_signature_at("whsec_test", &stale, body, now));
+
+        let too_future = sign("whsec_test", &(now + 301).to_string(), body);
+        assert!(!verify_resend_signature_at(
+            "whsec_test",
+            &too_future,
+            body,
+            now
+        ));
+
+        let bad_ts = sign("whsec_test", "not-a-timestamp", body);
+        assert!(!verify_resend_signature_at(
+            "whsec_test",
+            &bad_ts,
+            body,
+            now
+        ));
+    }
+}

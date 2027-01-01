@@ -200,10 +200,14 @@ async fn accepted_message_sends_the_documented_request_shape() {
         req.authorization.as_deref(),
         Some(format!("Bearer {API_KEY}").as_str())
     );
-    assert_eq!(
-        req.idempotency_key.as_deref(),
-        Some("firecrow-email-exec-42-2"),
-        "the key is derived from the artifact's execution identity, not request input"
+    let key = req
+        .idempotency_key
+        .as_deref()
+        .expect("idempotency key header must be present");
+    assert!(
+        key.starts_with("firecrow-email-exec-42-2-v1-")
+            && key.len() == "firecrow-email-exec-42-2-v1-".len() + 16,
+        "expected versioned + recipient-scoped key, got {key:?}"
     );
     assert!(
         req.content_type

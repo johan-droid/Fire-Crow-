@@ -46,8 +46,17 @@ const DEFAULT_PORT: u16 = 3128;
 const MAX_HEAD_BYTES: usize = 8192;
 /// Time allowed for the client to send its CONNECT head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time allowed for an in-proxy blocking DNS resolution.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Per-candidate TCP connect timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total wall-clock TCP connect budget across all validated candidates.
+const TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default tunnel wall-clock timeout, aligned with `OSV_TIMEOUT_SECS`.
+const DEFAULT_TUNNEL_TIMEOUT_SECS: u64 = 300;
+/// Maximum allowed tunnel timeout override (1 hour).
+const MAX_TUNNEL_TIMEOUT_SECS: u64 = 3600;
 
 /// Bound on concurrent proxied connections. A compromised scanner (the only
 /// client) must not be able to grow proxy memory without bound by opening
@@ -55,13 +64,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// closed. `pids_limit` constrains processes, not tasks — this constrains
 /// tasks.
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Dedicated smaller bound on concurrent blocking DNS resolutions so slow DNS
+/// cannot exhaust all connection permits or starve the blocking thread pool.
+const MAX_CONCURRENT_DNS: usize = 16;
+
+fn tunnel_timeout_from_raw(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_TUNNEL_TIMEOUT_SECS)
+        .min(MAX_TUNNEL_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
 
 /// Tunables, so tests can shrink the waits without touching production
 /// defaults. Only timeouts and caps — never policy.
 #[derive(Debug, Clone, Copy)]
 struct ProxyConfig {
     head_timeout: Duration,
+    dns_timeout: Duration,
     connect_timeout: Duration,
+    tunnel_timeout: Duration,
     max_head_bytes: usize,
 }
 
@@ -69,7 +92,11 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             head_timeout: HEAD_TIMEOUT,
+            dns_timeout: DNS_TIMEOUT,
             connect_timeout: CONNECT_TIMEOUT,
+            tunnel_timeout: tunnel_timeout_from_raw(
+                std::env::var("OSV_TIMEOUT_SECS").ok().as_deref(),
+            ),
             max_head_bytes: MAX_HEAD_BYTES,
         }
     }
@@ -226,9 +253,15 @@ async fn connect_pinned(
     validated: &[IpAddr],
     connect_timeout: Duration,
 ) -> Result<TcpStream, ()> {
+    let deadline = tokio::time::Instant::now() + TOTAL_CONNECT_TIMEOUT;
     for ip in validated {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let budget = connect_timeout.min(remaining);
         let target = SocketAddr::new(*ip, port);
-        match tokio::time::timeout(connect_timeout, TcpStream::connect(target)).await {
+        match tokio::time::timeout(budget, TcpStream::connect(target)).await {
             Ok(Ok(upstream)) => return Ok(upstream),
             // Connection refusal, timeout, or any other failure: the next
             // VALIDATED candidate may still serve. Nothing is re-resolved.
@@ -236,6 +269,37 @@ async fn connect_pinned(
         }
     }
     Err(())
+}
+
+/// Read a single UTF-8 line up to `max_bytes` so a client sending bytes with
+/// no `\n` cannot grow the buffer without bound.
+async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, ()> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await.map_err(|_| ())?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max_bytes {
+                return Err(());
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = buf.len();
+        if out.len() + take > max_bytes {
+            return Err(());
+        }
+        out.extend_from_slice(buf);
+        reader.consume(take);
+    }
+    String::from_utf8(out).map_err(|_| ())
 }
 
 async fn respond(mut stream: TcpStream, status: &str) {
@@ -253,6 +317,7 @@ async fn respond(mut stream: TcpStream, status: &str) {
 async fn serve_connection(
     stream: TcpStream,
     resolve: impl Fn(&str) -> Result<Vec<IpAddr>, ResolveError> + Send + Sync + 'static,
+    dns_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     config: ProxyConfig,
 ) {
     let peer = stream
@@ -267,18 +332,14 @@ async fn serve_connection(
     // (no keep-alive is implemented).
     let mut reader = BufReader::new(stream);
     let mut request_line: Option<String> = None;
-    let mut total = 0usize;
+    let mut remaining = config.max_head_bytes;
     let read_head = async {
         loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await.map_err(|_| ())?;
-            if n == 0 {
+            let line = read_line_bounded(&mut reader, remaining).await?;
+            if line.is_empty() {
                 return Err(());
             }
-            total += n;
-            if total > config.max_head_bytes {
-                return Err(());
-            }
+            remaining -= line.len();
             if request_line.is_none() {
                 request_line = Some(line.trim_end().to_string());
             }
@@ -311,9 +372,29 @@ async fn serve_connection(
     }
     let resolved = {
         let host_for_dns = host.clone();
-        tokio::task::spawn_blocking(move || resolve(&host_for_dns))
-            .await
-            .unwrap_or(Err(ResolveError::Failed))
+        let dns_permit =
+            match tokio::time::timeout(config.dns_timeout, dns_semaphore.acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    eprintln!("deny {host}:{port} from {peer}: DNS concurrency limit/timeout");
+                    respond(reader.into_inner(), "HTTP/1.1 403 Forbidden").await;
+                    return;
+                }
+            };
+        match tokio::time::timeout(
+            config.dns_timeout,
+            tokio::task::spawn_blocking(move || {
+                // Hold permit until the blocking DNS call returns so timed-out
+                // calls cannot pile up unboundedly on the blocking pool.
+                let _permit = dns_permit;
+                resolve(&host_for_dns)
+            }),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            _ => Err(ResolveError::Failed),
+        }
     };
     let validated = match check_candidates(resolved) {
         Ok(addrs) => addrs,
@@ -336,7 +417,7 @@ async fn serve_connection(
                 .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 .await;
             let _ = tokio::time::timeout(
-                Duration::from_secs(60),
+                config.tunnel_timeout,
                 tokio::io::copy_bidirectional(&mut client, &mut upstream),
             )
             .await;
@@ -370,20 +451,28 @@ async fn main() {
     // IPv4-only bind: the compose internal network is an IPv4 /16, so there
     // is no v6 listener to add. Revisit if the topology ever goes dual-stack.
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let dns_semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS));
+    let config = ProxyConfig::default();
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
         let semaphore = semaphore.clone();
-        tokio::spawn(handle_accept(stream, semaphore));
+        let dns_semaphore = dns_semaphore.clone();
+        tokio::spawn(handle_accept(stream, semaphore, dns_semaphore, config));
     }
 }
 
 /// One accepted connection under the concurrency bound. Excess connections
 /// are refused with 503 and closed — never queued unboundedly.
-async fn handle_accept(stream: TcpStream, semaphore: std::sync::Arc<tokio::sync::Semaphore>) {
+async fn handle_accept(
+    stream: TcpStream,
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    dns_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    config: ProxyConfig,
+) {
     match semaphore.try_acquire_owned() {
-        Ok(_permit) => serve_connection(stream, system_resolve, ProxyConfig::default()).await,
+        Ok(_permit) => serve_connection(stream, system_resolve, dns_semaphore, config).await,
         Err(_) => {
             eprintln!("overload: refusing excess connection");
             respond(stream, "HTTP/1.1 503 Service Unavailable").await;
@@ -410,7 +499,9 @@ mod proxy_tests {
     fn test_config() -> ProxyConfig {
         ProxyConfig {
             head_timeout: Duration::from_secs(5),
+            dns_timeout: Duration::from_secs(2),
             connect_timeout: Duration::from_millis(300),
+            tunnel_timeout: Duration::from_secs(DEFAULT_TUNNEL_TIMEOUT_SECS),
             max_head_bytes: MAX_HEAD_BYTES,
         }
     }
@@ -605,7 +696,8 @@ mod proxy_tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            serve_connection(stream, resolve, test_config()).await;
+            let dns_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS));
+            serve_connection(stream, resolve, dns_sem, test_config()).await;
         });
         let mut client = TcpStream::connect(addr).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -701,6 +793,7 @@ mod proxy_tests {
     async fn excess_connections_are_refused_with_503() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let semaphore = Arc::new(tokio::sync::Semaphore::new(2));
+        let dns_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -709,7 +802,13 @@ mod proxy_tests {
                     return;
                 };
                 let semaphore = semaphore.clone();
-                tokio::spawn(handle_accept(stream, semaphore));
+                let dns_semaphore = dns_semaphore.clone();
+                tokio::spawn(handle_accept(
+                    stream,
+                    semaphore,
+                    dns_semaphore,
+                    test_config(),
+                ));
             }
         });
         // Hold both permits with idle connections (no CONNECT sent; the
@@ -885,5 +984,85 @@ mod proxy_tests {
             "mixed answer must deny the whole request: {response:?}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one resolution, then deny");
+    }
+
+    #[tokio::test]
+    async fn read_line_bounded_enforces_byte_limit_without_newline() {
+        let data = b"A".repeat(64);
+        let mut cursor = std::io::Cursor::new(data);
+        assert!(
+            read_line_bounded(&mut cursor, 32).await.is_err(),
+            "line without newline exceeding cap must error"
+        );
+
+        let exact = b"hello\nworld\n";
+        let mut cursor = std::io::Cursor::new(&exact[..]);
+        assert_eq!(read_line_bounded(&mut cursor, 6).await.unwrap(), "hello\n");
+        assert!(
+            read_line_bounded(&mut cursor, 5).await.is_err(),
+            "second line of 6 bytes must exceed cap of 5"
+        );
+
+        let mut empty = std::io::Cursor::new(b"");
+        assert_eq!(read_line_bounded(&mut empty, 16).await.unwrap(), "");
+
+        let invalid_utf8 = [0xffu8, 0xfe, b'\n'];
+        let mut cursor = std::io::Cursor::new(&invalid_utf8[..]);
+        assert!(read_line_bounded(&mut cursor, 16).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn slow_dns_times_out_and_returns_403() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = ProxyConfig {
+            dns_timeout: Duration::from_millis(100),
+            ..test_config()
+        };
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let dns_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS));
+            serve_connection(
+                stream,
+                |_: &str| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    ok_ips(vec![PUBLIC])
+                },
+                dns_sem,
+                cfg,
+            )
+            .await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        client
+            .write_all(b"CONNECT api.osv.dev:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("DNS timeout must answer promptly")
+            .expect("readable");
+        let response = String::from_utf8_lossy(&buf[..n]);
+        assert!(response.starts_with("HTTP/1.1 403"), "got: {response:?}");
+    }
+
+    #[test]
+    fn tunnel_timeout_defaults_to_osv_budget_and_clamps() {
+        assert_eq!(tunnel_timeout_from_raw(None), Duration::from_secs(300));
+        assert_eq!(tunnel_timeout_from_raw(Some("0")), Duration::from_secs(300));
+        assert_eq!(
+            tunnel_timeout_from_raw(Some("bad")),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            tunnel_timeout_from_raw(Some("120")),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            tunnel_timeout_from_raw(Some("99999")),
+            Duration::from_secs(3600)
+        );
     }
 }

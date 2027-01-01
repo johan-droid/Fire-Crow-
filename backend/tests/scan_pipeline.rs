@@ -399,8 +399,8 @@ async fn cancelled_running_job_ends_cancelled(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn late_failure_does_not_overwrite_a_completed_job(pool: PgPool) {
     let user = support::seed_user(&pool, "late").await;
-    let job = support::seed_job(&pool, &user.id, "completed").await;
-    sqlx::query("UPDATE audit_jobs SET security_score=7.5 WHERE id=$1")
+    let job = support::seed_job(&pool, &user.id, "running").await;
+    sqlx::query("UPDATE audit_jobs SET security_score=7.5, status='completed', finished_at=NOW() WHERE id=$1")
         .bind(&job)
         .execute(&pool)
         .await

@@ -395,6 +395,7 @@ fn tarball_url_uses_the_configured_base() {
 async fn mocked_fetch_captures_metadata_snapshot_and_tree() {
     let _guard = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", server.uri());
 
     Mock::given(method("GET"))
@@ -464,6 +465,7 @@ async fn a_pinned_sha_skips_branch_resolution_and_uses_the_snapshot() {
 
     let _guard = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", server.uri());
 
     Mock::given(method("GET"))
@@ -511,6 +513,7 @@ async fn a_pinned_sha_skips_branch_resolution_and_uses_the_snapshot() {
 async fn a_malformed_pin_fails_before_any_download() {
     let _guard = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", server.uri());
 
     Mock::given(method("GET"))

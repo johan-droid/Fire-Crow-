@@ -25,12 +25,15 @@ rules:
     patterns:
       - pattern-either:
           - pattern: $C.execute("..." + $X + "...")
+          - pattern: $C.execute("..." + $X)
           - pattern: $C.execute("..." % $X)
           - pattern: $C.execute("...".format(...))
           - pattern: $C.cursor.execute("..." + $X + "...")
+          - pattern: $C.cursor.execute("..." + $X)
           - pattern: $C.cursor.execute("..." % $X)
           - pattern: $C.cursor.execute("...".format(...))
           - pattern: $C.executemany("..." + $X + "...")
+          - pattern: $C.executemany("..." + $X)
           - pattern: $C.executemany("..." % $X)
     metadata:
       category: security

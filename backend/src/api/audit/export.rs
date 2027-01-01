@@ -48,15 +48,16 @@ pub async fn email_execution_report(
         ));
     };
 
-    let outcome = crate::orchestrator::delivery::deliver_execution_email(
-        state.pool(),
-        &job_id,
-        &execution_id,
-        &recipient,
-        &mailer,
-        &artifact,
-    )
-    .await?;
+    let (outcome, delivery_version) =
+        crate::orchestrator::delivery::deliver_execution_email_with_version(
+            state.pool(),
+            &job_id,
+            &execution_id,
+            &recipient,
+            &mailer,
+            &artifact,
+        )
+        .await?;
 
     let status = crate::orchestrator::delivery::delivery_state(
         state.pool(),
@@ -64,7 +65,7 @@ pub async fn email_execution_report(
             execution_id: execution_id.clone(),
             channel: crate::orchestrator::delivery::CHANNEL_EMAIL,
             destination_ref: recipient.clone(),
-            delivery_version: 1,
+            delivery_version,
         },
     )
     .await?;

@@ -64,9 +64,12 @@ services:
     # The plugin needs root to create the socket in /run/docker/plugins/.
     # In production it runs as a systemd service with minimal privileges.
     user: root
-    # No network — the plugin only listens on a local unix socket.
-    networks:
-      - default
+    # No network — the plugin only listens on a local unix socket (MED-09).
+    network_mode: none
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
 
   # Retained for backward compatibility during migration. In the full T1
   # topology this service is removed. The backend DOCKER_HOST points to
@@ -76,7 +79,7 @@ services:
     container_name: firecrow-docker-proxy
     restart: unless-stopped
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       LOG_LEVEL: warning
       POST: 1
@@ -140,7 +143,7 @@ services:
     # process itself needs no Linux capabilities.
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:

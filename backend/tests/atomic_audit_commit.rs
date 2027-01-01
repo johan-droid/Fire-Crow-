@@ -615,9 +615,10 @@ async fn retry_after_failure_succeeds_without_destroying_the_first_attempt(pool:
         &first,
         &Finalization {
             findings: vec![finding("first-attempt")],
-            job_status: "completed".into(),
-            coverage_complete: true,
-            security_score: Some(5.0),
+            job_status: "failed".into(),
+            coverage_complete: false,
+            coverage_status: "partial".into(),
+            security_score: None,
             ..completed(vec![])
         },
     )
@@ -664,7 +665,7 @@ async fn retry_after_failure_succeeds_without_destroying_the_first_attempt(pool:
     .unwrap();
     assert_eq!(
         attempts,
-        vec![(1, "completed".to_string()), (2, "completed".to_string())]
+        vec![(1, "failed".to_string()), (2, "completed".to_string())]
     );
 }
 
@@ -716,9 +717,10 @@ async fn retry_after_cancellation_and_after_timeout(pool: PgPool) {
         finalize_without_findings(&pool, &first, first_status, reason)
             .await
             .unwrap();
+        let finding_id = format!("f-1-{first_status}");
         let retry = begin_execution(&pool, &job).await.unwrap();
         assert_eq!(retry.attempt_number, 2, "retry after {first_status}");
-        finalize_execution(&pool, &retry, &completed(vec![finding("f-1")]))
+        finalize_execution(&pool, &retry, &completed(vec![finding(&finding_id)]))
             .await
             .unwrap();
 
@@ -817,19 +819,26 @@ async fn a_second_finalization_cannot_replace_the_first_executions_findings(pool
     // tries to finalize the same audit again.
     let job = seed_job(&pool, JobStatus::Running).await;
     let lease = begin_execution(&pool, &job).await.unwrap();
-    finalize_execution(&pool, &lease, &completed(vec![finding("original")]))
-        .await
-        .unwrap();
-
-    // A retry is a *new* execution and may add findings...
-    let retry = begin_execution(&pool, &job).await.unwrap();
     finalize_execution(
         &pool,
-        &retry,
-        &completed(vec![finding("original"), finding("retry-only")]),
+        &lease,
+        &Finalization {
+            job_status: "partial".into(),
+            coverage_status: "partial".into(),
+            coverage_complete: false,
+            security_score: None,
+            ..completed(vec![finding("original")])
+        },
     )
     .await
     .unwrap();
+
+    // A retry is a *new* execution and writes its own findings without
+    // mutating or re-parenting attempt 1's immutable finding.
+    let retry = begin_execution(&pool, &job).await.unwrap();
+    finalize_execution(&pool, &retry, &completed(vec![finding("retry-only")]))
+        .await
+        .unwrap();
     let ids: Vec<String> =
         sqlx::query_scalar("SELECT id FROM findings WHERE job_id=$1 ORDER BY id")
             .bind(&job)

@@ -9,6 +9,8 @@ use tokio::sync::broadcast;
 pub struct JobBroadcastEvent {
     pub job_id: String,
     pub user_id: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     pub status: String,
     pub job: Option<crate::schemas::audit_api::JobResponse>,
     pub phases: Option<Vec<crate::models::PhaseLedgerModel>>,

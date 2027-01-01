@@ -39,6 +39,24 @@ pub fn redact_json_value(val: &mut serde_json::Value) {
                     // `status_code` / `error_code` / `codec` stay useful while
                     // the credential itself is never logged.
                     || k_lower == "code"
+                    || k_lower == "codes"
+                    // HIGH-16: additional sensitive credential, session, and
+                    // connection-string fields.
+                    || k_lower.contains("oauth_code")
+                    || k_lower.contains("exchange_code")
+                    || k_lower.contains("mfa_code")
+                    || k_lower.contains("backup_code")
+                    || k_lower.contains("recovery_code")
+                    || k_lower.contains("totp")
+                    || k_lower.contains("otp")
+                    || k_lower.contains("jwt")
+                    || k_lower.contains("session")
+                    || k_lower.contains("csrf")
+                    || k_lower.contains("signature")
+                    || k_lower.contains("hmac")
+                    || k_lower.contains("dsn")
+                    || k_lower.contains("database_url")
+                    || k_lower.contains("redis_url")
                 {
                     *v = serde_json::Value::String("[REDACTED]".into());
                 } else {
@@ -51,8 +69,21 @@ pub fn redact_json_value(val: &mut serde_json::Value) {
                 redact_json_value(item);
             }
         }
-        serde_json::Value::String(s) if (s.starts_with("Bearer ") || s.starts_with("eyJ")) => {
+        serde_json::Value::String(s)
+            if (s.starts_with("Bearer ")
+                || s.starts_with("Basic ")
+                || s.starts_with("Token ")
+                || s.starts_with("eyJ")) =>
+        {
             *s = "[REDACTED_JWT_TOKEN]".to_string();
+        }
+        // HIGH-16: catch embedded provider tokens (ghp_/AKIA/AIza/DB URIs)
+        // inside non-matching JSON string fields without collapsing benign
+        // long text/hashes via the broad base64 fallback regex.
+        serde_json::Value::String(s)
+            if crate::services::redaction::contains_known_credential_assignment(s) =>
+        {
+            *s = crate::services::redaction::redact_text(s, 0);
         }
         _ => {}
     }
@@ -73,24 +104,70 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     // the query string would otherwise be logged verbatim.
     "client_secret",
     "api_key",
+    "session",
+    "session_id",
+    "jwt",
+    "id_token",
+    "oauth_token",
+    "csrf",
+    "csrf_token",
+    "sig",
+    "signature",
+    "key",
+    "apikey",
+    "email",
+    "otp",
+    "totp",
+    "mfa_code",
+    "mfa_token",
+    "recovery_code",
+    "backup_code",
+    "oauth_code",
+    "exchange_code",
+    "cancel_token",
+    "reset_token",
+    "api-key",
 ];
 
-/// Strips sensitive query-string values from a URI before it is logged.
+/// Removes C0/C1 control characters (including CR, LF, ESC) to prevent log injection.
+fn strip_control_chars(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Percent-decodes a query key (up to two passes for double-encoded bypasses).
+fn decode_query_key(key: &str) -> String {
+    let mut current = key.to_string();
+    for _ in 0..2 {
+        let decoded = percent_encoding::percent_decode_str(&current)
+            .decode_utf8_lossy()
+            .into_owned();
+        if decoded == current {
+            break;
+        }
+        current = decoded;
+    }
+    current
+}
+
+/// Strips sensitive query-string values and fragments from a URI before it is logged.
 ///
-/// Returns the URI unchanged when it has no query string. The path is never
-/// modified — only the *values* of sensitive keys are replaced, so the log stays
-/// useful for debugging while never containing a usable credential.
+/// Returns the URI unchanged when it has no query string, fragment, or control
+/// characters. The path is never modified — only the *values* of sensitive keys
+/// are replaced, so the log stays useful for debugging while never containing a
+/// usable credential.
 ///
 /// security_p0_1b: the audit logger must not write bearer tokens to disk.
 pub fn redact_uri_for_log(uri: &str) -> String {
-    let Some((path, query)) = uri.split_once('?') else {
-        return uri.to_string();
+    // Strip any URL fragment (`#access_token=...`) before logging.
+    let without_fragment = uri.split('#').next().unwrap_or(uri);
+    let Some((path, query)) = without_fragment.split_once('?') else {
+        return strip_control_chars(without_fragment);
     };
     if query.is_empty() {
-        return uri.to_string();
+        return strip_control_chars(without_fragment);
     }
 
-    let mut out = String::with_capacity(uri.len());
+    let mut out = String::with_capacity(without_fragment.len());
     out.push_str(path);
     out.push('?');
 
@@ -99,18 +176,23 @@ pub fn redact_uri_for_log(uri: &str) -> String {
             out.push('&');
         }
         match pair.split_once('=') {
-            Some((k, _))
+            Some((k, _)) => {
+                let normalized_key = decode_query_key(k);
+                let normalized_key = normalized_key.trim();
                 if SENSITIVE_QUERY_KEYS
                     .iter()
-                    .any(|sensitive| sensitive.eq_ignore_ascii_case(k)) =>
-            {
-                out.push_str(k);
-                out.push_str("=[REDACTED]");
+                    .any(|sensitive| sensitive.eq_ignore_ascii_case(normalized_key))
+                {
+                    out.push_str(k);
+                    out.push_str("=[REDACTED]");
+                } else {
+                    out.push_str(pair);
+                }
             }
             _ => out.push_str(pair),
         }
     }
-    out
+    strip_control_chars(&out)
 }
 
 /// Truncates on a UTF-8 character boundary.
@@ -140,17 +222,26 @@ fn text_redact_patterns() -> &'static [regex::Regex] {
             // F2: `\bcode\b` rather than bare `code` so identifiers such as
             // `status_code=404` keep their values while an exchange/OAuth
             // `code=...` in a non-JSON body is redacted.
-            r"(?i)(password\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(secret\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(token\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(authorization\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(bearer\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(cookie\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(api_key\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(gemini_api_key\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(encryption_key\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(secret_key\s*[:=]\s*)[^\s&,}]+",
-            r"(?i)(\bcode\s*[:=]\s*)[^\s&,}]+",
+            r#"(?i)(["']?password["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?secret["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?token["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token|digest)\s+)?[^\s&,}"']+"#,
+            r#"(?i)(["']?bearer["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?cookie["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?api_key["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?gemini_api_key["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?encryption_key["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?secret_key["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?\bcode\b["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?mfa_code["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?recovery_code["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?backup_code["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?totp["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?otp["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?jwt["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?csrf["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(["']?session["']?\s*[:=]\s*)["']?[^\s&,}"']+"#,
+            r#"(?i)(\b(?:basic|digest)\s+)[A-Za-z0-9+/=_-]{8,}"#,
         ]
         .iter()
         .filter_map(|pat| regex::Regex::new(pat).ok())
@@ -172,6 +263,9 @@ pub fn safe_payload_snippet(bytes: &[u8], max_len: usize) -> String {
             let mut text = utf8_str.to_string();
             for re in text_redact_patterns() {
                 text = re.replace_all(&text, "${1}[REDACTED]").to_string();
+            }
+            if crate::services::redaction::contains_known_credential_assignment(&text) {
+                text = crate::services::redaction::redact_text(&text, 0);
             }
             // P2-D (ZT-13-19): non-JSON bodies are attacker-controlled text;
             // a raw CR/LF (or any other C0/C1 control char, e.g. ANSI ESC)
@@ -200,7 +294,7 @@ pub async fn http_audit_logger(
 ) -> Result<Response, axum::http::StatusCode> {
     let method = req.method().clone();
     let uri = redact_uri_for_log(&req.uri().to_string());
-    let client_ip = resolve_client_ip(req.headers(), peer_ip_of(&req));
+    let client_ip = strip_control_chars(&resolve_client_ip(req.headers(), peer_ip_of(&req)));
     let start_time = Instant::now();
 
     // 1. Inspect Request Body
@@ -313,6 +407,115 @@ mod tests {
         assert!(
             !out.chars().any(|c| c.is_control()),
             "control survived: {out:?}"
+        );
+    }
+
+    #[test]
+    fn safe_payload_snippet_redacts_full_authorization_header_value() {
+        for header in [
+            "Authorization: Bearer super_secret_token_12345",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Authorization: Token tok_abc123",
+            "authorization=Bearer my-jwt-value, other=ok",
+        ] {
+            let out = safe_payload_snippet(header.as_bytes(), 800);
+            assert!(
+                !out.contains("super_secret_token_12345")
+                    && !out.contains("dXNlcjpwYXNz")
+                    && !out.contains("tok_abc123")
+                    && !out.contains("my-jwt-value"),
+                "authorization value leaked in {out:?}"
+            );
+            assert!(out.contains("[REDACTED]"), "missing marker in {out:?}");
+        }
+    }
+
+    #[test]
+    fn redact_json_value_redacts_expanded_keys_and_embedded_secrets() {
+        let mut payload = serde_json::json!({
+            "nested": {
+                "oauth_code": "oa-1",
+                "exchange_code": "ex-1",
+                "mfa_code": "123456",
+                "backup_code": "bk-1",
+                "recovery_code": "rc-1",
+                "totp": "654321",
+                "otp": "999999",
+                "jwt": "aaa.bbb.ccc",
+                "session": "sess-1",
+                "session_id": "sid-1",
+                "csrf": "csrf-1",
+                "signature": "sig-1",
+                "hmac": "hmac-1",
+                "dsn": "postgres://u:p@h/db",
+                "database_url": "postgres://u:p@h/db2",
+                "redis_url": "redis://:pass@h:6379",
+                "message": "leaked ghp_0123456789abcdefghijklmnopqrstuvwxyz and AKIAIOSFODNN7EXAMPLE and AIzaSyD0123456789abcdefghijklmnopqrstuv and postgres://admin:supersecret@db.internal/app"
+            }
+        });
+        super::redact_json_value(&mut payload);
+        let serialized = payload.to_string();
+        for secret in [
+            "oa-1",
+            "ex-1",
+            "123456",
+            "bk-1",
+            "rc-1",
+            "654321",
+            "999999",
+            "aaa.bbb.ccc",
+            "sess-1",
+            "sid-1",
+            "csrf-1",
+            "sig-1",
+            "hmac-1",
+            "db2",
+            "6379",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyD0123456789abcdefghijklmnopqrstuv",
+            "supersecret",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "secret {secret} leaked in {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_uri_for_log_handles_expanded_keys_percent_encoding_fragments_and_controls() {
+        let uri = "/api/v1/cb?%74oken=t1&%2561pi_key=k1&session_id=s1&jwt=j1&id_token=id1&oauth_token=ot1&csrf_token=c1&sig=sg1&signature=sg2&key=ky1&apikey=ak1&email=u@example.com&otp=111&totp=222&mfa_code=333&ok=1\r\nINJECTED#access_token=fragsecret";
+        let out = super::redact_uri_for_log(uri);
+        for secret in [
+            "t1",
+            "k1",
+            "s1",
+            "j1",
+            "id1",
+            "ot1",
+            "c1",
+            "sg1",
+            "sg2",
+            "ky1",
+            "ak1",
+            "u@example.com",
+            "111",
+            "222",
+            "333",
+            "fragsecret",
+        ] {
+            assert!(!out.contains(secret), "secret {secret} leaked in {out:?}");
+        }
+        assert!(out.contains("ok=1"), "safe param lost in {out:?}");
+        assert!(!out.contains('#'), "fragment survived in {out:?}");
+        assert!(
+            !out.chars().any(|c| c.is_control()),
+            "control survived in {out:?}"
+        );
+        assert_eq!(
+            super::strip_control_chars("127.0.0.1\r\nFAKE"),
+            "127.0.0.1FAKE"
         );
     }
 

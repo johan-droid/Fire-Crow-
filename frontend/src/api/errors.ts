@@ -189,14 +189,19 @@ export async function withTimeout<T>(
   what: string,
   note = 'the deterministic report is unchanged.',
 ): Promise<T> {
-  const signal = AbortSignal.timeout(ms);
+  const ctrl = new AbortController();
+  // Use a ref'd timer cleared on settlement (not AbortSignal.timeout, which is
+  // unref'd in Node.js and cannot be cancelled when the request finishes early).
+  const timer = setTimeout(() => ctrl.abort(), ms);
   try {
-    return await run(signal);
+    return await run(ctrl.signal);
   } catch (err) {
-    if (signal.aborted) {
+    if (ctrl.signal.aborted) {
       throw new ApiError(408, 'timeout', `${what} timed out — ${note}`, true);
     }
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

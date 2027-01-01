@@ -38,34 +38,83 @@ fn reminder_interval_seconds() -> i64 {
         .unwrap_or(24 * 60 * 60)
 }
 
+fn frontend_cancel_url(settings: &Settings, token: &str) -> String {
+    format!(
+        "{}/account/deletion-cancel?token={}",
+        settings.frontend_url.trim_end_matches('/'),
+        token
+    )
+}
+
 /// Record a deletion request for `user_id`, set its deadline, and send the
-/// confirmation email. Returns the deadline and the single-purpose cancellation
-/// token.
+/// confirmation email. If an active `'requested'` deletion request already
+/// exists for the user, it is reused instead of creating a duplicate.
+/// Returns the deadline and the single-purpose cancellation token.
 pub async fn request_deletion(
     pool: &PgPool,
     user_id: &str,
     settings: &Settings,
 ) -> Result<(chrono::NaiveDateTime, String)> {
+    let mut tx = pool.begin().await.map_err(AppError::Database)?;
+
+    if let Some((existing_deadline, existing_token)) =
+        sqlx::query_as::<_, (chrono::NaiveDateTime, String)>(
+            "SELECT deadline, cancellation_token FROM account_deletion_requests
+           WHERE user_id = $1 AND status = 'requested'
+           ORDER BY created_at DESC
+           LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(AppError::Database)?
+    {
+        tx.commit().await.map_err(AppError::Database)?;
+        return Ok((existing_deadline, existing_token));
+    }
+
     let now = Utc::now().naive_utc();
     let deadline = now + chrono::Duration::seconds(grace_period_seconds());
     let token = Uuid::new_v4().to_string();
+    let request_id = Uuid::new_v4().to_string();
 
-    sqlx::query(
+    let insert_res = sqlx::query(
         "INSERT INTO account_deletion_requests
              (id, user_id, deadline, status, cancellation_token, created_at)
          VALUES ($1, $2, $3, 'requested', $4, NOW())",
     )
-    .bind(Uuid::new_v4().to_string())
+    .bind(&request_id)
     .bind(user_id)
     .bind(deadline)
     .bind(&token)
-    .execute(pool)
-    .await
-    .map_err(AppError::Database)?;
+    .execute(&mut *tx)
+    .await;
+
+    match insert_res {
+        Ok(_) => {
+            tx.commit().await.map_err(AppError::Database)?;
+        }
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            let _ = tx.rollback().await;
+            let (existing_deadline, existing_token): (chrono::NaiveDateTime, String) =
+                sqlx::query_as(
+                    "SELECT deadline, cancellation_token FROM account_deletion_requests
+                       WHERE user_id = $1 AND status = 'requested'
+                       ORDER BY created_at DESC
+                       LIMIT 1",
+                )
+                .bind(user_id)
+                .fetch_one(pool)
+                .await
+                .map_err(AppError::Database)?;
+            return Ok((existing_deadline, existing_token));
+        }
+        Err(e) => return Err(AppError::Database(e)),
+    }
 
     // Best-effort confirmation email; a mail failure never rolls back the
     // request. The deadline is authoritative regardless of email outcome.
-    let _ = send_deletion_email(pool, settings, user_id, deadline, &token).await;
+    send_deletion_email(pool, settings, &request_id, user_id, deadline, &token).await;
 
     Ok((deadline, token))
 }
@@ -115,50 +164,149 @@ pub async fn process(pool: &PgPool, settings: &Settings) -> Result<DeletionStats
     .map_err(AppError::Database)?;
 
     for (request_id, user_id) in due {
-        // Terminal transition: requested -> deleted, guarded by the row's own
-        // status so two workers cannot both delete the same account.
+        // Terminal transition + account erasure run in a single transaction so
+        // no partial deletion state can ever be committed.
+        let mut tx = pool.begin().await.map_err(AppError::Database)?;
+
         let r = sqlx::query(
             "UPDATE account_deletion_requests
                  SET status = 'deleted'
                WHERE id = $1 AND status = 'requested'",
         )
         .bind(&request_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(AppError::Database)?;
         if r.rows_affected() == 0 {
+            let _ = tx.rollback().await;
             continue; // another worker already deleted it
         }
 
-        let r =
-            sqlx::query("UPDATE users SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL")
-                .bind(&user_id)
-                .execute(pool)
-                .await
-                .map_err(AppError::Database)?;
-        stats.accounts_deleted += r.rows_affected();
-
-        let r = sqlx::query(
-            "UPDATE user_sessions SET is_revoked = true, revocation_reason = 'account deleted'
-               WHERE user_id = $1 AND is_revoked = false",
+        // Capture recipient before scrubbing email/username inside the transaction.
+        let recipient_username_email: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT username, email FROM users WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(&user_id)
-        .execute(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(AppError::Database)?;
-        stats.sessions_revoked += r.rows_affected();
 
-        // Final notification: only after the row is durably deleted.
-        stats.deletion_emails_sent += 1;
-        let recipient_username_email: Option<(String, String)> =
-            sqlx::query_as("SELECT username, email FROM users WHERE id = $1")
-                .bind(&user_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(AppError::Database)?;
+        let user_update = sqlx::query(
+            "UPDATE users
+                SET is_active = false,
+                    deleted_at = NOW(),
+                    email = NULL,
+                    username = 'deleted_' || id,
+                    password_hash = NULL,
+                    github_access_token = NULL,
+                    mfa_secret = NULL,
+                    github_id = NULL,
+                    mfa_enabled = false,
+                    updated_at = NOW()
+              WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::Database)?;
+        let accounts_deleted = user_update.rows_affected();
 
-        if let Some((username, email)) =
-            recipient_username_email.filter(|(_, e)| !e.trim().is_empty())
+        let revoked_families: Vec<String> = sqlx::query_scalar(
+            "UPDATE user_sessions
+                SET is_revoked = true, revocation_reason = 'account deleted'
+              WHERE user_id = $1 AND is_revoked = false
+          RETURNING token_family",
+        )
+        .bind(&user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(AppError::Database)?;
+
+        let expires_at = Utc::now().naive_utc()
+            + chrono::Duration::seconds(crate::services::auth::REFRESH_TOKEN_TTL_SECONDS + 3600);
+        for family in &revoked_families {
+            let revocation_jti = format!("account-deleted:{}:{}", user_id, family);
+            sqlx::query(
+                "INSERT INTO token_revocations (id, jti, token_family, expires_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (jti) DO NOTHING",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(revocation_jti)
+            .bind(family)
+            .bind(expires_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        }
+
+        sqlx::query(
+            "DELETE FROM mfa_recovery_codes
+              WHERE mfa_config_id IN (SELECT id FROM mfa_configurations WHERE user_id = $1)",
+        )
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::Database)?;
+
+        sqlx::query("DELETE FROM mfa_configurations WHERE user_id = $1")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+
+        sqlx::query("DELETE FROM auth_exchange_codes WHERE user_id = $1")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+
+        sqlx::query("DELETE FROM github_installation_states WHERE user_id = $1")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+
+        sqlx::query("DELETE FROM github_installations WHERE installed_by_user_id = $1")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+
+        sqlx::query("DELETE FROM domain_verifications WHERE user_id = $1")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+
+        sqlx::query(
+            "UPDATE audit_jobs
+                SET cancel_requested = true, cancel_requested_at = NOW()
+              WHERE user_id = $1 AND status = 'running'",
+        )
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::Database)?;
+
+        sqlx::query(
+            "UPDATE audit_jobs
+                SET status = 'cancelled'
+              WHERE user_id = $1 AND status = 'queued'",
+        )
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::Database)?;
+
+        tx.commit().await.map_err(AppError::Database)?;
+
+        stats.accounts_deleted += accounts_deleted;
+        stats.sessions_revoked += revoked_families.len() as u64;
+
+        // Final notification: only after the transaction is durably committed.
+        if let Some((username, Some(email))) = recipient_username_email
+            .filter(|(_, e)| e.as_deref().is_some_and(|s| !s.trim().is_empty()))
         {
             if let Some(mailer) = EmailService::from_settings(settings) {
                 let message = deletion_completed_email(&settings.frontend_url, &username);
@@ -170,15 +318,26 @@ pub async fn process(pool: &PgPool, settings: &Settings) -> Result<DeletionStats
                     text_body: message.text_body,
                     html_body: message.html_body,
                 };
-                let _ = mailer.send_artifact(&email, &artifact).await;
+                match mailer.send_artifact(&email, &artifact).await {
+                    Ok(_) => {
+                        stats.deletion_emails_sent += 1;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to send deletion completion email for request {}: {}",
+                            request_id,
+                            e
+                        );
+                    }
+                }
             }
         }
     }
 
     // ---- 2. Reminders for pending requests --------------------------------
     let reminder_cutoff = now - chrono::Duration::seconds(reminder_interval_seconds());
-    let due_reminders: Vec<(String, String, String, chrono::NaiveDateTime)> = sqlx::query_as(
-        "SELECT id, user_id, cancellation_token, deadline FROM account_deletion_requests
+    let due_reminders: Vec<(String, String, String, chrono::NaiveDateTime, i32)> = sqlx::query_as(
+        "SELECT id, user_id, cancellation_token, deadline, reminder_count FROM account_deletion_requests
            WHERE status = 'requested'
              AND deadline > $1
              AND (last_reminder_sent IS NULL OR last_reminder_sent < $2)",
@@ -189,42 +348,47 @@ pub async fn process(pool: &PgPool, settings: &Settings) -> Result<DeletionStats
     .await
     .map_err(AppError::Database)?;
 
-    for (request_id, user_id, token, deadline) in due_reminders {
-        let recipient: Option<String> = sqlx::query_as("SELECT email FROM users WHERE id=$1")
-            .bind(&user_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(AppError::Database)?
-            .and_then(|(e,)| e);
-        if let Some(email) = recipient.filter(|e| !e.trim().is_empty()) {
-            let cancel_url = format!(
-                "{}/auth/account/deletion-cancel?token={}",
-                settings.backend_base_url.trim_end_matches('/'),
-                token
-            );
+    for (request_id, user_id, token, deadline, reminder_count) in due_reminders {
+        let recipient: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT username, email FROM users WHERE id = $1")
+                .bind(&user_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(AppError::Database)?;
+        if let Some((username, Some(email))) =
+            recipient.filter(|(_, e)| e.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        {
+            let cancel_url = frontend_cancel_url(settings, &token);
             if let Some(mailer) = EmailService::from_settings(settings) {
                 let message = deletion_reminder_email(
                     &settings.frontend_url,
-                    &user_id,
+                    &username,
                     &deadline.format("%Y-%m-%d %H:%M UTC").to_string(),
                     &cancel_url,
                 );
+                let reminder_seq = reminder_count.saturating_add(1);
                 let artifact = crate::services::email_artifact::EmailArtifact {
                     schema_version: 1,
-                    execution_id: format!("deletion-reminder-{}", request_id),
+                    execution_id: format!("deletion-reminder-{}-{}", request_id, reminder_seq),
                     attempt_number: 1,
                     subject: message.subject,
                     text_body: message.text_body,
                     html_body: message.html_body,
                 };
-                let _ = mailer.send_artifact(&email, &artifact).await;
+                if let Err(e) = mailer.send_artifact(&email, &artifact).await {
+                    tracing::error!(
+                        "Failed to send deletion reminder email for request {}: {}",
+                        request_id,
+                        e
+                    );
+                }
             }
         }
 
         let r = sqlx::query(
             "UPDATE account_deletion_requests
                  SET last_reminder_sent = NOW(), reminder_count = reminder_count + 1
-               WHERE id = $1",
+               WHERE id = $1 AND status = 'requested'",
         )
         .bind(&request_id)
         .execute(pool)
@@ -262,28 +426,36 @@ impl std::fmt::Display for DeletionStats {
 async fn send_deletion_email(
     pool: &PgPool,
     settings: &Settings,
+    request_id: &str,
     user_id: &str,
     deadline: chrono::NaiveDateTime,
     token: &str,
 ) {
-    let recipient: Option<(String, String)> =
-        sqlx::query_as("SELECT username, email FROM users WHERE id = $1")
+    let recipient: Option<(String, Option<String>)> =
+        match sqlx::query_as("SELECT username, email FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(pool)
             .await
-            .ok()
-            .and_then(|r| r);
-    let Some((username, email)) = recipient.filter(|(_, e)| !e.trim().is_empty()) else {
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(
+                    "Failed to look up recipient for deletion confirmation email ({}): {}",
+                    user_id,
+                    e
+                );
+                return;
+            }
+        };
+    let Some((username, Some(email))) =
+        recipient.filter(|(_, e)| e.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    else {
         return;
     };
     let Some(mailer) = EmailService::from_settings(settings) else {
         return;
     };
-    let cancel_url = format!(
-        "{}/auth/account/deletion-cancel?token={}",
-        settings.backend_base_url.trim_end_matches('/'),
-        token
-    );
+    let cancel_url = frontend_cancel_url(settings, token);
     let message = deletion_requested_email(
         &settings.frontend_url,
         &username,
@@ -292,11 +464,17 @@ async fn send_deletion_email(
     );
     let artifact = crate::services::email_artifact::EmailArtifact {
         schema_version: 1,
-        execution_id: format!("deletion-requested-{}", user_id),
+        execution_id: format!("deletion-requested-{}", request_id),
         attempt_number: 1,
         subject: message.subject,
         text_body: message.text_body,
         html_body: message.html_body,
     };
-    let _ = mailer.send_artifact(&email, &artifact).await;
+    if let Err(e) = mailer.send_artifact(&email, &artifact).await {
+        tracing::error!(
+            "Failed to send deletion confirmation email for user {}: {}",
+            user_id,
+            e
+        );
+    }
 }

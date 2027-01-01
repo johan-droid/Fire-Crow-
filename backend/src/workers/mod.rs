@@ -25,27 +25,44 @@ pub enum WorkerTask {
     Housekeeping,
 }
 
-/// Resolve the GitHub token for one job: the owner's own connected token when
-/// present, the platform token otherwise.
+/// Explicit outcome of job-scoped GitHub credential resolution.
+/// Distinguishes "no credential allowed" (e.g. revoked/suspended installation)
+/// from "no override configured" so installation-scoped jobs never fall back
+/// to the platform `GITHUB_TOKEN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedGitHubToken {
+    /// Use this explicit credential (user OAuth, installation, or platform token).
+    Token(String),
+    /// No credential is permitted for this job; never substitute `GITHUB_TOKEN`.
+    Denied,
+    /// No token override was resolved; proceed unauthenticated without fallback.
+    Unauthenticated,
+}
+
+/// Resolve the GitHub token for a non-installation job, propagating DB errors.
 ///
 /// The stored token is encrypted; a decryption failure falls back to the
 /// platform token rather than failing the audit (the fetch phase then reports
 /// an honest 404 for a repository the fallback cannot read). The resolved
 /// value is passed in-memory to the pipeline and never persisted: installation
 /// and OAuth tokens must not become audit data.
-pub async fn resolve_github_token(pool: &PgPool, settings: &Settings, user_id: &str) -> String {
+pub async fn resolve_github_token_checked(
+    pool: &PgPool,
+    settings: &Settings,
+    user_id: &str,
+) -> Result<String> {
     let platform = settings.github_token.clone();
     let row: Option<(Option<String>,)> =
         sqlx::query_as("SELECT github_access_token FROM users WHERE id=$1")
             .bind(user_id)
             .fetch_optional(pool)
             .await
-            .unwrap_or(None);
+            .map_err(crate::error::AppError::Database)?;
     let Some((Some(encrypted),)) = row else {
-        return platform;
+        return Ok(platform);
     };
     if encrypted.trim().is_empty() {
-        return platform;
+        return Ok(platform);
     }
     match crate::services::crypto::crypto_manager(&settings.secret_key, &settings.encryption_key)
         .and_then(|crypto| {
@@ -53,11 +70,76 @@ pub async fn resolve_github_token(pool: &PgPool, settings: &Settings, user_id: &
                 .decrypt_secret(&encrypted)
                 .map_err(|e| anyhow::anyhow!("{e:?}"))
         }) {
-        Ok(token) if !token.trim().is_empty() => token,
-        Ok(_) => platform,
+        Ok(token) if !token.trim().is_empty() => Ok(token),
+        Ok(_) => Ok(platform),
         Err(e) => {
             warn!("Worker: GitHub token decrypt failed, using platform token: {e:?}");
-            platform
+            Ok(platform)
+        }
+    }
+}
+
+/// Resolve the GitHub token for one job: the owner's own connected token when
+/// present, the platform token otherwise. Logs DB errors and falls back to the
+/// platform token to preserve the legacy infallible signature.
+pub async fn resolve_github_token(pool: &PgPool, settings: &Settings, user_id: &str) -> String {
+    match resolve_github_token_checked(pool, settings, user_id).await {
+        Ok(token) => token,
+        Err(e) => {
+            warn!("Worker: failed to query user GitHub token for {user_id}: {e}");
+            settings.github_token.clone()
+        }
+    }
+}
+
+/// Resolve the credential for one job, distinguishing explicit denial from
+/// unauthenticated resolution and propagating DB errors.
+///
+/// Any installation-scoped job (`installation_id.is_some()`) always uses a
+/// freshly minted, short-lived installation token — never the platform token
+/// or a stale credential. If the installation is invalid, unusable, or token
+/// exchange fails, returns `ResolvedGitHubToken::Denied`.
+pub async fn resolve_github_token_for_job_checked(
+    pool: &PgPool,
+    settings: &Settings,
+    user_id: &str,
+    installation_id: Option<i64>,
+) -> Result<ResolvedGitHubToken> {
+    let Some(raw_installation_id) = installation_id else {
+        let token = resolve_github_token_checked(pool, settings, user_id).await?;
+        let trimmed = token.trim();
+        return if trimmed.is_empty() {
+            Ok(ResolvedGitHubToken::Unauthenticated)
+        } else {
+            Ok(ResolvedGitHubToken::Token(trimmed.to_string()))
+        };
+    };
+    if raw_installation_id <= 0 {
+        warn!("Worker: installation-scoped job has invalid installation_id {raw_installation_id}");
+        return Ok(ResolvedGitHubToken::Denied);
+    }
+    let identity = match crate::services::github_app::AppIdentity::from_settings(settings) {
+        Ok(Some(identity)) => identity,
+        _ => {
+            warn!("Worker: installation-scoped job without a configured GitHub App");
+            return Ok(ResolvedGitHubToken::Denied);
+        }
+    };
+    if !crate::services::github_app::installation_usable(pool, raw_installation_id).await? {
+        warn!("Worker: installation {raw_installation_id} is revoked or suspended");
+        return Ok(ResolvedGitHubToken::Denied);
+    }
+    match crate::services::github_app::exchange_installation_token(
+        &crate::agents::fetch::github_api_base(),
+        &identity,
+        raw_installation_id,
+    )
+    .await
+    {
+        Ok(token) => Ok(ResolvedGitHubToken::Token(token.token().to_string())),
+        Err(error) => {
+            warn!("Worker: installation token exchange failed for {raw_installation_id}: {error}");
+            Ok(ResolvedGitHubToken::Denied)
         }
     }
 }
@@ -65,42 +147,18 @@ pub async fn resolve_github_token(pool: &PgPool, settings: &Settings, user_id: &
 /// Resolve the credential for one job. A job with a verified installation
 /// reference always uses a freshly minted, short-lived installation token —
 /// never the platform token or a stale credential. If the installation is
-/// unusable or token exchange fails, the job gets no credential and the fetch
-/// phase reports an honest access failure instead of scanning with the wrong
-/// identity.
+/// unusable or token exchange fails, returns an empty string.
 pub async fn resolve_github_token_for_job(
     pool: &PgPool,
     settings: &Settings,
     user_id: &str,
     installation_id: Option<i64>,
 ) -> String {
-    let Some(installation_id) = installation_id.filter(|id| *id > 0) else {
-        return resolve_github_token(pool, settings, user_id).await;
-    };
-    let identity = match crate::services::github_app::AppIdentity::from_settings(settings) {
-        Ok(Some(identity)) => identity,
-        _ => {
-            warn!("Worker: installation-scoped job without a configured GitHub App");
-            return String::new();
-        }
-    };
-    match crate::services::github_app::installation_usable(pool, installation_id).await {
-        Ok(true) => {}
-        _ => {
-            warn!("Worker: installation {installation_id} is revoked or suspended");
-            return String::new();
-        }
-    }
-    match crate::services::github_app::exchange_installation_token(
-        &crate::agents::fetch::github_api_base(),
-        &identity,
-        installation_id,
-    )
-    .await
-    {
-        Ok(token) => token.token().to_string(),
+    match resolve_github_token_for_job_checked(pool, settings, user_id, installation_id).await {
+        Ok(ResolvedGitHubToken::Token(token)) => token,
+        Ok(ResolvedGitHubToken::Denied) | Ok(ResolvedGitHubToken::Unauthenticated) => String::new(),
         Err(error) => {
-            warn!("Worker: installation token exchange failed for {installation_id}: {error}");
+            warn!("Worker: GitHub token resolution error for job user {user_id}: {error}");
             String::new()
         }
     }
@@ -121,11 +179,17 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
     };
 
     let job: Option<crate::models::AuditJob> =
-        sqlx::query_as::<_, crate::models::AuditJob>("SELECT * FROM audit_jobs WHERE id=$1")
+        match sqlx::query_as::<_, crate::models::AuditJob>("SELECT * FROM audit_jobs WHERE id=$1")
             .bind(job_id)
             .fetch_optional(pool)
             .await
-            .unwrap_or(None);
+        {
+            Ok(job) => job,
+            Err(error) => {
+                warn!("Worker: failed to load job {job_id} for GitHub check run: {error}");
+                return;
+            }
+        };
     let installation_id = match job.as_ref() {
         Some(job) if job.github_installation_id.unwrap_or(0) > 0 => {
             job.github_installation_id.unwrap_or(0)
@@ -137,6 +201,17 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
         Ok(Some(identity)) => identity,
         _ => return,
     };
+
+    // MED-18: verify the installation is still usable before exchanging a token.
+    match crate::services::github_app::installation_usable(pool, installation_id).await {
+        Ok(true) => {}
+        _ => {
+            warn!(
+                "Worker: installation {installation_id} is revoked or suspended; skipping check run for job {job_id}"
+            );
+            return;
+        }
+    }
 
     // Terminal job status governs the conclusion; a completed audit turns red
     // on high/critical findings and neutral on lower-severity findings.
@@ -171,14 +246,22 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
         crate::models::JobStatus::Queued | crate::models::JobStatus::Running => return,
     };
 
-    let execution: Option<crate::orchestrator::execution::AuditExecution> =
-        sqlx::query_as::<_, crate::orchestrator::execution::AuditExecution>(
-            "SELECT * FROM audit_executions WHERE job_id=$1 ORDER BY attempt_number DESC LIMIT 1",
-        )
-        .bind(job_id)
-        .fetch_optional(pool)
-        .await
-        .unwrap_or(None);
+    let execution: Option<crate::orchestrator::execution::AuditExecution> = match sqlx::query_as::<
+        _,
+        crate::orchestrator::execution::AuditExecution,
+    >(
+        "SELECT * FROM audit_executions WHERE job_id=$1 ORDER BY attempt_number DESC LIMIT 1",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(exec) => exec,
+        Err(error) => {
+            warn!("Worker: failed to load latest execution for job {job_id} check run: {error}");
+            None
+        }
+    };
     let (attempt, commit) = match execution {
         Some(exec) => (exec.attempt_number, exec.commit_sha),
         None => (0, None),
@@ -216,7 +299,10 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
                     && path.len() <= 1024
                     && !path.starts_with('/')
                     && !path.contains('\0')
-                    && !path.split('/').any(|segment| segment == "..")
+                    && !path.contains('\\')
+                    && !path
+                        .split('/')
+                        .any(|segment| segment == ".." || segment == "." || segment.is_empty())
             }) && finding.line_number.is_some_and(|line| line >= 1)
         })
         .collect();
@@ -237,15 +323,17 @@ pub async fn maybe_post_github_check(pool: &PgPool, settings: &Settings, job_id:
                 Severity::Info | Severity::Unknown => "notice",
             };
             let line = finding.line_number.unwrap_or(1);
-            let mut message = finding.title.trim().to_string();
+            let mut message = crate::services::redaction::redact_text(finding.title.trim(), 4000);
             if let Some(cwe) = finding
                 .cwe_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|cwe| !cwe.is_empty())
             {
-                message.push_str(&format!(" ({cwe})"));
+                let redacted_cwe = crate::services::redaction::redact_text(cwe, 4000);
+                message.push_str(&format!(" ({redacted_cwe})"));
             }
+            message = crate::services::redaction::redact_text(&message, 4000);
             if message.is_empty() {
                 message = format!("{} security finding", finding.severity.as_str());
             }
@@ -333,6 +421,35 @@ pub async fn run_audit_job(
     github_token: Option<&str>,
     requested_sha: Option<&str>,
 ) {
+    // Default to disallowing env-var GITHUB_TOKEN fallback for direct callers
+    // passing no explicit token (prevents installation-scoped or unauthenticated
+    // jobs from silently picking up a platform credential).
+    run_audit_job_with_policy(
+        pool,
+        job_id,
+        user_id,
+        repo_url,
+        repo_branch,
+        custom_email,
+        github_token,
+        requested_sha,
+        true,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_audit_job_with_policy(
+    pool: &PgPool,
+    job_id: &str,
+    user_id: &str,
+    repo_url: &str,
+    repo_branch: &str,
+    custom_email: Option<&str>,
+    github_token: Option<&str>,
+    requested_sha: Option<&str>,
+    no_platform_token_fallback: bool,
+) {
     info!("Worker: executing audit job {job_id}");
     let started = std::time::Instant::now();
     let input = crate::orchestrator::ExecutionInput {
@@ -345,6 +462,7 @@ pub async fn run_audit_job(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         changed_files: None,
+        no_platform_token_fallback,
     };
     match tokio::time::timeout(
         tokio::time::Duration::from_secs(1800),
@@ -368,9 +486,12 @@ pub async fn run_audit_job(
             // itself failed — no lease was opened — so this worker owns no
             // execution and must only fail the job, and only if no successor
             // worker holds a live execution for it.
-            let _ =
+            if let Err(fail_err) =
                 crate::orchestrator::execution::fail_job_if_unowned(pool, job_id, &e.to_string())
-                    .await;
+                    .await
+            {
+                error!("Worker: failed to record unowned failure for job {job_id}: {fail_err}");
+            }
             crate::orchestrator::broadcast_job_progress(pool, job_id).await;
         }
         Err(_) => {
@@ -378,12 +499,15 @@ pub async fn run_audit_job(
             // first); kept as a last-resort guarded fallback that can never
             // touch an execution this worker does not own.
             error!("Worker: job {} timed out after 30 minutes", job_id);
-            let _ = crate::orchestrator::execution::fail_job_if_unowned(
+            if let Err(fail_err) = crate::orchestrator::execution::fail_job_if_unowned(
                 pool,
                 job_id,
                 "Job timed out after 30 minutes",
             )
-            .await;
+            .await
+            {
+                error!("Worker: failed to record unowned timeout for job {job_id}: {fail_err}");
+            }
             crate::orchestrator::broadcast_job_progress(pool, job_id).await;
         }
         Ok(Ok(state)) => {
@@ -419,17 +543,47 @@ impl WorkerTask {
                 // Same resolution as the pool loop below: installation token
                 // for installation-authorized jobs, otherwise the owner's
                 // token or the platform token. Neither funnel may drift.
-                let token =
-                    resolve_github_token_for_job(pool, settings, &user_id, installation_id).await;
-                run_audit_job(
+                // Installation-scoped jobs and denied/unauthenticated outcomes
+                // never fall back to the `GITHUB_TOKEN` env var.
+                let (token, no_fallback) = match resolve_github_token_for_job_checked(
+                    pool,
+                    settings,
+                    &user_id,
+                    installation_id,
+                )
+                .await
+                {
+                    Ok(ResolvedGitHubToken::Token(tok)) => (Some(tok), installation_id.is_some()),
+                    Ok(ResolvedGitHubToken::Denied) | Ok(ResolvedGitHubToken::Unauthenticated) => {
+                        (None, true)
+                    }
+                    Err(e) => {
+                        error!("Worker: failed to resolve GitHub token for job {job_id}: {e}");
+                        if let Err(fail_err) = crate::orchestrator::execution::fail_job_if_unowned(
+                            pool,
+                            &job_id,
+                            &format!("failed to resolve GitHub credential: {e}"),
+                        )
+                        .await
+                        {
+                            error!(
+                                "Worker: failed to record unowned failure for job {job_id}: {fail_err}"
+                            );
+                        }
+                        crate::orchestrator::broadcast_job_progress(pool, &job_id).await;
+                        return Ok(());
+                    }
+                };
+                run_audit_job_with_policy(
                     pool,
                     &job_id,
                     &user_id,
                     &repo_url,
                     &repo_branch,
                     custom_email.as_deref(),
-                    Some(&token),
+                    token.as_deref(),
                     requested_sha.as_deref(),
+                    no_fallback,
                 )
                 .await;
                 // Reporting back never reopens the audit: the job is terminal
@@ -450,7 +604,9 @@ pub struct WorkerPool {
     pool: PgPool,
     settings: Settings,
     running: Arc<RwLock<bool>>,
+    shutdown: Arc<tokio::sync::Notify>,
     active_jobs: Arc<RwLock<Vec<String>>>,
+    handles: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl WorkerPool {
@@ -459,7 +615,9 @@ impl WorkerPool {
             pool,
             settings,
             running: Arc::new(RwLock::new(false)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
             active_jobs: Arc::new(RwLock::new(Vec::new())),
+            handles: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         }
     }
     pub async fn start(&self, num_workers: usize) {
@@ -467,60 +625,54 @@ impl WorkerPool {
             let mut r = self.running.write().await;
             *r = true;
         }
+        let mut spawned = Vec::with_capacity(num_workers + 2);
         for i in 0..num_workers {
             let pool = self.pool.clone();
             let settings = self.settings.clone();
             let running = self.running.clone();
+            let shutdown = self.shutdown.clone();
             let active_jobs = self.active_jobs.clone();
-            tokio::spawn(async move {
-                Self::worker_loop(i, pool, settings, running, active_jobs).await;
-            });
+            spawned.push(tokio::spawn(async move {
+                Self::worker_loop(i, pool, settings, running, shutdown, active_jobs).await;
+            }));
         }
         let pool = self.pool.clone();
         let settings = self.settings.clone();
         let running = self.running.clone();
-        tokio::spawn(async move {
-            Self::housekeeping_loop(pool, settings, running).await;
-        });
+        let shutdown = self.shutdown.clone();
+        spawned.push(tokio::spawn(async move {
+            Self::housekeeping_loop(pool, settings, running, shutdown).await;
+        }));
 
-        // Orphan reaper: only kills jobs that have been running for >10 minutes
-        // AND are not in the active_jobs list (i.e. not being processed by this server instance)
+        // Orphan reaper: closes executions whose owner stopped heartbeating.
         let pool = self.pool.clone();
-        let active_jobs = self.active_jobs.clone();
-        tokio::spawn(async move {
+        let running = self.running.clone();
+        let shutdown = self.shutdown.clone();
+        spawned.push(tokio::spawn(async move {
             // Wait 15 seconds on startup before first check to let workers claim jobs
-            tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(tokio::time::Duration::from_secs(15)) => {}
+                _ = shutdown.notified() => return,
+            }
             loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
-
-                // Phase 12: the reaper no longer writes a terminal status for a
-                // cancellation. A cancellation is decided by the owning execution
-                // inside its finalization transaction, so that a request racing a
-                // successful run is resolved by the database rather than by which
-                // writer happened to run last. The reaper's job is only to notice
-                // executions whose owner has stopped heartbeating (below).
-
-                // Find potentially orphaned jobs. The reaper measures how long a
-                // job has been *running* (`started_at`, stamped at claim time),
-                // not how long ago it was created, so a job that sat in the queue
-                // for a long time is not reaped before it ever starts.
-                // Phase 12.1: this scan is retired. Elapsed `started_at` time is
-                // not evidence of death once executions carry heartbeats: a slow
-                // but alive scan heartbeats every phase while a dead worker
-                // stops. Only the heartbeat-cutoff reap below may close an
-                // execution; nothing here writes a terminal status.
-                let stale_cutoff = chrono::Utc::now() - chrono::Duration::minutes(10);
-                let _ = stale_cutoff;
+                if !*running.read().await {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(tokio::time::Duration::from_secs(60)) => {}
+                    _ = shutdown.notified() => break,
+                }
+                if !*running.read().await {
+                    break;
+                }
 
                 // Phase 12.1: the reaper closes executions through the lease-aware
                 // `reap_abandoned_execution`, which proves abandonment with the
-                // heartbeat cutoff and releases the job back to `queued` only
-                // when no live execution remains. The old unconditional UPDATE
-                // closed executions a live worker had just heartbeated, and the
-                // orphaned-job scan below it is retired: elapsed `started_at`
-                // time is not evidence of death once heartbeats exist.
+                // heartbeat cutoff and releases the job back to `queued` (or
+                // `cancelled`/`failed` per HIGH-11) only when no live execution
+                // remains.
                 let stale_execution_cutoff = chrono::Utc::now() - chrono::Duration::minutes(5);
-                let abandoned: Vec<(String, String)> = sqlx::query_as(
+                let abandoned: Vec<(String, String)> = match sqlx::query_as(
                     "SELECT id, job_id FROM audit_executions
                       WHERE status='running'
                         AND COALESCE(heartbeat_at, started_at) < $1",
@@ -528,28 +680,76 @@ impl WorkerPool {
                 .bind(stale_execution_cutoff.naive_utc())
                 .fetch_all(&pool)
                 .await
-                .unwrap_or_default();
+                {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        warn!("Orphan reaper failed to query abandoned executions: {e}");
+                        continue;
+                    }
+                };
 
                 for (execution_id, job_id) in abandoned {
+                    if !*running.read().await {
+                        break;
+                    }
                     warn!(
                         "Reaping abandoned execution {execution_id} of job {job_id} (owner stopped heartbeating)"
                     );
-                    let _ = crate::orchestrator::execution::reap_abandoned_execution(
+                    match crate::orchestrator::execution::reap_abandoned_execution(
                         &pool,
                         &execution_id,
                         &stale_execution_cutoff.naive_utc(),
                         "execution owner stopped heartbeating (recovered by reaper)",
                     )
-                    .await;
-                    crate::orchestrator::broadcast_job_progress(&pool, &job_id).await;
+                    .await
+                    {
+                        Ok(true) => {
+                            crate::orchestrator::broadcast_job_progress(&pool, &job_id).await;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            warn!(
+                                "Failed to reap abandoned execution {execution_id} of job {job_id}: {e}"
+                            );
+                        }
+                    }
                 }
             }
-        });
+        }));
+
+        let mut handles = self.handles.lock().await;
+        handles.extend(spawned);
     }
     pub async fn stop(&self) {
-        let mut r = self.running.write().await;
-        *r = false;
+        {
+            let mut r = self.running.write().await;
+            *r = false;
+        }
+        self.shutdown.notify_waiters();
         info!("Worker pool shutting down");
+
+        let handles = {
+            let mut guard = self.handles.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let drain_timeout = tokio::time::Duration::from_secs(15);
+        let mut remaining = handles;
+        let drained = tokio::time::timeout(drain_timeout, async {
+            while let Some(handle) = remaining.last_mut() {
+                let _ = handle.await;
+                remaining.pop();
+            }
+        })
+        .await;
+        if drained.is_err() {
+            warn!("Worker pool drain timed out after 15s; aborting remaining tasks");
+            for handle in remaining {
+                handle.abort();
+            }
+        }
     }
 
     /// Worker loop: uses atomic `FOR UPDATE SKIP LOCKED` to claim exactly one job.
@@ -559,6 +759,7 @@ impl WorkerPool {
         pool: sqlx::PgPool,
         settings: Settings,
         running: Arc<RwLock<bool>>,
+        shutdown: Arc<tokio::sync::Notify>,
         active_jobs: Arc<RwLock<Vec<String>>>,
     ) {
         loop {
@@ -569,10 +770,46 @@ impl WorkerPool {
                 }
             }
 
+            // Sweep any queued jobs that already have cancel_requested = true so
+            // they terminate cleanly as 'cancelled' without claiming a worker or
+            // contacting GitHub.
+            match sqlx::query_scalar::<_, String>(
+                "UPDATE audit_jobs
+                    SET status='cancelled', finished_at=NOW(), security_score=NULL,
+                        error_message='Job cancelled by user',
+                        cancel_requested=false, cancel_requested_at=NULL
+                  WHERE id IN (
+                      SELECT id FROM audit_jobs
+                       WHERE status='queued' AND cancel_requested=true
+                       ORDER BY created_at ASC LIMIT 50
+                       FOR UPDATE SKIP LOCKED
+                  )
+                  RETURNING id",
+            )
+            .fetch_all(&pool)
+            .await
+            {
+                Ok(cancelled_ids) => {
+                    for cancelled_id in cancelled_ids {
+                        info!(
+                            "Worker {}: cancelled queued job {} before execution",
+                            id, cancelled_id
+                        );
+                        crate::orchestrator::broadcast_job_progress(&pool, &cancelled_id).await;
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "Worker {}: failed to sweep cancel-requested queued jobs: {}",
+                        id, e
+                    );
+                }
+            }
+
             // Atomic claim: SELECT + UPDATE in one statement with row-level locking.
             // FOR UPDATE SKIP LOCKED ensures each worker grabs a different job.
             let claimed: Option<AuditJob> = match sqlx::query_as::<_, AuditJob>(
-                "UPDATE audit_jobs SET status='running', started_at=NOW() WHERE id = (SELECT id FROM audit_jobs WHERE status='queued' ORDER BY created_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *"
+                "UPDATE audit_jobs SET status='running', started_at=NOW() WHERE id = (SELECT id FROM audit_jobs WHERE status='queued' AND cancel_requested=false ORDER BY created_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *"
             )
                 .fetch_optional(&pool)
                 .await
@@ -580,7 +817,10 @@ impl WorkerPool {
                 Ok(job) => job,
                 Err(e) => {
                     error!("Worker {}: failed to claim job from queue: {}", id, e);
-                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(tokio::time::Duration::from_secs(5)) => {}
+                        _ = shutdown.notified() => break,
+                    }
                     continue;
                 }
             };
@@ -595,27 +835,59 @@ impl WorkerPool {
                 }
 
                 // One shared job-run path (timeout, execution, and the guarded
-                // failure write all live in `run_audit_job`), with the same
-                // token resolution as `WorkerTask::execute`.
-                let token = resolve_github_token_for_job(
+                // failure write all live in `run_audit_job_with_policy`), with
+                // the same token resolution as `WorkerTask::execute`.
+                let token_outcome = resolve_github_token_for_job_checked(
                     &pool,
                     &settings,
                     &job.user_id,
                     job.github_installation_id,
                 )
                 .await;
-                run_audit_job(
-                    &pool,
-                    &job.id,
-                    &job.user_id,
-                    &job.repo_url,
-                    &job.repo_branch,
-                    None,
-                    Some(&token),
-                    job.requested_commit_sha.as_deref(),
-                )
-                .await;
-                maybe_post_github_check(&pool, &settings, &job.id).await;
+                match token_outcome {
+                    Ok(resolved) => {
+                        let (token, no_fallback) = match resolved {
+                            ResolvedGitHubToken::Token(tok) => {
+                                (Some(tok), job.github_installation_id.is_some())
+                            }
+                            ResolvedGitHubToken::Denied | ResolvedGitHubToken::Unauthenticated => {
+                                (None, true)
+                            }
+                        };
+                        run_audit_job_with_policy(
+                            &pool,
+                            &job.id,
+                            &job.user_id,
+                            &job.repo_url,
+                            &job.repo_branch,
+                            None,
+                            token.as_deref(),
+                            job.requested_commit_sha.as_deref(),
+                            no_fallback,
+                        )
+                        .await;
+                        maybe_post_github_check(&pool, &settings, &job.id).await;
+                    }
+                    Err(e) => {
+                        error!(
+                            "Worker {}: failed to resolve GitHub token for job {}: {}",
+                            id, job.id, e
+                        );
+                        if let Err(fail_err) = crate::orchestrator::execution::fail_job_if_unowned(
+                            &pool,
+                            &job.id,
+                            &format!("failed to resolve GitHub credential: {e}"),
+                        )
+                        .await
+                        {
+                            error!(
+                                "Worker {}: failed to record unowned failure for job {}: {}",
+                                id, job.id, fail_err
+                            );
+                        }
+                        crate::orchestrator::broadcast_job_progress(&pool, &job.id).await;
+                    }
+                }
 
                 {
                     let mut active = active_jobs.write().await;
@@ -623,11 +895,19 @@ impl WorkerPool {
                 }
             } else {
                 // No jobs available — back off to reduce DB polling pressure
-                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(tokio::time::Duration::from_secs(5)) => {}
+                    _ = shutdown.notified() => break,
+                }
             }
         }
     }
-    async fn housekeeping_loop(pool: sqlx::PgPool, settings: Settings, running: Arc<RwLock<bool>>) {
+    async fn housekeeping_loop(
+        pool: sqlx::PgPool,
+        settings: Settings,
+        running: Arc<RwLock<bool>>,
+        shutdown: Arc<tokio::sync::Notify>,
+    ) {
         // housekeeping_interval_seconds is authoritative. It previously arrived
         // here as `_settings` and was ignored in favour of a hardcoded 3600,
         // while `default_housekeeping_interval()` independently returned the same
@@ -643,7 +923,10 @@ impl WorkerPool {
         );
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(period));
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = shutdown.notified() => break,
+            }
             {
                 let r = running.read().await;
                 if !*r {

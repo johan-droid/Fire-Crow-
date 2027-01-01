@@ -73,6 +73,7 @@ pub async fn delete_domain(
 
 pub async fn check_turnstile(
     State(state): State<Arc<crate::AppState>>,
+    _user: crate::middleware::auth::AuthenticatedUser,
     Extension(cf_info): Extension<CloudflareInfo>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>> {

@@ -94,17 +94,7 @@ pub fn scan_directory(root: &Path, policy: &Policy, opts: &ScanOptions) -> ScanE
 
     for adapter in adapters {
         let out = adapter.scan(root, policy);
-        if matches!(
-            out.summary.status,
-            ScannerStatus::Failed | ScannerStatus::Unavailable
-        ) {
-            if out.summary.status == ScannerStatus::Failed {
-                complete = false;
-            }
-            if let Some(ref d) = out.summary.detail {
-                limitations.push(format!("{}: {d}", out.summary.scanner));
-            }
-        }
+        record_scanner_coverage(&out.summary, &mut complete, &mut limitations);
         scanner_runs.push(out.summary);
         for f in out.findings {
             if let Some(ref changed) = opts.changed_files {
@@ -191,5 +181,44 @@ pub fn scan_directory(root: &Path, policy: &Policy, opts: &ScanOptions) -> ScanE
         breached: breach_count > 0,
         breach_count,
         all_active_findings,
+    }
+}
+
+fn record_scanner_coverage(
+    summary: &ScannerRunSummary,
+    complete: &mut bool,
+    limitations: &mut Vec<String>,
+) {
+    if matches!(
+        summary.status,
+        ScannerStatus::Failed | ScannerStatus::Unavailable
+    ) {
+        *complete = false;
+        if let Some(ref d) = summary.detail {
+            limitations.push(format!("{}: {d}", summary.scanner));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_scanner_marks_coverage_incomplete() {
+        let mut complete = true;
+        let mut limitations = Vec::new();
+        let summary = ScannerRunSummary {
+            scanner: "gitleaks".into(),
+            status: ScannerStatus::Unavailable,
+            finding_count: 0,
+            detail: Some("gitleaks binary not found on PATH".into()),
+        };
+        record_scanner_coverage(&summary, &mut complete, &mut limitations);
+        assert!(
+            !complete,
+            "Unavailable scanner must mark coverage.complete = false"
+        );
+        assert_eq!(limitations.len(), 1);
     }
 }

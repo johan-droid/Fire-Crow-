@@ -86,7 +86,7 @@ pub async fn get_csrf_token(
     Json(serde_json::json!({ "csrf_token": token }))
 }
 
-pub(crate) fn session_response(
+pub(crate) async fn session_response(
     state: &crate::AppState,
     jar: CookieJar,
     user_id: &str,
@@ -94,24 +94,72 @@ pub(crate) fn session_response(
     tenant_id: &str,
     email: Option<String>,
 ) -> Result<(CookieJar, Json<serde_json::Value>)> {
+    session_response_with_assurance(
+        state,
+        jar,
+        user_id,
+        username,
+        tenant_id,
+        email,
+        vec!["pwd".into()],
+        false,
+        Some(chrono::Utc::now().timestamp()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn session_response_with_assurance(
+    state: &crate::AppState,
+    jar: CookieJar,
+    user_id: &str,
+    username: &str,
+    tenant_id: &str,
+    email: Option<String>,
+    amr: Vec<String>,
+    mfa_verified: bool,
+    auth_time: Option<i64>,
+) -> Result<(CookieJar, Json<serde_json::Value>)> {
     // One session family shared by both tokens (see exchange_token): a
-    // single family revocation (logout, rotation, reuse containment) kills
-    // the whole session.
+    // single family revocation (logout, replay containment, account deletion)
+    // kills the whole session.
     let token_family = uuid::Uuid::new_v4().to_string();
-    let (access_token_str, _) = crate::services::auth::create_access_token(
+    let expires_at = chrono::Utc::now().naive_utc()
+        + chrono::Duration::seconds(crate::services::auth::REFRESH_TOKEN_TTL_SECONDS);
+    sqlx::query(
+        "INSERT INTO user_sessions (id, user_id, token_family, ip_hash, user_agent_hash, expires_at, is_revoked)
+         VALUES ($1, $2, $3, $4, $5, $6, false)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(user_id)
+    .bind(&token_family)
+    .bind("unavailable")
+    .bind("unavailable")
+    .bind(expires_at)
+    .execute(state.pool())
+    .await
+    .map_err(AppError::Database)?;
+
+    let (access_token_str, _) = crate::services::auth::create_access_token_with_assurance(
         user_id,
         username,
         &state.settings().secret_key,
         tenant_id,
         &token_family,
         state.settings().jwt_access_token_expire_minutes,
+        amr.clone(),
+        mfa_verified,
+        auth_time,
     )?;
-    let (refresh_token_str, _) = crate::services::auth::create_refresh_token(
+    let (refresh_token_str, _) = crate::services::auth::create_refresh_token_with_assurance(
         user_id,
         username,
         &state.settings().secret_key,
         tenant_id,
         &token_family,
+        amr,
+        mfa_verified,
+        auth_time,
     )?;
 
     let cookie_name = state.settings().auth_cookie_name.clone();
@@ -166,8 +214,14 @@ pub(crate) async fn enforce_turnstile(
     svc.verify_token(token, None).await.map(|_| ())
 }
 
+const RFC3986_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 pub(crate) fn urlencoding(s: &str) -> String {
-    utf8_percent_encode(s, percent_encoding::CONTROLS).to_string()
+    utf8_percent_encode(s, RFC3986_ENCODE_SET).to_string()
 }
 
 pub(crate) fn is_allowed_origin(origin: &str, state: &crate::AppState) -> bool {

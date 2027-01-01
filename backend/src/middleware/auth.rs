@@ -15,6 +15,9 @@ pub struct AuthenticatedUser {
     // claim is only a cache written at mint time and may be stale after a
     // tenant change, deactivation, or membership revocation.
     pub tenant_id: String,
+    pub amr: Vec<String>,
+    pub mfa_verified: bool,
+    pub auth_time: Option<i64>,
 }
 
 #[axum::async_trait]
@@ -73,16 +76,16 @@ impl axum::extract::FromRequestParts<Arc<crate::AppState>> for AuthenticatedUser
         // stale JWT tenant claim must not survive a tenant change: the `users`
         // row is the source of truth; the claim is only a cache written at mint
         // time (routes_auth.rs mints it from `users.tenant_id`).
-        let row: Option<(bool, Option<String>)> =
-            sqlx::query_as("SELECT is_active, tenant_id FROM users WHERE id = $1")
+        let row: Option<(bool, Option<chrono::NaiveDateTime>, Option<String>)> =
+            sqlx::query_as("SELECT is_active, deleted_at, tenant_id FROM users WHERE id = $1")
                 .bind(&claims.claims.sub)
                 .fetch_optional(state.pool())
                 .await
                 .map_err(AppError::Database)?;
-        let Some((is_active, db_tenant_id)) = row else {
+        let Some((is_active, deleted_at, db_tenant_id)) = row else {
             return Err(AppError::Unauthorized("Account no longer exists".into()));
         };
-        if !is_active {
+        if !is_active || deleted_at.is_some() {
             return Err(AppError::Unauthorized("Account is not active".into()));
         }
 
@@ -92,6 +95,9 @@ impl axum::extract::FromRequestParts<Arc<crate::AppState>> for AuthenticatedUser
             jti: claims.claims.jti,
             token_family: claims.claims.token_family,
             tenant_id: db_tenant_id.unwrap_or_default(),
+            amr: claims.claims.amr,
+            mfa_verified: claims.claims.mfa_verified,
+            auth_time: claims.claims.auth_time,
         })
     }
 }
@@ -164,8 +170,34 @@ impl axum::extract::FromRequestParts<Arc<crate::AppState>> for AdminUser {
                 "Administrator privileges required".into(),
             ));
         }
+        require_mfa_assurance(state.pool(), &user).await?;
         Ok(AdminUser(user))
     }
+}
+
+/// Enforce session-level MFA assurance (`MED-05`).
+///
+/// Whenever a user has `mfa_enabled = true` or `mfa_enforced = true`, sensitive
+/// and administrative operations require a session minted via a verified second
+/// factor (`mfa_verified == true` in the HMAC-signed JWT claims). Non-MFA
+/// accounts where MFA is not enforced continue normally.
+pub async fn require_mfa_assurance(
+    pool: &PgPool,
+    user: &AuthenticatedUser,
+) -> Result<(), AppError> {
+    let flags: Option<(bool, bool)> =
+        sqlx::query_as("SELECT mfa_enabled, mfa_enforced FROM users WHERE id = $1")
+            .bind(&user.user_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(AppError::Database)?;
+    let (mfa_enabled, mfa_enforced) = flags.unwrap_or((false, false));
+    if (mfa_enabled || mfa_enforced) && !user.mfa_verified {
+        return Err(AppError::Forbidden(
+            "MFA-verified session required for this operation".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `user_id`'s role carries platform administrative authority.
@@ -216,6 +248,7 @@ pub async fn authorize_tenant_admin(
     tenant_id: &str,
 ) -> Result<(), AppError> {
     if is_platform_admin(pool, &user.user_id).await? {
+        require_mfa_assurance(pool, user).await?;
         return Ok(());
     }
     if user.tenant_id.is_empty() || user.tenant_id != tenant_id {
@@ -224,6 +257,7 @@ pub async fn authorize_tenant_admin(
     if !is_tenant_admin(pool, &user.user_id).await? {
         return Err(AppError::Forbidden("Tenant administrator required".into()));
     }
+    require_mfa_assurance(pool, user).await?;
     let active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM tenants WHERE id = $1")
         .bind(tenant_id)
         .fetch_optional(pool)

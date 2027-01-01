@@ -1,11 +1,84 @@
-use super::{get_cookie_samesite, is_allowed_origin, is_cookie_secure, urlencoding};
+use super::{get_cookie_samesite, is_allowed_origin, is_cookie_secure};
 use crate::error::{AppError, Result};
 use axum::extract::{Query, State};
 use axum::response::Redirect;
-use axum_extra::extract::cookie::{Cookie, CookieJar};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use base64::Engine;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use rand::RngCore;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tracing::{error, info};
+
+/// RFC 3986 unreserved characters are left intact; everything else is percent-encoded.
+const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+const OAUTH_COOKIE_MAX_AGE_SECONDS: i64 = 600;
+const OAUTH_PKCE_COOKIE_NAME: &str = "oauth_pkce_verifier";
+
+fn encode_query_component(value: &str) -> String {
+    utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
+}
+
+fn generate_pkce_pair() -> (String, String) {
+    let mut verifier_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut verifier_bytes);
+    let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifier_bytes);
+    let challenge = pkce_s256_challenge(&verifier);
+    (verifier, challenge)
+}
+
+fn pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn oauth_cookie_samesite(state: &crate::AppState) -> SameSite {
+    let samesite = get_cookie_samesite(state);
+    if samesite == SameSite::None {
+        SameSite::None
+    } else {
+        SameSite::Lax
+    }
+}
+
+fn build_short_lived_cookie(
+    name: &'static str,
+    value: String,
+    is_secure: bool,
+    same_site: SameSite,
+) -> Cookie<'static> {
+    let base = Cookie::build((name, value))
+        .path("/")
+        .http_only(true)
+        .secure(is_secure)
+        .same_site(same_site)
+        .build();
+    let with_max_age = format!("{}; Max-Age={OAUTH_COOKIE_MAX_AGE_SECONDS}", base);
+    Cookie::parse_encoded(with_max_age)
+        .map(|c| c.into_owned())
+        .unwrap_or(base)
+}
+
+fn build_removal_cookie(
+    name: &'static str,
+    is_secure: bool,
+    same_site: SameSite,
+) -> Cookie<'static> {
+    let mut cookie = Cookie::build((name, ""))
+        .path("/")
+        .http_only(true)
+        .secure(is_secure)
+        .same_site(same_site)
+        .build();
+    cookie.make_removal();
+    cookie
+}
 
 #[derive(Deserialize)]
 pub struct OAuthCallbackQuery {
@@ -68,21 +141,23 @@ pub async fn github_login(
         ));
     }
     let oauth_state = crate::services::auth::create_oauth_state();
-    let samesite = get_cookie_samesite(&state);
-    let cookie_samesite = if samesite == axum_extra::extract::cookie::SameSite::None {
-        axum_extra::extract::cookie::SameSite::None
-    } else {
-        axum_extra::extract::cookie::SameSite::Lax
-    };
+    let (pkce_verifier, pkce_challenge) = generate_pkce_pair();
+    let cookie_samesite = oauth_cookie_samesite(&state);
     let is_secure = is_cookie_secure(&state, cookie_samesite);
-    let cookie = Cookie::build(("oauth_state", oauth_state.clone()))
-        .path("/")
-        .http_only(true)
-        .secure(is_secure)
-        .same_site(cookie_samesite)
-        .build();
+    let cookie = build_short_lived_cookie(
+        "oauth_state",
+        oauth_state.clone(),
+        is_secure,
+        cookie_samesite,
+    );
+    let pkce_cookie = build_short_lived_cookie(
+        OAUTH_PKCE_COOKIE_NAME,
+        pkce_verifier,
+        is_secure,
+        cookie_samesite,
+    );
 
-    let mut jar = jar.add(cookie);
+    let mut jar = jar.add(cookie).add(pkce_cookie);
 
     let referer = headers
         .get(axum::http::header::REFERER)
@@ -101,25 +176,27 @@ pub async fn github_login(
             let allowed = is_allowed_origin(&origin, &state);
 
             if allowed {
-                let redirect_cookie = Cookie::build(("oauth_redirect_origin", origin))
-                    .path("/")
-                    .http_only(true)
-                    .secure(is_secure)
-                    .same_site(cookie_samesite)
-                    .build();
+                let redirect_cookie = build_short_lived_cookie(
+                    "oauth_redirect_origin",
+                    origin,
+                    is_secure,
+                    cookie_samesite,
+                );
                 jar = jar.add(redirect_cookie);
             }
         }
     }
 
     let base_url = resolve_backend_base_url(&state, &headers);
+    let redirect_uri = format!("{}/api/v1/auth/github/callback", base_url);
     let auth_url = format!(
         // Identity only: read:user + user:email. Repository access is granted
         // separately through the GitHub App installation flow, never by login.
-        "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}/api/v1/auth/github/callback&state={}&scope=read:user,user:email",
-        state.settings().github_client_id,
-        base_url,
-        oauth_state
+        "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&state={}&scope=read:user,user:email&code_challenge={}&code_challenge_method=S256",
+        encode_query_component(&state.settings().github_client_id),
+        encode_query_component(&redirect_uri),
+        encode_query_component(&oauth_state),
+        encode_query_component(&pkce_challenge),
     );
     Ok((jar, Redirect::temporary(&auth_url)))
 }
@@ -130,14 +207,26 @@ pub async fn github_callback(
     jar: CookieJar,
     Query(query): Query<OAuthCallbackQuery>,
 ) -> (CookieJar, Redirect) {
+    let cookie_samesite = oauth_cookie_samesite(&state);
+    let is_secure = is_cookie_secure(&state, cookie_samesite);
+
     let redirect_origin = jar
         .get("oauth_redirect_origin")
         .map(|c| c.value().to_string());
-    let jar = jar.remove(
-        Cookie::build(("oauth_redirect_origin", ""))
-            .path("/")
-            .build(),
-    );
+    let pkce_verifier = jar
+        .get(OAUTH_PKCE_COOKIE_NAME)
+        .map(|c| c.value().to_string());
+    let jar = jar
+        .add(build_removal_cookie(
+            "oauth_redirect_origin",
+            is_secure,
+            cookie_samesite,
+        ))
+        .add(build_removal_cookie(
+            OAUTH_PKCE_COOKIE_NAME,
+            is_secure,
+            cookie_samesite,
+        ));
 
     let frontend_base = redirect_origin
         .filter(|o| is_allowed_origin(o, &state))
@@ -148,20 +237,41 @@ pub async fn github_callback(
                 .trim_end_matches('/')
                 .to_string()
         });
-    let error_redirect = |msg: &str| {
-        error!("GitHub OAuth error: {}", msg);
-        let url = format!("{}/login?oauth_error={}", frontend_base, urlencoding(msg));
+    let error_redirect = |public_msg: &str| {
+        let url = format!(
+            "{}/login?oauth_error={}",
+            frontend_base,
+            encode_query_component(public_msg)
+        );
         Redirect::temporary(&url)
     };
 
     let stored_state = match jar.get("oauth_state").map(|c| c.value().to_string()) {
         Some(s) => s,
-        None => return (jar, error_redirect("Missing OAuth state cookie")),
+        None => {
+            error!("GitHub OAuth error: missing oauth_state cookie");
+            return (
+                jar.add(build_removal_cookie(
+                    "oauth_state",
+                    is_secure,
+                    cookie_samesite,
+                )),
+                error_redirect("Invalid OAuth session. Please try again."),
+            );
+        }
     };
+    let jar = jar.add(build_removal_cookie(
+        "oauth_state",
+        is_secure,
+        cookie_samesite,
+    ));
     if !crate::services::csrf::constant_time_eq(query.state.as_bytes(), stored_state.as_bytes()) {
-        return (jar, error_redirect("Invalid OAuth state"));
+        error!("GitHub OAuth error: state mismatch");
+        return (
+            jar,
+            error_redirect("Invalid OAuth session. Please try again."),
+        );
     }
-    let jar = jar.remove(Cookie::build(("oauth_state", "")).path("/").build());
 
     let base_url = resolve_backend_base_url(&state, &headers);
     let redirect_uri = format!("{}/api/v1/auth/github/callback", base_url);
@@ -174,19 +284,31 @@ pub async fn github_callback(
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap_or_default();
+    let verifier = match pkce_verifier.as_deref().filter(|v| !v.is_empty()) {
+        Some(v) => v,
+        None => {
+            error!("GitHub OAuth error: missing oauth_pkce_verifier cookie");
+            return (
+                jar,
+                error_redirect("Invalid OAuth session. Please try again."),
+            );
+        }
+    };
+    let token_form: Vec<(&str, &str)> = vec![
+        ("client_id", state.settings().github_client_id.as_str()),
+        (
+            "client_secret",
+            state.settings().github_client_secret.as_str(),
+        ),
+        ("code", query.code.as_str()),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("code_verifier", verifier),
+    ];
     let token_res = client
         .post("https://github.com/login/oauth/access_token")
         .header("Accept", "application/json")
         .header("User-Agent", "Fire-Crow-Backend")
-        .form(&[
-            ("client_id", state.settings().github_client_id.as_str()),
-            (
-                "client_secret",
-                state.settings().github_client_secret.as_str(),
-            ),
-            ("code", query.code.as_str()),
-            ("redirect_uri", redirect_uri.as_str()),
-        ])
+        .form(&token_form)
         .send()
         .await;
 
@@ -194,27 +316,30 @@ pub async fn github_callback(
         Ok(r) => match r.text().await {
             Ok(t) => t,
             Err(e) => {
+                error!("GitHub OAuth failed to read token response: {e}");
                 return (
                     jar,
-                    error_redirect(&format!("Failed to read token response: {e}")),
-                )
+                    error_redirect("Unable to complete GitHub authentication. Please try again."),
+                );
             }
         },
         Err(e) => {
+            error!("GitHub OAuth token request failed: {e}");
             return (
                 jar,
-                error_redirect(&format!("GitHub token request failed: {e}")),
-            )
+                error_redirect("Unable to complete GitHub authentication. Please try again."),
+            );
         }
     };
 
     let token_data: GitHubTokenResponse = match serde_json::from_str(&token_body) {
         Ok(t) => t,
         Err(e) => {
+            error!("GitHub OAuth token parse error: {e}");
             return (
                 jar,
-                error_redirect(&format!("GitHub token parse error: {e}")),
-            )
+                error_redirect("Unable to complete GitHub authentication. Please try again."),
+            );
         }
     };
 
@@ -233,37 +358,41 @@ pub async fn github_callback(
         Ok(r) => match r.text().await {
             Ok(t) => t,
             Err(e) => {
+                error!("GitHub OAuth failed to read user response: {e}");
                 return (
                     jar,
-                    error_redirect(&format!("Failed to read user response: {e}")),
-                )
+                    error_redirect("Unable to fetch GitHub profile. Please try again."),
+                );
             }
         },
         Err(e) => {
+            error!("GitHub OAuth user request failed: {e}");
             return (
                 jar,
-                error_redirect(&format!("GitHub user request failed: {e}")),
-            )
+                error_redirect("Unable to fetch GitHub profile. Please try again."),
+            );
         }
     };
 
     let gh_user: GitHubUser = match serde_json::from_str(&user_body) {
         Ok(u) => u,
         Err(e) => {
+            error!("GitHub OAuth user parse error: {e}");
             return (
                 jar,
-                error_redirect(&format!("GitHub user parse error: {e}")),
-            )
+                error_redirect("Unable to fetch GitHub profile. Please try again."),
+            );
         }
     };
 
     let github_id_str = gh_user.id.to_string();
 
-    let db_user_opt =
-        sqlx::query_as::<_, crate::models::User>("SELECT * FROM users WHERE github_id = $1")
-            .bind(&github_id_str)
-            .fetch_optional(state.pool())
-            .await;
+    let db_user_opt = sqlx::query_as::<_, (String, String, bool, Option<chrono::NaiveDateTime>)>(
+        "SELECT id, username, is_active, deleted_at FROM users WHERE github_id = $1",
+    )
+    .bind(&github_id_str)
+    .fetch_optional(state.pool())
+    .await;
 
     let db_user = match db_user_opt {
         Ok(u) => u,
@@ -286,7 +415,23 @@ pub async fn github_callback(
     // authenticated session, which does not exist yet - see the follow-up note
     // in the commit message.
 
-    let user = if let Some(mut existing) = db_user {
+    let (user_id, user_username) = if let Some((
+        existing_id,
+        existing_username,
+        is_active,
+        deleted_at,
+    )) = db_user
+    {
+        if !is_active || deleted_at.is_some() {
+            error!(
+                "GitHub OAuth blocked for inactive/deleted user {}",
+                existing_id
+            );
+            return (
+                jar,
+                error_redirect("This account is deactivated or has been deleted."),
+            );
+        }
         let encrypted = match state.crypto().encrypt_secret(&token_data.access_token) {
             Ok(e) => e,
             Err(e) => {
@@ -301,7 +446,7 @@ pub async fn github_callback(
             sqlx::query("UPDATE users SET github_id = $1, github_access_token = $2 WHERE id = $3")
                 .bind(&github_id_str)
                 .bind(&encrypted)
-                .bind(&existing.id)
+                .bind(&existing_id)
                 .execute(state.pool())
                 .await
         {
@@ -310,16 +455,14 @@ pub async fn github_callback(
             // an OAuth token the server never stored.
             error!(
                 "Failed to persist GitHub identity for user {}: {}",
-                existing.id, e
+                existing_id, e
             );
             return (
                 jar,
                 error_redirect("Could not link this GitHub account. Please try again."),
             );
         }
-        existing.github_id = Some(github_id_str);
-        existing.github_access_token = Some(token_data.access_token);
-        existing
+        (existing_id, existing_username)
     } else {
         let new_id = uuid::Uuid::new_v4().to_string();
         let username = format!(
@@ -338,9 +481,14 @@ pub async fn github_callback(
                 );
             }
         };
+        let normalized_email = gh_user
+            .email
+            .as_deref()
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty());
         match sqlx::query(
             "INSERT INTO users (id, username, email, is_active, credit_balance, github_id, github_access_token, created_at) VALUES ($1, $2, $3, true, 0.0, $4, $5, $6)")
-            .bind(&new_id).bind(&username).bind(&gh_user.email)
+            .bind(&new_id).bind(&username).bind(&normalized_email)
             .bind(&github_id_str).bind(&encrypted).bind(now)
             .execute(state.pool()).await {
             Ok(_) => {},
@@ -348,7 +496,7 @@ pub async fn github_callback(
                 // `users.email` is UNIQUE. Without the email-match fallback above,
                 // an address already in use means someone else holds the account,
                 // so say so rather than leaking the constraint name.
-                if gh_user.email.is_some() {
+                if normalized_email.is_some() {
                     // Phase 20: the sqlx error embeds `Key (email)=(…)` — the
                     // claimant's address must not reach the log. The GitHub
                     // subject identifies the collision without PII.
@@ -360,20 +508,25 @@ pub async fn github_callback(
                         "An account already exists for this email address. Sign in with your password instead.",
                     ));
                 }
+                error!("GitHub signup failed for github_id {}", gh_user.id);
                 return (jar, error_redirect("Could not create an account. Please try again."));
             }
         };
-        match sqlx::query_as::<_, crate::models::User>("SELECT * FROM users WHERE id = $1")
+        match sqlx::query_as::<_, (String, String)>("SELECT id, username FROM users WHERE id = $1")
             .bind(&new_id)
             .fetch_one(state.pool())
             .await
         {
             Ok(u) => u,
             Err(e) => {
+                error!(
+                    "GitHub OAuth failed to fetch newly created user {}: {e}",
+                    new_id
+                );
                 return (
                     jar,
-                    error_redirect(&format!("Failed to fetch new user: {e}")),
-                )
+                    error_redirect("Authentication service error. Please try again."),
+                );
             }
         }
     };
@@ -390,37 +543,90 @@ pub async fn github_callback(
     if let Err(e) = crate::services::auth::create_exchange_code(
         state.pool(),
         &exchange_code,
-        &user.id,
-        &user.username,
+        &user_id,
+        &user_username,
         "oauth-exchange-no-token",
         120,
         state.crypto(),
     )
     .await
     {
+        error!(
+            "GitHub OAuth exchange code creation failed for user {}: {e}",
+            user_id
+        );
         return (
             jar,
-            error_redirect(&format!("Exchange code creation failed: {e}")),
+            error_redirect("Could not complete sign-in. Please try again."),
         );
     }
 
-    let _ = crate::services::security_log::record_security_event(
+    if let Err(e) = crate::services::security_log::record_security_event(
         state.pool(),
-        Some(&user.id),
+        Some(&user_id),
         None,
         "oauth_github_success",
         None,
         None,
     )
-    .await;
+    .await
+    {
+        error!(
+            "Failed to record oauth_github_success security event for user {}: {e}",
+            user_id
+        );
+    }
 
     let frontend_redirect = format!("{}/login?code={}", frontend_base, exchange_code);
     info!(
         "GitHub OAuth success for user: {}, redirecting to frontend",
-        user.username
+        user_username
     );
     (jar, Redirect::temporary(&frontend_redirect))
 }
 
-// HIGH-08: previously cast `char as u8`, corrupting any non-ASCII character.
-// Uses RFC 3986 percent-encoding over UTF-8 bytes instead (preserves -_.~).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_query_component_encodes_reserved_and_unicode() {
+        assert_eq!(
+            encode_query_component("https://api.example.com/callback?a=1&b=2"),
+            "https%3A%2F%2Fapi.example.com%2Fcallback%3Fa%3D1%26b%3D2"
+        );
+        assert_eq!(encode_query_component("azAZ09-_.~"), "azAZ09-_.~");
+        assert_eq!(encode_query_component("a b"), "a%20b");
+    }
+
+    #[test]
+    fn short_lived_cookie_sets_max_age_and_security_flags() {
+        let cookie =
+            build_short_lived_cookie("oauth_state", "state123".into(), true, SameSite::None);
+        assert_eq!(cookie.name(), "oauth_state");
+        assert_eq!(cookie.value(), "state123");
+        assert_eq!(cookie.path(), Some("/"));
+        assert_eq!(cookie.http_only(), Some(true));
+        assert_eq!(cookie.secure(), Some(true));
+        assert_eq!(cookie.same_site(), Some(SameSite::None));
+        assert!(cookie.to_string().contains("Max-Age=600"));
+    }
+
+    #[test]
+    fn removal_cookie_preserves_security_and_samesite_flags() {
+        let cookie = build_removal_cookie("oauth_state", true, SameSite::None);
+        assert_eq!(cookie.path(), Some("/"));
+        assert_eq!(cookie.http_only(), Some(true));
+        assert_eq!(cookie.secure(), Some(true));
+        assert_eq!(cookie.same_site(), Some(SameSite::None));
+        assert!(cookie.to_string().contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn pkce_challenge_matches_rfc7636_s256() {
+        // RFC 7636 Appendix B test vector
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(pkce_s256_challenge(verifier), expected);
+    }
+}

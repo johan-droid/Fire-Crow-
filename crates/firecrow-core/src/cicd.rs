@@ -15,11 +15,176 @@ use crate::policy::Policy;
 use crate::scanners::{ScannerAdapter, ScannerOutput};
 use crate::types::{ConfidenceBand, Finding, ScannerRunSummary, ScannerStatus, Severity};
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 use walkdir::WalkDir;
+use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::{Yaml, YamlLoader};
+
+const MAX_CICD_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_CICD_WALK_DEPTH: usize = 32;
+const MAX_CICD_WALK_ENTRIES: usize = 20_000;
+const MAX_YAML_ALIASES: usize = 50;
+const MAX_YAML_DEPTH: usize = 64;
+const MAX_YAML_EVENTS: usize = 100_000;
+const MAX_YAML_EXPANDED_NODES: usize = 10_000;
+
+fn open_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0x800;
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ))]
+        const O_NOFOLLOW: i32 = 0x8000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            ))
+        ))]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const O_NONBLOCK: i32 = 0x4;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const O_NOFOLLOW: i32 = 0x100;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd"
+        )))]
+        const O_NONBLOCK: i32 = 0;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd"
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let mut file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Pre-flight YAML event guard to stop Billion Laughs alias expansion and
+/// deeply nested documents before invoking `YamlLoader::load_from_str`.
+fn validate_yaml_bounds(content: &str) -> bool {
+    let mut parser = Parser::new_from_str(content);
+    let mut aliases: usize = 0;
+    let mut events: usize = 0;
+    let mut depth: usize = 0;
+    let mut total_expanded_nodes: usize = 0;
+    let mut anchor_weights: HashMap<usize, usize> = HashMap::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+
+    loop {
+        let Ok((event, _)) = parser.next_token() else {
+            return false;
+        };
+        events += 1;
+        if events > MAX_YAML_EVENTS {
+            return false;
+        }
+        match event {
+            Event::StreamEnd => return true,
+            Event::DocumentEnd => {
+                anchor_weights.clear();
+            }
+            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
+                depth += 1;
+                if depth > MAX_YAML_DEPTH {
+                    return false;
+                }
+                stack.push((anchor, 1));
+            }
+            Event::SequenceEnd | Event::MappingEnd => {
+                depth = depth.saturating_sub(1);
+                let Some((anchor, weight)) = stack.pop() else {
+                    return false;
+                };
+                if anchor != 0 {
+                    anchor_weights.insert(anchor, weight);
+                }
+                if let Some((_, parent_weight)) = stack.last_mut() {
+                    *parent_weight = parent_weight.saturating_add(weight);
+                    if *parent_weight > MAX_YAML_EXPANDED_NODES {
+                        return false;
+                    }
+                }
+                total_expanded_nodes = total_expanded_nodes.saturating_add(1);
+                if total_expanded_nodes > MAX_YAML_EXPANDED_NODES {
+                    return false;
+                }
+            }
+            Event::Scalar(_, _, anchor, _) => {
+                if anchor != 0 {
+                    anchor_weights.insert(anchor, 1);
+                }
+                if let Some((_, parent_weight)) = stack.last_mut() {
+                    *parent_weight = parent_weight.saturating_add(1);
+                    if *parent_weight > MAX_YAML_EXPANDED_NODES {
+                        return false;
+                    }
+                }
+                total_expanded_nodes = total_expanded_nodes.saturating_add(1);
+                if total_expanded_nodes > MAX_YAML_EXPANDED_NODES {
+                    return false;
+                }
+            }
+            Event::Alias(id) => {
+                aliases += 1;
+                if aliases > MAX_YAML_ALIASES {
+                    return false;
+                }
+                // Reject cyclic/self-referential aliases.
+                if id != 0 && stack.iter().any(|(open_anchor, _)| *open_anchor == id) {
+                    return false;
+                }
+                let weight = anchor_weights.get(&id).copied().unwrap_or(1);
+                if let Some((_, parent_weight)) = stack.last_mut() {
+                    *parent_weight = parent_weight.saturating_add(weight);
+                    if *parent_weight > MAX_YAML_EXPANDED_NODES {
+                        return false;
+                    }
+                }
+                total_expanded_nodes = total_expanded_nodes.saturating_add(weight);
+                if total_expanded_nodes > MAX_YAML_EXPANDED_NODES {
+                    return false;
+                }
+            }
+            Event::Nothing | Event::StreamStart | Event::DocumentStart => {}
+        }
+    }
+}
 
 pub struct CicdScanner;
 
@@ -31,11 +196,17 @@ impl ScannerAdapter for CicdScanner {
     fn scan(&self, root: &Path, policy: &Policy) -> ScannerOutput {
         let mut findings = Vec::new();
 
+        let mut walked_entries: usize = 0;
         for entry in WalkDir::new(root)
             .follow_links(false)
+            .max_depth(MAX_CICD_WALK_DEPTH)
             .into_iter()
             .filter_map(|e| e.ok())
         {
+            walked_entries += 1;
+            if walked_entries > MAX_CICD_WALK_ENTRIES {
+                break;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -59,7 +230,8 @@ impl ScannerAdapter for CicdScanner {
             if !is_workflow && !is_dockerfile {
                 continue;
             }
-            let Ok(content) = std::fs::read_to_string(path) else {
+            // Bound file size (1 MiB) and refuse symlinks/FIFOs via O_NOFOLLOW | O_NONBLOCK.
+            let Some(content) = open_regular_file_bounded(path, MAX_CICD_FILE_BYTES) else {
                 continue;
             };
 
@@ -198,14 +370,27 @@ pub fn analyze_github_workflow(rel_path: &str, content: &str) -> Vec<Finding> {
         Regex::new(r"\$\{\{\s*(github\.event\.[^}]+)\}\}").expect("valid workflow expr regex")
     });
 
-    let Ok(docs) = YamlLoader::load_from_str(content) else {
+    if !validate_yaml_bounds(content) {
         return Vec::new();
-    };
-    let Some(doc) = docs.first() else {
+    }
+    let Ok(docs) = YamlLoader::load_from_str(content) else {
         return Vec::new();
     };
 
     let mut findings = Vec::new();
+    for doc in &docs {
+        analyze_github_workflow_doc(rel_path, content, doc, expr_re, &mut findings);
+    }
+    findings
+}
+
+fn analyze_github_workflow_doc(
+    rel_path: &str,
+    content: &str,
+    doc: &Yaml,
+    expr_re: &Regex,
+    findings: &mut Vec<Finding>,
+) {
     let is_prt = has_pull_request_target_trigger(doc);
 
     let top_permissions = yaml_get(doc, "permissions");
@@ -245,7 +430,7 @@ pub fn analyze_github_workflow(rel_path: &str, content: &str) -> Vec<Finding> {
                 "Add `permissions: { contents: read }` at workflow level and elevate per job only as required.",
             ));
         }
-        return findings;
+        return;
     };
 
     let mut all_jobs_define_permissions = !jobs.is_empty();
@@ -292,7 +477,7 @@ pub fn analyze_github_workflow(rel_path: &str, content: &str) -> Vec<Finding> {
                 }
 
                 // 2. Check `pull_request_target` + checkout of untrusted PR head
-                if is_prt && uses.starts_with("actions/checkout") {
+                if is_prt && uses.to_ascii_lowercase().starts_with("actions/checkout") {
                     if let Some(with_map) = yaml_get(step, "with") {
                         let ref_val = yaml_get(with_map, "ref")
                             .and_then(|r| r.as_str())
@@ -351,8 +536,6 @@ pub fn analyze_github_workflow(rel_path: &str, content: &str) -> Vec<Finding> {
             "Add `permissions: { contents: read }` at workflow level and elevate per job only as required.",
         ));
     }
-
-    findings
 }
 
 /// Analyze one Dockerfile deterministically across all build stages.

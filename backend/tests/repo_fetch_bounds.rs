@@ -370,6 +370,7 @@ fn scan_dirs() -> Vec<PathBuf> {
 async fn bomb_fetch_fails_and_cleans_up() {
     let _guard = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", server.uri());
 
     Mock::given(method("GET"))

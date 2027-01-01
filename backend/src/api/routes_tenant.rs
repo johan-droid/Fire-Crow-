@@ -76,6 +76,17 @@ pub async fn update_tenant(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<Tenant>> {
     crate::middleware::auth::authorize_tenant_admin(state.pool(), &user, &id).await?;
+    let is_platform =
+        crate::middleware::auth::is_platform_admin(state.pool(), &user.user_id).await?;
+    let touches_privileged_fields = ["plan", "max_users", "max_storage_gb"]
+        .iter()
+        .any(|field| payload.get(*field).is_some_and(|v| !v.is_null()));
+    if touches_privileged_fields && !is_platform {
+        return Err(AppError::Forbidden(
+            "Only platform administrators may modify plan or quota limits".into(),
+        ));
+    }
+
     let updates = TenantUpdate {
         name: payload
             .get("name")
@@ -85,10 +96,14 @@ pub async fn update_tenant(
             .get("domain")
             .and_then(|v| v.as_str())
             .map(String::from),
-        plan: payload
-            .get("plan")
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        plan: if is_platform {
+            payload
+                .get("plan")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        } else {
+            None
+        },
         usecase: payload
             .get("usecase")
             .and_then(|v| v.as_str())
@@ -104,14 +119,22 @@ pub async fn update_tenant(
         // P2-E (ZT-06-20): `as i32` truncates i64 silently; a huge value
         // wraps negative and a negative one is stored verbatim. Clamp to
         // 0..=i32::MAX before the cast so neither can happen.
-        max_users: payload
-            .get("max_users")
-            .and_then(|v| v.as_i64())
-            .map(|v| v.clamp(0, i32::MAX as i64) as i32),
-        max_storage_gb: payload
-            .get("max_storage_gb")
-            .and_then(|v| v.as_i64())
-            .map(|v| v.clamp(0, i32::MAX as i64) as i32),
+        max_users: if is_platform {
+            payload
+                .get("max_users")
+                .and_then(|v| v.as_i64())
+                .map(|v| v.clamp(0, i32::MAX as i64) as i32)
+        } else {
+            None
+        },
+        max_storage_gb: if is_platform {
+            payload
+                .get("max_storage_gb")
+                .and_then(|v| v.as_i64())
+                .map(|v| v.clamp(0, i32::MAX as i64) as i32)
+        } else {
+            None
+        },
     };
 
     TenantService::update(state.pool(), &id, &updates)

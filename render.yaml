@@ -79,11 +79,27 @@ services:
         sync: false
       - key: GITHUB_CLIENT_SECRET
         sync: false
-      # Render Free has no Docker daemon. Keep the fail-closed container mode;
-      # native mode is refused when RENDER is set. API and auth routes work,
-      # but real scanner execution is unavailable on this plan.
+      # Render Free has no Docker daemon. Run the Docker-free native engine
+      # packaged in backend/Dockerfile (native Rust + Gitleaks 8.30.1 +
+      # OSV-Scanner 2.7.0 when OSV_EGRESS_PROXY is configured) sequentially
+      # with resource-aware admission control. Process-level isolation only.
+      # Semgrep and Trivy (opt-in INSTALL_TRIVY=true) are NOT bundled in the
+      # default free-tier image due to memory/disk constraints on 512 MB.
       - key: SCANNER_EXECUTION_MODE
-        value: "container"
+        value: "native"
+      # Required for OSV-Scanner in native mode; OSV fails closed when unset.
+      - key: OSV_EGRESS_PROXY
+        sync: false
+      - key: DEFAULT_SCAN_PROFILE
+        value: "standard"
+      - key: MAX_CONCURRENT_EXTERNAL_SCANNERS
+        value: "1"
+      - key: SCANNER_MEMORY_BUDGET_MB
+        value: "200"
+      - key: TRIVY_CACHE_DIR
+        value: "/tmp/trivy-cache"
+      - key: TRIVY_DB_MAX_AGE_HOURS
+        value: "24"
 
 databases:
   - name: firecrow-db

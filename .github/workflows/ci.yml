@@ -12,6 +12,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -82,7 +85,24 @@ jobs:
             --test scanner_agents_real \
             --test scanner_terminal_immutability \
             --test github_installation_flow \
+            --test auth_rate_limits \
+            --test csrf_origin_policy \
+            --test deletion_lifecycle \
+            --test docker_free_scanners \
+            --test exchange_code_atomicity \
+            --test exchange_log_redaction \
+            --test github_app \
+            --test iam_authorization \
+            --test mfa_enforcement \
+            --test rate_limit_audit \
+            --test rate_limit_buckets \
+            --test secret_key_config \
+            --test session_security \
+            --test system_authorization \
+            --test token_purpose \
             -- --test-threads=1
+          # Note: phase8_adversarial is intentionally excluded here because it
+          # requires real gitleaks and osv-scanner binaries on PATH.
 
   cli-workspace:
     runs-on: ubuntu-latest

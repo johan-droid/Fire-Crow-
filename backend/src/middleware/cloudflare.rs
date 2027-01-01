@@ -326,21 +326,29 @@ pub fn peer_ip_of<B>(req: &Request<B>) -> Option<IpAddr> {
 
 /// Middleware that inspects Cloudflare edge headers and attaches `CloudflareInfo` extension to the request.
 pub async fn cloudflare_middleware(mut req: Request, next: Next) -> Result<Response, StatusCode> {
-    let headers = req.headers();
-
-    let ray_id = headers
-        .get("cf-ray")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
-    let country = headers
-        .get("cf-ipcountry")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
     let peer_ip = peer_ip_of(&req);
 
     let trusted_edge = peer_ip.map(is_cloudflare_peer).unwrap_or(false);
+    let headers = req.headers();
+
+    let ray_id = if trusted_edge {
+        headers
+            .get("cf-ray")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+
+    let country = if trusted_edge {
+        headers
+            .get("cf-ipcountry")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+
     let is_behind_cf =
         trusted_edge && (ray_id.is_some() || headers.contains_key("cf-connecting-ip"));
 

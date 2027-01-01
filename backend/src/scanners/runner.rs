@@ -73,12 +73,15 @@ pub async fn run_adapters(
     }
 }
 
-/// Default deterministic v1 scanner suite (zero LLM calls).
+/// Default deterministic Docker-free scanner suite (zero LLM calls).
+/// Ordered sequentially from lightest to heaviest for single-worker Render Free execution.
 pub fn default_adapters() -> Vec<Arc<dyn ScannerAdapter>> {
     vec![
-        Arc::new(super::GitleaksAdapter),
-        Arc::new(super::SemgrepAdapter),
-        Arc::new(super::OsvAdapter),
+        Arc::new(super::NativeAdapter),
         Arc::new(super::CicdAdapter),
+        Arc::new(super::GitleaksAdapter),
+        Arc::new(super::OsvAdapter),
+        Arc::new(super::SemgrepAdapter),
+        Arc::new(super::TrivyAdapter),
     ]
 }

@@ -73,6 +73,128 @@ fn annotate_reachability(findings: &mut [Finding], source_dir: &std::path::Path)
     }
 }
 
+/// Abort-on-drop guard for background lease heartbeat pollers (`HIGH-12`).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Deterministic cross-scanner deduplication preserving full provenance.
+///
+/// Groups overlapping detections across complementary engines without merging
+/// distinct issues solely by title:
+/// - Secrets: `(file_path, line_number, "secret")` (e.g., `native` + `gitleaks` + `trivy`)
+/// - Dependency CVEs: `(package, installed_version, vuln_id)` (e.g., `osv` + `trivy`)
+/// - SAST: `(file_path, line_number, cwe_id)` (e.g., `native` + `semgrep`)
+///
+/// Keeps the highest-authority finding as representative (`gitleaks` > `trivy` >
+/// `native` for secrets; `osv` > `trivy` for deps; `semgrep` > `native` for SAST)
+/// and records all detecting tools in `metadata_json.corroborated_by` so scoring
+/// never double-counts duplicates.
+pub fn deduplicate_cross_scanner_findings(findings: Vec<Finding>) -> (Vec<Finding>, usize) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn authority(scanner: &str) -> u8 {
+        match scanner {
+            "gitleaks" | "osv" | "semgrep" => 3,
+            "trivy" => 2,
+            "cicd" => 2,
+            "native" => 1,
+            _ => 0,
+        }
+    }
+
+    fn dedup_key(f: &Finding) -> Option<String> {
+        let fp = f.file_path.as_deref().unwrap_or("").trim();
+        let line = f.line_number.unwrap_or(0);
+        let meta: serde_json::Value = f
+            .metadata_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let cat = meta.get("category").and_then(|v| v.as_str()).unwrap_or("");
+        let scanner = f.scanner_name.as_deref().unwrap_or("");
+
+        if scanner == "osv" || (scanner == "trivy" && cat == "dependency") {
+            let pkg = meta.get("package").and_then(|v| v.as_str())?;
+            let ver = meta.get("installed_version").and_then(|v| v.as_str())?;
+            let vid = meta
+                .get("vulnerability_id")
+                .or_else(|| meta.get("rule_id"))
+                .and_then(|v| v.as_str())?;
+            return Some(format!(
+                "dep:{}:{}@{}",
+                pkg.to_ascii_lowercase(),
+                ver,
+                vid.to_ascii_uppercase()
+            ));
+        }
+
+        if (scanner == "gitleaks" || cat == "secret") && !fp.is_empty() && line > 0 {
+            return Some(format!("sec:{fp}:{line}"));
+        }
+
+        if (scanner == "semgrep" || cat == "sast") && !fp.is_empty() && line > 0 {
+            if let Some(cwe) = f.cwe_id.as_deref().filter(|c| !c.trim().is_empty()) {
+                return Some(format!("sast:{fp}:{line}:{}", cwe.to_ascii_uppercase()));
+            }
+        }
+
+        None
+    }
+
+    let mut groups: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
+    let mut unkeyed: Vec<Finding> = Vec::new();
+
+    for f in findings {
+        if let Some(k) = dedup_key(&f) {
+            groups.entry(k).or_default().push(f);
+        } else {
+            unkeyed.push(f);
+        }
+    }
+
+    let mut out = unkeyed;
+    let mut merged_count = 0usize;
+
+    for (_k, mut group) in groups {
+        if group.len() == 1 {
+            out.push(group.pop().expect("len == 1"));
+            continue;
+        }
+        merged_count += group.len() - 1;
+        let mut sources: BTreeSet<String> = BTreeSet::new();
+        for f in &group {
+            if let Some(s) = f.scanner_name.as_deref() {
+                sources.insert(s.to_string());
+            }
+        }
+        group.sort_by(|a, b| {
+            authority(b.scanner_name.as_deref().unwrap_or(""))
+                .cmp(&authority(a.scanner_name.as_deref().unwrap_or("")))
+        });
+        let mut primary = group.remove(0);
+        if sources.len() > 1 {
+            if let Some(raw) = primary.metadata_json.as_deref() {
+                if let Ok(serde_json::Value::Object(mut obj)) =
+                    serde_json::from_str::<serde_json::Value>(raw)
+                {
+                    obj.insert(
+                        "corroborated_by".into(),
+                        serde_json::json!(sources.into_iter().collect::<Vec<_>>()),
+                    );
+                    primary.metadata_json = Some(serde_json::Value::Object(obj).to_string());
+                }
+            }
+        }
+        out.push(primary);
+    }
+
+    (out, merged_count)
+}
+
 /// Terminal outcome of the pipeline.
 enum Outcome {
     Ok,
@@ -86,7 +208,12 @@ fn scanner_run_records(
 ) -> Vec<execution::ScannerRunRecord> {
     execution_map
         .iter()
-        .filter(|(name, _)| matches!(name.as_str(), "gitleaks" | "osv" | "semgrep" | "cicd"))
+        .filter(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "native" | "cicd" | "gitleaks" | "osv" | "semgrep" | "trivy"
+            )
+        })
         .map(|(name, record)| {
             let text = |key: &str| {
                 record
@@ -157,6 +284,10 @@ pub struct ExecutionInput {
     /// When set, only findings whose file path is in this diff scope are
     /// reported. `None` scans the whole repository; `Some(empty)` reports none.
     pub changed_files: Option<std::collections::BTreeSet<String>>,
+    /// When `true`, the pipeline must never fall back to the `GITHUB_TOKEN`
+    /// environment variable if `github_token` is absent or empty. Always set
+    /// for installation-scoped jobs and worker-resolved credential paths.
+    pub no_platform_token_fallback: bool,
 }
 
 fn normalize_scope_path(path: &str) -> String {
@@ -185,23 +316,29 @@ pub async fn execute_audit_job(
 ) -> Result<AuditState> {
     let _ = custom_email;
     let mut input = input.unwrap_or_default();
-    // PR diff scope is persisted on the job at submission time; load it here so
-    // the worker/gate signatures stay frozen while every execution of the job
-    // applies the same changed-file filter.
-    if input.changed_files.is_none() {
-        if let Ok(Some((Some(files),))) = sqlx::query_as::<_, (Option<Vec<String>>,)>(
-            "SELECT changed_files FROM audit_jobs WHERE id=$1",
-        )
-        .bind(job_id)
-        .fetch_optional(pool)
-        .await
-        {
-            input.changed_files = Some(
-                files
-                    .into_iter()
-                    .map(|path| normalize_scope_path(&path))
-                    .collect(),
-            );
+    // PR diff scope and installation scoping are persisted on the job at
+    // submission time; load them here so worker/gate signatures stay frozen
+    // while every execution enforces the same changed-file filter and never
+    // falls back to the platform GITHUB_TOKEN for installation-scoped jobs.
+    let job_scope_row: Option<(Option<Vec<String>>, Option<i64>)> =
+        sqlx::query_as("SELECT changed_files, github_installation_id FROM audit_jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(AppError::Database)?;
+    if let Some((files_opt, installation_id)) = job_scope_row {
+        if installation_id.is_some() {
+            input.no_platform_token_fallback = true;
+        }
+        if input.changed_files.is_none() {
+            if let Some(files) = files_opt {
+                input.changed_files = Some(
+                    files
+                        .into_iter()
+                        .map(|path| normalize_scope_path(&path))
+                        .collect(),
+                );
+            }
         }
     }
     let mut state = AuditState {
@@ -466,13 +603,47 @@ pub async fn execute_audit_job(
         },
     };
 
-    match execution::finalize_execution(pool, &lease, &finalization).await {
-        Ok(()) => state.status = final_status,
+    match execution::finalize_execution_returning_status(pool, &lease, &finalization).await {
+        Ok(committed_status) => {
+            state.status = match committed_status.as_str() {
+                "completed" => JobStatus::Completed,
+                "partial" => JobStatus::Partial,
+                "cancelled" => JobStatus::Cancelled,
+                "engine_unavailable" => JobStatus::EngineUnavailable,
+                "failed" => JobStatus::Failed,
+                _ => final_status,
+            };
+            // Any scanner row still open when the audit ends is closed honestly;
+            // a scanner that already completed is never overwritten. Use the
+            // actually committed status (e.g. "cancelled" if cancel won inside
+            // finalize_execution).
+            let close_reason = if committed_status == "cancelled" {
+                "Job cancelled by user".to_string()
+            } else {
+                match &outcome {
+                    Outcome::Failed(phase_name, msg) => format!("{phase_name} phase failed: {msg}"),
+                    Outcome::Cancelled => "Job cancelled by user".to_string(),
+                    Outcome::Partial(reason) => format!("partial coverage: {reason}"),
+                    Outcome::Ok => "audit ended".to_string(),
+                }
+            };
+            // Defensive fallback: finalize_execution_returning_status already
+            // closes open scanner_executions rows atomically inside the
+            // finalization transaction, so this is normally a zero-row no-op.
+            crate::scanners::agent::close_open_scanner_executions(
+                pool,
+                &lease.execution_id,
+                &committed_status,
+                &close_reason,
+            )
+            .await;
+        }
         Err(error) => {
             // A refused finalization means this worker no longer owns the
             // execution (a stale worker, or one whose attempt was already
-            // finalized). It must not overwrite the newer state, so the error
-            // is logged and the persisted status is re-read instead.
+            // finalized). It must not overwrite the newer state or close open
+            // scanner rows belonging to another owner, so the error is logged
+            // and the persisted status is re-read instead.
             tracing::warn!("[orchestrator] Job {job_id} finalization refused: {error}");
             if let Ok(Some(job)) =
                 sqlx::query_as::<_, crate::models::AuditJob>("SELECT * FROM audit_jobs WHERE id=$1")
@@ -485,22 +656,6 @@ pub async fn execute_audit_job(
             }
         }
     }
-
-    // Any scanner row still open when the audit ends is closed honestly; a
-    // scanner that already completed is never overwritten.
-    let close_reason = match &outcome {
-        Outcome::Failed(phase_name, msg) => format!("{phase_name} phase failed: {msg}"),
-        Outcome::Cancelled => "Job cancelled by user".to_string(),
-        Outcome::Partial(reason) => format!("partial coverage: {reason}"),
-        Outcome::Ok => "audit ended".to_string(),
-    };
-    crate::scanners::agent::close_open_scanner_executions(
-        pool,
-        &lease.execution_id,
-        final_status.as_str(),
-        &close_reason,
-    )
-    .await;
 
     broadcast_job_progress(pool, job_id).await;
 
@@ -594,18 +749,22 @@ async fn run_pipeline(
     // flag, the fetch aborts at its next checkpoint, and the temp dir is
     // still cleaned up by the guard.
     let fetched = step!("fetch", async {
-        // The worker-resolved token first (the user's own, for private
-        // repositories they granted), the platform token otherwise. The
-        // resolved value lives only in this call — it is never persisted.
-        let token = input
+        // The worker-resolved token first (the user's own or installation
+        // token). Never fall back to the `GITHUB_TOKEN` env var when
+        // `no_platform_token_fallback` is set (e.g. revoked/suspended
+        // installation or worker-resolved credential path).
+        let token = match input
             .github_token
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(github_token);
+        {
+            Some(tok) => tok.to_string(),
+            None if input.no_platform_token_fallback => String::new(),
+            None => github_token(),
+        };
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let poller = spawn_lease_guard(pool, job_id, lease, cancel_flag.clone());
+        let _poller = AbortOnDrop(spawn_lease_guard(pool, job_id, lease, cancel_flag.clone()));
         let out = crate::agents::fetch::fetch_repo_with_cancel(
             &state.repo_url,
             &state.repo_branch,
@@ -614,29 +773,30 @@ async fn run_pipeline(
             &|| cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
         )
         .await;
-        poller.abort();
+        drop(_poller);
         out
     });
     state.clone_path = fetched.path().to_string_lossy().to_string();
     state.commit_sha = fetched.metadata().commit_sha.clone();
-    // Pin the snapshot on the job the moment the fetch resolves it. An audit is
-    // a judgement about exactly one immutable tree, so the snapshot becomes part
-    // of the audit's identity here, and every finding is checked against it
-    // before it may be persisted.
-    // Pin the snapshot on the job and the execution together, before any
-    // scanner runs. `bind_snapshot` is authoritative: a bind failure (stale
-    // lease, already-bound execution) fails the pipeline rather than scanning
-    // a tree no attempt can be proven to have judged.
+    // Pin the snapshot on the execution first (verifying ownership and
+    // `status='running'`), then mirror it onto `audit_jobs`.
     if let Some(commit) = state.commit_sha.clone() {
-        let _ = sqlx::query("UPDATE audit_jobs SET commit_sha=$1 WHERE id=$2")
-            .bind(&commit)
-            .bind(job_id)
-            .execute(pool)
-            .await;
         if let Err(e) =
             execution::bind_snapshot(pool, &lease.execution_id, &lease.owner_token, &commit).await
         {
             return Outcome::Failed("fetch".to_string(), e.to_string());
+        }
+        if let Err(e) =
+            sqlx::query("UPDATE audit_jobs SET commit_sha=$1 WHERE id=$2 AND status='running'")
+                .bind(&commit)
+                .bind(job_id)
+                .execute(pool)
+                .await
+        {
+            return Outcome::Failed(
+                "fetch".to_string(),
+                format!("failed to persist commit_sha: {e}"),
+            );
         }
     }
     state.repo_visibility = Some(fetched.metadata().visibility.as_str().to_string());
@@ -646,11 +806,10 @@ async fn run_pipeline(
     );
 
     // Phase 13: the report is derived from a canonical audit, which needs both
-    // the scanner results and the raw findings of this attempt. They are kept in
-    // locals (never in `scanner_execution`, which is the persisted summary form)
-    // and consumed by the report phase below.
+    // the scanner results and the normalized findings of this attempt. They are
+    // kept in locals (never in `scanner_execution`, which is the persisted
+    // summary form) and consumed by the report phase below.
     let mut scanner_results: Vec<crate::agents::scanner::ScannerResult> = Vec::new();
-    let mut aggregated_findings: Vec<Finding> = Vec::new();
 
     // scan — the real scanner runtime, one scanner at a time over the same
     // snapshot. The orchestrator knows only `run secret scan` /
@@ -661,9 +820,22 @@ async fn run_pipeline(
     // even when another scanner fails; incomplete coverage becomes Partial,
     // never a complete result.
     step!("scan", async {
-        let sandbox = crate::services::sandbox::SandboxManager::new();
+        // Docker execution is disabled in the active audit execution path.
+        // All scanners execute via the Docker-free native engine supervisor.
+        if std::env::var("SCANNER_EXECUTION_MODE")
+            .map(|v| v.trim().eq_ignore_ascii_case("container"))
+            .unwrap_or(false)
+        {
+            tracing::warn!(
+                job_id,
+                "SCANNER_EXECUTION_MODE=container requested, but Docker execution is disabled in the active pipeline; enforcing native mode"
+            );
+        }
+        let sandbox = crate::services::sandbox::SandboxManager::with_mode(
+            crate::services::sandbox::ExecutionMode::Native,
+        );
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let poller = spawn_lease_guard(pool, job_id, lease, cancel_flag.clone());
+        let _poller = AbortOnDrop(spawn_lease_guard(pool, job_id, lease, cancel_flag.clone()));
         let snapshot = fetched.snapshot();
         let input = crate::agents::scanner::ScanInput {
             source_dir: fetched.path().to_path_buf(),
@@ -688,7 +860,7 @@ async fn run_pipeline(
             cancel_arc,
         )
         .await;
-        poller.abort();
+        drop(_poller);
         let mut results = scan_run?;
 
         // Ensure every expected scanner identity produced a terminal result
@@ -711,6 +883,14 @@ async fn run_pipeline(
         }
         let scanners: Vec<&crate::agents::scanner::ScannerResult> = results.iter().collect();
         let (mut findings, coverage, detail) = canonical_audit::aggregate_scan_results(&scanners);
+        let (deduped_findings, cross_scanner_dups) = deduplicate_cross_scanner_findings(findings);
+        findings = deduped_findings;
+        if cross_scanner_dups > 0 {
+            state.scanner_execution.insert(
+                "deduplication".to_string(),
+                serde_json::json!({ "merged_cross_scanner_duplicates": cross_scanner_dups }),
+            );
+        }
         if let Some(ref changed_files) = changed_scope {
             findings.retain(|finding| finding_in_changed_scope(finding, changed_files));
         }
@@ -733,11 +913,10 @@ async fn run_pipeline(
         );
         state.findings = findings;
 
-        // Phase 13: keep this attempt's scanner results and raw findings for the
-        // canonical-audit build in the report phase. These live only in memory
-        // until the single finalization commit.
+        // Phase 13: keep this attempt's scanner results for the canonical-audit
+        // build in the report phase. Normalized findings are captured after
+        // `normalize_findings_for_persist` so the report matches persisted rows.
         scanner_results = results;
-        aggregated_findings = state.findings.clone();
 
         // A cancelled scan ends the job as cancelled, not as a failure.
         if scanner_results
@@ -793,6 +972,9 @@ async fn run_pipeline(
     state
         .scanner_execution
         .insert("normalize".to_string(), serde_json::json!(prepared));
+    // Capture findings *after* normalization so canonical_json and the rendered
+    // report match the exact rows persisted in `findings`.
+    let aggregated_findings: Vec<Finding> = state.findings.clone();
 
     // score — a real score only when coverage is complete, and counted over
     // the persisted findings so the score can never rest on dropped rows.
@@ -906,11 +1088,21 @@ where
     let started = Utc::now();
     match fut.await {
         Ok(value) => {
-            log_phase_completed(pool, job_id, name, "completed", started, None).await?;
+            log_phase_completed(pool, job_id, execution_id, name, "completed", started, None)
+                .await?;
             Ok(value)
         }
         Err(e) => {
-            log_phase_completed(pool, job_id, name, "failed", started, Some(e.to_string())).await?;
+            log_phase_completed(
+                pool,
+                job_id,
+                execution_id,
+                name,
+                "failed",
+                started,
+                Some(e.to_string()),
+            )
+            .await?;
             Err(e)
         }
     }

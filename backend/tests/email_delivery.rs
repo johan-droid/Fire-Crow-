@@ -707,7 +707,25 @@ async fn delivery_is_execution_scoped_and_never_crosses_attempts(pool: PgPool) {
     let smtp = FakeSmtp::start(SmtpBehaviour::Accept).await;
     let job = seed_job(&pool).await;
 
-    let first = finalized(&pool, &job, &[secret_finding("a1")]).await;
+    let first_findings = vec![secret_finding("a1")];
+    let first = begin_execution(&pool, &job).await.unwrap();
+    finalize_execution(
+        &pool,
+        &first,
+        &Finalization {
+            coverage_status: "partial".into(),
+            coverage_complete: false,
+            security_score: None,
+            job_status: "partial".into(),
+            ..finalization_for(
+                &first,
+                &first_findings,
+                &build_audit(&first_findings, false),
+            )
+        },
+    )
+    .await
+    .unwrap();
     let second = begin_execution(&pool, &job).await.unwrap();
     let second_findings = vec![secret_finding("a2")];
     finalize_execution(
@@ -842,11 +860,26 @@ async fn a_duplicate_request_cannot_send_a_second_email(pool: PgPool) {
     );
 
     // Two simultaneous requests also produce exactly one email.
-    let other = finalized(&pool, &job, &[secret_finding("race")]).await;
-    let raced = artifact_for(&pool, &job, &other.execution_id).await;
+    let other_job = seed_job(&pool).await;
+    let other = finalized(&pool, &other_job, &[secret_finding("race")]).await;
+    let raced = artifact_for(&pool, &other_job, &other.execution_id).await;
     let (a, b) = tokio::join!(
-        deliver_execution_email(&pool, &job, &other.execution_id, RECIPIENT, &mailer, &raced),
-        deliver_execution_email(&pool, &job, &other.execution_id, RECIPIENT, &mailer, &raced),
+        deliver_execution_email(
+            &pool,
+            &other_job,
+            &other.execution_id,
+            RECIPIENT,
+            &mailer,
+            &raced
+        ),
+        deliver_execution_email(
+            &pool,
+            &other_job,
+            &other.execution_id,
+            RECIPIENT,
+            &mailer,
+            &raced
+        ),
     );
     let outcomes = [a, b];
     assert!(
@@ -1010,9 +1043,10 @@ async fn delivery_succeeds_with_and_without_a_narrative(pool: PgPool) {
         "no narrative means no narrative section"
     );
 
-    // With a validated narrative.
-    let with = finalized(&pool, &job, &[secret_finding("narrated")]).await;
-    let report = report_of(&pool, &job, &with).await;
+    // With a validated narrative (fresh job since completed jobs are immutable).
+    let job_with = seed_job(&pool).await;
+    let with = finalized(&pool, &job_with, &[secret_finding("narrated")]).await;
+    let report = report_of(&pool, &job_with, &with).await;
     let narrative = faithful_narrative(&report);
     firecrow_backend::orchestrator::execution::persist_ai_narrative(
         &pool,
@@ -1021,19 +1055,21 @@ async fn delivery_succeeds_with_and_without_a_narrative(pool: PgPool) {
     )
     .await
     .unwrap();
-    assert!(load_ai_narrative(&pool, &job, Some(&with.execution_id))
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        load_ai_narrative(&pool, &job_with, Some(&with.execution_id))
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     assert_eq!(
         deliver_execution_email(
             &pool,
-            &job,
+            &job_with,
             &with.execution_id,
             RECIPIENT,
             &mailer,
-            &artifact_for(&pool, &job, &with.execution_id).await
+            &artifact_for(&pool, &job_with, &with.execution_id).await
         )
         .await
         .unwrap(),

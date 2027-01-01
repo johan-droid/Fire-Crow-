@@ -25,6 +25,9 @@ pub const MAX_TOTAL_BYTES: u64 = 150 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Ceiling on the number of extracted files.
 pub const MAX_FILE_COUNT: usize = 20_000;
+/// Ceiling on total tar headers processed (including metadata/unknown headers)
+/// to defeat zero-byte header CPU-spin archives.
+pub const MAX_HEADER_COUNT: usize = MAX_FILE_COUNT * 4;
 /// Ceiling on an archive member's full path length, in characters. Longer
 /// paths are rejected before touching the disk.
 pub const MAX_PATH_CHARS: usize = 1024;
@@ -32,6 +35,8 @@ pub const MAX_PATH_CHARS: usize = 1024;
 pub const MAX_COMPONENT_CHARS: usize = 255;
 /// How many bytes of a file are sniffed to decide binary vs text.
 pub const SNAPSHOT_SNIFF_BYTES: u64 = 8000;
+/// Ceiling on a single GitHub JSON metadata/branch response (1 MiB).
+pub const MAX_JSON_RESPONSE_BYTES: u64 = 1024 * 1024;
 /// Network timeout for the access check and the download.
 pub const FETCH_TIMEOUT_SECS: u64 = 120;
 
@@ -69,22 +74,29 @@ impl Drop for TempDirGuard {
 ///
 /// Finding L11: Operator-controlled overrides must be valid HTTP/HTTPS URLs,
 /// and in production must use HTTPS unless hitting localhost/127.0.0.1.
-pub fn github_api_base() -> String {
-    let raw = std::env::var("GITHUB_API_BASE_URL")
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .ok()
+fn validate_github_api_base(raw: Option<&str>, is_prod: bool) -> String {
+    let cleaned = raw
+        .map(|v| v.trim().trim_end_matches('/'))
         .filter(|v| !v.is_empty());
 
-    if let Some(val) = raw {
-        if let Ok(parsed) = reqwest::Url::parse(&val) {
+    if let Some(val) = cleaned {
+        if let Ok(parsed) = reqwest::Url::parse(val) {
+            if !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                tracing::warn!(
+                    "GITHUB_API_BASE_URL must not contain userinfo, query, or fragment; falling back to https://api.github.com"
+                );
+                return "https://api.github.com".to_string();
+            }
             let scheme = parsed.scheme();
             let host = parsed.host_str().unwrap_or_default();
-            let is_prod = std::env::var("APP_ENV")
-                .map(|e| e.eq_ignore_ascii_case("production"))
-                .unwrap_or(false)
-                || std::env::var("RENDER").is_ok();
-            if is_prod && scheme != "https" && host != "localhost" && host != "127.0.0.1" {
-                tracing::warn!(url = %val, "GITHUB_API_BASE_URL must use https:// in production; falling back to https://api.github.com");
+            if is_prod && scheme != "https" {
+                tracing::warn!(
+                    "GITHUB_API_BASE_URL must use https:// in production; falling back to https://api.github.com"
+                );
                 return "https://api.github.com".to_string();
             }
             // Phase 2 SSRF guard: reject private, loopback, link-local, cloud
@@ -95,18 +107,108 @@ pub fn github_api_base() -> String {
                     if crate::services::egress_policy::evaluate_ip(ip)
                         != crate::services::egress_policy::EgressDecision::Allow
                     {
-                        tracing::warn!(url = %val, "GITHUB_API_BASE_URL points to disallowed IP in production; falling back to https://api.github.com");
+                        tracing::warn!(
+                            "GITHUB_API_BASE_URL points to disallowed IP in production; falling back to https://api.github.com"
+                        );
                         return "https://api.github.com".to_string();
                     }
                 }
             }
             if scheme == "https" || scheme == "http" {
-                return val;
+                return val.to_string();
             }
         }
         tracing::warn!("invalid GITHUB_API_BASE_URL; falling back to https://api.github.com");
     }
     "https://api.github.com".to_string()
+}
+
+fn is_production_env() -> bool {
+    if std::env::var("RENDER").is_ok() {
+        return true;
+    }
+    match std::env::var("APP_ENV") {
+        Ok(env) => !matches!(
+            env.trim().to_ascii_lowercase().as_str(),
+            "development" | "test"
+        ),
+        Err(_) => true,
+    }
+}
+
+pub fn github_api_base() -> String {
+    let raw = std::env::var("GITHUB_API_BASE_URL").ok();
+    validate_github_api_base(raw.as_deref(), is_production_env())
+}
+
+/// Validate a single-hop tarball redirect `Location` URL:
+/// - must be absolute `https://` with no userinfo/fragment
+/// - host must be strictly `codeload.github.com` or exact match to `api_host`
+/// - IP literal or every resolved DNS IP must pass `evaluate_ip`
+async fn validate_tarball_redirect(location: &str, api_host: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(location.trim()).map_err(|_| {
+        AppError::HttpClientError(
+            "GitHub tarball redirect Location is not a valid absolute URL".into(),
+        )
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(AppError::HttpClientError(
+            "GitHub tarball redirect must use https://".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::HttpClientError(
+            "GitHub tarball redirect must not contain userinfo or fragment".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AppError::HttpClientError("GitHub tarball redirect has no host".into()))?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let api_host_norm = api_host.trim_end_matches('.').to_ascii_lowercase();
+    if host != "codeload.github.com" && host != api_host_norm {
+        return Err(AppError::HttpClientError(
+            "GitHub tarball redirect host is not allowlisted".into(),
+        ));
+    }
+
+    let host_clean = host.trim_matches(['[', ']']).to_string();
+    if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+        if crate::services::egress_policy::evaluate_ip(ip)
+            != crate::services::egress_policy::EgressDecision::Allow
+        {
+            return Err(AppError::HttpClientError(
+                "GitHub tarball redirect target IP is disallowed".into(),
+            ));
+        }
+    } else {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let lookup = tokio::task::spawn_blocking(move || {
+            use std::net::ToSocketAddrs;
+            (host_clean.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.map(|a| a.ip()).collect::<Vec<_>>())
+        })
+        .await
+        .map_err(|_| AppError::HttpClientError("redirect DNS lookup task failed".into()))?
+        .map_err(|_| AppError::HttpClientError("redirect DNS lookup failed".into()))?;
+        if lookup.is_empty() {
+            return Err(AppError::HttpClientError(
+                "redirect DNS lookup returned no addresses".into(),
+            ));
+        }
+        for ip in lookup {
+            if crate::services::egress_policy::evaluate_ip(ip)
+                != crate::services::egress_policy::EgressDecision::Allow
+            {
+                return Err(AppError::HttpClientError(
+                    "GitHub tarball redirect resolved to a disallowed IP".into(),
+                ));
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 /// A fetched repository on local disk. Removes its temporary directory on drop.
@@ -186,13 +288,26 @@ pub async fn fetch_repo_with_cancel(
     // Create the temp dir first, wrapped in its cleanup guard, so *any* failure
     // below (including a timeout) still removes it.
     let base = std::env::temp_dir().join(format!("firecrow-scan-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&base)
-        .map_err(|e| AppError::Internal(format!("failed to create temp scan dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base)
+            .map_err(|e| AppError::Internal(format!("failed to create temp scan dir: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&base)
+            .map_err(|e| AppError::Internal(format!("failed to create temp scan dir: {e}")))?;
+    }
     let mut temp_guard = TempDirGuard {
         dir: Some(base.clone()),
     };
 
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
         .user_agent("FireCrow-Scanner/1.0")
         // Phase 2: never follow HTTP redirects blindly; a redirect could bounce
@@ -238,16 +353,56 @@ pub async fn fetch_repo_with_cancel(
         ));
     }
 
-    // 3. Download the tarball pinned at the resolved sha, bounded.
+    // 3. Download the tarball pinned at the resolved sha, bounded, allowing at most
+    //    one validated HTTPS redirect hop (codeload.github.com or the validated API host).
     let url = tarball_url(&metadata.owner, &metadata.repo, &commit_sha);
+    let initial_parsed = reqwest::Url::parse(&url)
+        .map_err(|e| AppError::HttpClientError(format!("invalid GitHub tarball URL: {e}")))?;
+    let initial_host = initial_parsed.host_str().unwrap_or_default().to_string();
+    let initial_origin = (
+        initial_parsed.scheme().to_ascii_lowercase(),
+        initial_host.to_ascii_lowercase(),
+        initial_parsed.port_or_known_default(),
+    );
+
     let mut req = client.get(&url);
     if let Some(auth) = auth_header_value(token) {
         req = req.header("Authorization", auth);
     }
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| AppError::HttpClientError(format!("GitHub tarball download failed: {e}")))?;
+
+    if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                AppError::HttpClientError("GitHub tarball redirect missing Location header".into())
+            })?;
+        let target_url = validate_tarball_redirect(location, &initial_host).await?;
+        let target_origin = (
+            target_url.scheme().to_ascii_lowercase(),
+            target_url
+                .host_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            target_url.port_or_known_default(),
+        );
+        let mut hop_req = client.get(target_url);
+        // Strip Authorization header on cross-origin redirect hops.
+        if target_origin == initial_origin {
+            if let Some(auth) = auth_header_value(token) {
+                hop_req = hop_req.header("Authorization", auth);
+            }
+        }
+        resp = hop_req.send().await.map_err(|e| {
+            AppError::HttpClientError(format!("GitHub tarball redirect download failed: {e}"))
+        })?;
+    }
+
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let rate_limited = rate_limit_remaining(resp.headers());
@@ -496,6 +651,7 @@ pub async fn check_repository_visibility(
     repo: &str,
 ) -> Result<Visibility> {
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("FireCrow-Scanner/1.0")
         .redirect(reqwest::redirect::Policy::none())
@@ -547,9 +703,8 @@ async fn fetch_repository_metadata(
             repo,
         ));
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
+    let raw = read_bounded(resp, MAX_JSON_RESPONSE_BYTES, &|| false).await?;
+    let body: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|e| AppError::HttpClientError(format!("GitHub metadata decode failed: {e}")))?;
     parse_repository_metadata(owner, repo, repository_url, &body)
 }
@@ -602,9 +757,8 @@ async fn fetch_branch_head_sha(
             repo,
         ));
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
+    let raw = read_bounded(resp, MAX_JSON_RESPONSE_BYTES, &|| false).await?;
+    let body: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|e| AppError::HttpClientError(format!("GitHub branch decode failed: {e}")))?;
     let sha = body.get("sha").and_then(|v| v.as_str()).unwrap_or_default();
     if !is_valid_commit_sha(sha) {
@@ -891,7 +1045,15 @@ pub fn snapshot_repo(dir: &Path, commit_sha: &str) -> Result<RepoSnapshot> {
 /// not fail the fetch because one file is odd.
 fn read_prefix(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts
+        .open(path)
         .map_err(|e| AppError::Internal(format!("snapshot read failed: {e}")))?;
     let mut buf = Vec::new();
     std::io::Read::by_ref(&mut file)
@@ -1053,6 +1215,7 @@ pub fn extract_tarball_with_cancel(
 
     let mut pending_name: Option<String> = None;
     let mut file_count = 0usize;
+    let mut header_count = 0usize;
     let mut total: u64 = 0;
     let mut header = [0u8; 512];
 
@@ -1069,6 +1232,12 @@ pub fn extract_tarball_with_cancel(
         // Two zero blocks mark the end of the archive.
         if header.iter().all(|&b| b == 0) {
             break;
+        }
+        // Count every header (including metadata and unknown records) so a
+        // stream of zero-byte headers cannot spin CPU without hitting the cap.
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(AppError::PayloadTooLarge);
         }
 
         let raw_name = cstr(&header[0..100]);
@@ -1122,9 +1291,7 @@ pub fn extract_tarball_with_cancel(
                 // Defence in depth: never traverse or write through a pre-existing symlink.
                 ensure_no_symlink_components(dest, &path)?;
                 if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        AppError::Internal(format!("failed to create directory: {e}"))
-                    })?;
+                    create_dir_all_private(parent)?;
                 }
                 // Streamed straight to disk with O_NOFOLLOW, never materialized.
                 let mut file = open_regular_no_follow(&path)?;
@@ -1150,8 +1317,7 @@ pub fn extract_tarball_with_cancel(
                 // A directory claims no body, but a hostile one might: consume
                 // any claimed bytes so the stream stays aligned.
                 discard_exact(&mut decoder, size, &mut total, cancel)?;
-                std::fs::create_dir_all(&path)
-                    .map_err(|e| AppError::Internal(format!("failed to create directory: {e}")))?;
+                create_dir_all_private(&path)?;
             }
             // Symlinks and hardlinks are rejected outright.
             b'1' | b'2' => {
@@ -1243,7 +1409,7 @@ fn safe_join(dest: &Path, name: &str) -> Result<PathBuf> {
             }
         }
     }
-    if !out.starts_with(dest) {
+    if !out.starts_with(dest) || out == dest {
         return Err(AppError::Internal(format!(
             "tar entry escapes the extraction root: {name}"
         )));
@@ -1338,15 +1504,124 @@ fn ensure_no_symlink_components(dest: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Open a newly extracted regular file without following symlinks (`O_NOFOLLOW`).
+/// Create directories with restrictive `0o700` permissions on Unix.
+fn create_dir_all_private(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| AppError::Internal(format!("failed to create directory: {e}")))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+            .map_err(|e| AppError::Internal(format!("failed to create directory: {e}")))
+    }
+}
+
+/// Open a newly extracted regular file without following symlinks (`O_NOFOLLOW`),
+/// enforcing restrictive `0o600` permissions on Unix.
 fn open_regular_no_follow(path: &Path) -> Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    opts.open(path)
-        .map_err(|e| AppError::Internal(format!("failed to write file: {e}")))
+    let file = opts
+        .open(path)
+        .map_err(|e| AppError::Internal(format!("failed to write file: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| AppError::Internal(format!("failed to set file permissions: {e}")))?;
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    #[test]
+    fn github_api_base_rejects_userinfo_query_and_fragment() {
+        for bad in [
+            "https://user:pass@api.github.com",
+            "https://user@api.github.com",
+            "https://api.github.com?foo=bar",
+            "https://api.github.com#frag",
+            "https://api.github.com/?a=1#b",
+        ] {
+            assert_eq!(
+                validate_github_api_base(Some(bad), false),
+                "https://api.github.com",
+                "must reject {bad}"
+            );
+            assert_eq!(
+                validate_github_api_base(Some(bad), true),
+                "https://api.github.com",
+                "must reject {bad} in prod"
+            );
+        }
+        assert_eq!(
+            validate_github_api_base(Some("https://ghe.example.com/api/v3/"), true),
+            "https://ghe.example.com/api/v3"
+        );
+        // Production rejects plain HTTP even for localhost / 127.0.0.1.
+        assert_eq!(
+            validate_github_api_base(Some("http://localhost:8080"), true),
+            "https://api.github.com"
+        );
+        assert_eq!(
+            validate_github_api_base(Some("http://127.0.0.1:8080"), true),
+            "https://api.github.com"
+        );
+        // Non-production still permits local mock servers.
+        assert_eq!(
+            validate_github_api_base(Some("http://127.0.0.1:8080"), false),
+            "http://127.0.0.1:8080"
+        );
+    }
+
+    #[test]
+    fn safe_join_rejects_dest_itself() {
+        let dest = Path::new("/tmp/firecrow-extract-test");
+        for name in [".", "./", "./.", "././."] {
+            assert!(safe_join(dest, name).is_err(), "must reject {name:?}");
+        }
+        assert_eq!(
+            safe_join(dest, "./src/main.rs").unwrap(),
+            dest.join("src/main.rs")
+        );
+    }
+
+    #[test]
+    fn extract_tarball_caps_zero_byte_headers() {
+        let mut hdr = [0u8; 512];
+        hdr[0..4].copy_from_slice(b"meta");
+        hdr[124..135].copy_from_slice(b"00000000000");
+        hdr[156] = b'g';
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        for _ in 0..=MAX_HEADER_COUNT {
+            enc.write_all(&hdr).unwrap();
+        }
+        let gz = enc.finish().unwrap();
+
+        let dest = std::env::temp_dir().join(format!("firecrow-hdr-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dest).unwrap();
+        let res = extract_tarball(&gz, &dest);
+        let _ = std::fs::remove_dir_all(&dest);
+        assert!(
+            matches!(res, Err(AppError::PayloadTooLarge)),
+            "expected PayloadTooLarge for > MAX_HEADER_COUNT zero-byte headers, got {res:?}"
+        );
+    }
 }

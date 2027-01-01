@@ -19,24 +19,17 @@ use std::sync::Arc;
 /// socket — a set-but-malformed endpoint must not silently probe an
 /// unintended daemon.
 fn docker_command() -> Option<tokio::process::Command> {
-    let raw_host = std::env::var_os("DOCKER_HOST");
-    let validated_host = raw_host
-        .as_deref()
-        .and_then(crate::services::sandbox::validated_docker_host);
-
-    // Fail closed: DOCKER_HOST is set but invalid -> do not probe the default
-    // socket, which could reach an unintended daemon.
-    if raw_host.is_some() && validated_host.is_none() {
-        return None;
-    }
+    let raw_host = std::env::var_os("DOCKER_HOST")?;
+    let validated_host = crate::services::sandbox::validated_docker_host(&raw_host)?;
 
     let mut cmd = tokio::process::Command::new("docker");
-    cmd.stdin(Stdio::null()).stderr(Stdio::null()).env_clear();
-    if let Some(host) = &validated_host {
-        cmd.env("DOCKER_HOST", host);
-        cmd.env("DOCKER_TLS_VERIFY", "1");
-        cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
-    }
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    cmd.env("DOCKER_HOST", validated_host);
+    cmd.env("DOCKER_TLS_VERIFY", "1");
+    cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
     Some(cmd)
 }
 
@@ -109,7 +102,10 @@ pub(crate) async fn container_scanner_ready(name: &str) -> bool {
     docker_image_present(image).await
 }
 
-pub async fn health_deep(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
+pub async fn health_deep(
+    State(state): State<Arc<crate::AppState>>,
+    _admin: crate::middleware::auth::AdminUser,
+) -> impl IntoResponse {
     let db_ok = sqlx::query("SELECT 1").execute(state.pool()).await.is_ok();
     let mode = crate::services::sandbox::ExecutionMode::resolve();
 
@@ -152,13 +148,23 @@ pub async fn health_deep(State(state): State<Arc<crate::AppState>>) -> impl Into
         }
         crate::services::sandbox::ExecutionMode::Native => {
             let osv_proxy_ok = crate::services::egress_policy::resolve_osv_egress_proxy().is_ok();
+            let trivy_db = crate::scanners::trivy::inspect_trivy_db_status();
+            let mem = crate::services::admission::MemorySnapshot::sample();
+            let profile = crate::services::admission::ScanProfile::from_env();
+            let mut versions = serde_json::Map::new();
             let mut obj = serde_json::json!({
                 "mode": "native",
+                "docker_disabled": true,
                 // Honest isolation label: process-level hardening only. This is
                 // NOT equivalent to a container boundary; see the native_exec
                 // module docs for the exact residual risk.
                 "isolation": "process",
+                "profile": profile.as_str(),
                 "osv_egress_proxy": if osv_proxy_ok { "configured" } else { "unavailable" },
+                "trivy_db": trivy_db,
+                "memory": mem,
+                "native": "available",
+                "cicd": "available",
             });
             for (name, available) in crate::services::native_exec::availability() {
                 let effective = if name == "osv" {
@@ -171,9 +177,14 @@ pub async fn health_deep(State(state): State<Arc<crate::AppState>>) -> impl Into
                 } else {
                     "unavailable".into()
                 });
+                if available {
+                    if let Some(ver) = crate::services::native_exec::scanner_version(name) {
+                        versions.insert(name.to_string(), serde_json::Value::String(ver));
+                    }
+                }
             }
-            obj["cicd"] = serde_json::Value::String("available".into());
-            ("not_required", obj)
+            obj["versions"] = serde_json::Value::Object(versions);
+            ("disabled", obj)
         }
     };
 
@@ -201,24 +212,117 @@ pub async fn health_deep(State(state): State<Arc<crate::AppState>>) -> impl Into
     )
 }
 
+/// Check that security-critical database constraints, unique indexes, triggers,
+/// and columns exist in a validated, enabled state. Returns the names of any
+/// missing, invalid, unvalidated, or disabled invariants (never leaks data or
+/// SQL errors). Used by `/api/v1/health/ready` and startup diagnostics so a
+/// guarded migration warning can never silently pass as a ready database.
+pub async fn missing_required_db_invariants(
+    pool: &sqlx::PgPool,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH expected_constraints(tbl, cname, ctype) AS (
+            VALUES
+                ('audit_executions', 'uq_audit_executions_id_job', 'u'),
+                ('findings', 'findings_exec_job_fkey', 'f'),
+                ('audit_reports', 'audit_reports_exec_job_fkey', 'f'),
+                ('scanner_executions', 'scanner_executions_exec_job_fkey', 'f'),
+                ('phase_ledger', 'phase_ledger_exec_job_fkey', 'f'),
+                ('phase_ledger', 'phase_ledger_job_fkey', 'f'),
+                ('audit_jobs', 'audit_jobs_tenant_id_not_blank', 'c')
+        ),
+        expected_indexes(iname) AS (
+            VALUES
+                ('uq_account_deletion_requests_active'),
+                ('uq_users_username_lower'),
+                ('uq_users_email_lower')
+        ),
+        expected_triggers(tbl, tgname) AS (
+            VALUES
+                ('scanner_executions', 'scanner_executions_immutable_delete'),
+                ('findings', 'findings_frozen_with_execution'),
+                ('findings', 'findings_live_parent_only'),
+                ('audit_reports', 'audit_reports_require_live_execution'),
+                ('audit_jobs', 'audit_jobs_lifecycle_trigger'),
+                ('ai_narratives', 'ai_narratives_frozen_once_written'),
+                ('ai_narratives', 'ai_narratives_require_finalized_report')
+        ),
+        checks AS (
+            SELECT 'constraint:' || ec.tbl || '.' || ec.cname AS name,
+                   (c.oid IS NOT NULL AND c.convalidated) AS ok
+            FROM expected_constraints ec
+            LEFT JOIN pg_class r ON r.relname = ec.tbl AND r.relnamespace = 'public'::regnamespace
+            LEFT JOIN pg_constraint c ON c.conrelid = r.oid AND c.conname = ec.cname AND c.contype = ec.ctype
+            UNION ALL
+            SELECT 'index:' || ei.iname,
+                   (ic.oid IS NOT NULL AND ix.indisvalid AND ix.indisready)
+            FROM expected_indexes ei
+            LEFT JOIN pg_class ic ON ic.relname = ei.iname AND ic.relnamespace = 'public'::regnamespace
+            LEFT JOIN pg_index ix ON ix.indexrelid = ic.oid
+            UNION ALL
+            SELECT 'trigger:' || et.tbl || '.' || et.tgname,
+                   (t.oid IS NOT NULL AND t.tgenabled = 'O')
+            FROM expected_triggers et
+            LEFT JOIN pg_class r ON r.relname = et.tbl AND r.relnamespace = 'public'::regnamespace
+            LEFT JOIN pg_trigger t ON t.tgrelid = r.oid AND t.tgname = et.tgname AND NOT t.tgisinternal
+            UNION ALL
+            SELECT 'column:mfa_configurations.last_totp_step',
+                   EXISTS (
+                       SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = 'public'
+                         AND table_name = 'mfa_configurations'
+                         AND column_name = 'last_totp_step'
+                         AND data_type = 'bigint'
+                   )
+        )
+        SELECT name FROM checks WHERE NOT ok ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn health_ready(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
     // A readiness probe that never fails is not a readiness probe: it tells a load
-    // balancer to keep routing to an instance that cannot reach its database.
-    // (audit R-10; clippy flagged the identical branches)
+    // balancer to keep routing to an instance that cannot reach its database or
+    // is missing required security invariants after a guarded migration skip.
     let db_ok = sqlx::query("SELECT 1").execute(state.pool()).await.is_ok();
-    let status = if db_ok {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
+    if !db_ok {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "degraded",
+                "database": "disconnected",
+            })),
+        );
+    }
 
-    (
-        status,
-        Json(serde_json::json!({
-            "status": if db_ok { "ready" } else { "degraded" },
-            "database": if db_ok { "connected" } else { "disconnected" }
-        })),
-    )
+    match missing_required_db_invariants(state.pool()).await {
+        Ok(missing) if missing.is_empty() => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "database": "connected",
+                "invariants": "ok",
+            })),
+        ),
+        Ok(missing) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "degraded",
+                "database": "connected",
+                "invariants": "incomplete",
+                "missing_invariants": missing,
+            })),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "degraded",
+                "database": "connected",
+                "invariants": "check_failed",
+            })),
+        ),
+    }
 }
 
 pub async fn health_check(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {

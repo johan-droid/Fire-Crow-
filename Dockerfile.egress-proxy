@@ -21,11 +21,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY backend/Cargo.toml backend/Cargo.lock ./
-COPY backend/src ./src
+# Copy workspace manifests and source code so Cargo resolves against the
+# canonical workspace root Cargo.lock (not a drifted standalone lockfile).
+# Build context must be the repository root because backend/Cargo.toml depends
+# on crates/firecrow-core (and workspace resolution requires all member crates).
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY backend ./backend
 
 # The proxy binary only. `--locked` pins the audited dependency set.
-RUN cargo build --release --locked --bin egress_proxy
+RUN cargo build --release --locked -p firecrow-backend --bin egress_proxy
 
 # Runtime stage: minimal relay. No workspace, no mounts, no capabilities.
 FROM debian:bookworm-slim AS runner

@@ -10,29 +10,207 @@ use crate::types::{
     CanonicalReference, ConfidenceBand, Finding, ScannerRunSummary, ScannerStatus, Severity,
 };
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+const SCANNER_TIMEOUT: Duration = Duration::from_secs(120);
+const SCANNER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_SCANNER_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SCANNER_STDERR_BYTES: usize = 1024 * 1024;
+
+fn random_scratch_suffix() -> String {
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 16];
+            if f.read_exact(&mut buf).is_ok() {
+                return hex::encode(buf);
+            }
+        }
+    }
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hex::encode(&hasher.finalize()[..16])
+}
 
 /// RAII temporary scratch directory removed on every exit path (including panic).
 struct ScopedScratchDir(PathBuf);
 
 impl ScopedScratchDir {
     fn new(prefix: &str) -> std::io::Result<Self> {
-        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self(path))
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let path = base.join(format!("{prefix}-{}", random_scratch_suffix()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed creating unique scratch directory",
+        ))
     }
 
     fn path(&self) -> &Path {
         &self.0
     }
+}
+
+struct BoundedOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    #[allow(dead_code)]
+    stderr: Vec<u8>,
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+    overflow: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() + n > cap {
+                        overflow.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        out
+    })
+}
+
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            // Safety: negative PID targets the dedicated process group created
+            // with `process_group(0)` below so grandchildren holding stdio open
+            // are terminated alongside the direct scanner binary.
+            unsafe {
+                kill(-pid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+fn run_command_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<BoundedOutput, &'static str> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "failed executing scanner")?;
+    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        kill_process_group(&mut child);
+        let _ = child.wait();
+        return Err("failed capturing scanner pipes");
+    };
+    let overflow = Arc::new(AtomicBool::new(false));
+    let out_thread = spawn_bounded_reader(stdout_pipe, max_stdout, overflow.clone());
+    let err_thread = spawn_bounded_reader(stderr_pipe, max_stderr, overflow.clone());
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if overflow.load(Ordering::Relaxed) {
+            kill_process_group(&mut child);
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err("scanner output exceeded cap");
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_group(&mut child);
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err("scanner timed out");
+                }
+                std::thread::sleep(SCANNER_POLL_INTERVAL);
+            }
+            Err(_) => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err("failed waiting on scanner");
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if overflow.load(Ordering::Relaxed) {
+        return Err("scanner output exceeded cap");
+    }
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 impl Drop for ScopedScratchDir {
@@ -378,33 +556,37 @@ impl ScannerAdapter for GitleaksScanner {
         let report_path = scratch.path().join("gitleaks.json");
         let mut cmd = Command::new(bin);
         apply_safe_subprocess_env(&mut cmd, scratch.path());
-        let out = cmd
-            .args([
+        let out = run_command_bounded(
+            cmd.args([
                 "detect",
                 "--no-git",
-                "--source",
-                &root.to_string_lossy(),
+                &format!("--source={}", root.to_string_lossy()),
                 "--report-format",
                 "json",
-                "--report-path",
-                &report_path.to_string_lossy(),
+                &format!("--report-path={}", report_path.to_string_lossy()),
                 "--exit-code",
                 "1",
                 "--log-level=error",
-            ])
-            .output();
-        let raw = std::fs::read_to_string(&report_path).unwrap_or_default();
+            ]),
+            SCANNER_TIMEOUT,
+            MAX_SCANNER_STDOUT_BYTES,
+            MAX_SCANNER_STDERR_BYTES,
+        );
+        let raw = read_file_bounded(&report_path, MAX_SCANNER_STDOUT_BYTES).unwrap_or_default();
 
-        let Ok(out) = out else {
-            return ScannerOutput {
-                summary: ScannerRunSummary {
-                    scanner: "gitleaks".into(),
-                    status: ScannerStatus::Failed,
-                    finding_count: 0,
-                    detail: Some("failed executing gitleaks".into()),
-                },
-                findings: Vec::new(),
-            };
+        let out = match out {
+            Ok(o) => o,
+            Err(reason) => {
+                return ScannerOutput {
+                    summary: ScannerRunSummary {
+                        scanner: "gitleaks".into(),
+                        status: ScannerStatus::Failed,
+                        finding_count: 0,
+                        detail: Some(reason.into()),
+                    },
+                    findings: Vec::new(),
+                };
+            }
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "null" {
@@ -438,49 +620,7 @@ impl ScannerAdapter for GitleaksScanner {
             };
         };
 
-        let mut findings = Vec::new();
-        for item in items {
-            let file_raw = item.get("File").and_then(|v| v.as_str()).unwrap_or("");
-            let rel = rel_path_string(root, Path::new(file_raw));
-            if policy.is_excluded(&rel) {
-                continue;
-            }
-            let rule_id = item
-                .get("RuleID")
-                .and_then(|v| v.as_str())
-                .unwrap_or("generic-secret");
-            let line = item.get("StartLine").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-            let evidence = redact_secret(
-                item.get("Match")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("[REDACTED]"),
-                300,
-            );
-            let fp = stable_fingerprint(&rel, rule_id, Some("CWE-798"), &evidence);
-            findings.push(Finding {
-                fingerprint: fp,
-                scanner: "gitleaks".into(),
-                rule_id: rule_id.into(),
-                title: item
-                    .get("Description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Exposed secret detected")
-                    .into(),
-                description: format!("Gitleaks rule '{rule_id}' detected a hardcoded secret."),
-                severity: Severity::Critical,
-                confidence: ConfidenceBand::High,
-                file_path: rel,
-                line_number: line.max(1),
-                cwe_id: Some("CWE-798".into()),
-                owasp_category: Some("A07:2021".into()),
-                evidence,
-                remediation: Some(
-                    "Revoke the exposed secret and migrate to runtime secret injection.".into(),
-                ),
-                references: Vec::new(),
-                metadata: BTreeMap::new(),
-            });
-        }
+        let findings = parse_gitleaks_findings(items, root, policy);
 
         let status = if findings.is_empty() {
             ScannerStatus::SuccessClean
@@ -497,6 +637,64 @@ impl ScannerAdapter for GitleaksScanner {
             findings,
         }
     }
+}
+
+fn parse_gitleaks_findings(
+    items: Vec<serde_json::Value>,
+    root: &Path,
+    policy: &Policy,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for item in items {
+        let file_raw = item.get("File").and_then(|v| v.as_str()).unwrap_or("");
+        let rel = rel_path_string(root, Path::new(file_raw));
+        if policy.is_excluded(&rel) {
+            continue;
+        }
+        let rule_id = item
+            .get("RuleID")
+            .and_then(|v| v.as_str())
+            .unwrap_or("generic-secret");
+        let line = item.get("StartLine").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+        let raw_match = item
+            .get("Match")
+            .and_then(|v| v.as_str())
+            .unwrap_or("[REDACTED]");
+        let pre_redacted = match item
+            .get("Secret")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            Some(secret) => raw_match.replace(secret, "[REDACTED]"),
+            None => raw_match.to_string(),
+        };
+        let evidence = redact_secret(&pre_redacted, 300);
+        let fp = stable_fingerprint(&rel, rule_id, Some("CWE-798"), &evidence);
+        findings.push(Finding {
+            fingerprint: fp,
+            scanner: "gitleaks".into(),
+            rule_id: rule_id.into(),
+            title: item
+                .get("Description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Exposed secret detected")
+                .into(),
+            description: format!("Gitleaks rule '{rule_id}' detected a hardcoded secret."),
+            severity: Severity::Critical,
+            confidence: ConfidenceBand::High,
+            file_path: rel,
+            line_number: line.max(1),
+            cwe_id: Some("CWE-798".into()),
+            owasp_category: Some("A07:2021".into()),
+            evidence,
+            remediation: Some(
+                "Revoke the exposed secret and migrate to runtime secret injection.".into(),
+            ),
+            references: Vec::new(),
+            metadata: BTreeMap::new(),
+        });
+    }
+    findings
 }
 
 pub struct OsvScanner;
@@ -532,26 +730,33 @@ impl ScannerAdapter for OsvScanner {
         };
         let mut cmd = Command::new(bin);
         apply_safe_subprocess_env(&mut cmd, scratch.path());
-        let out = cmd
-            .args([
+        let out = run_command_bounded(
+            cmd.args([
                 "scan",
                 "source",
                 "-r",
-                &root.to_string_lossy(),
                 "--format",
                 "json",
-            ])
-            .output();
-        let Ok(out) = out else {
-            return ScannerOutput {
-                summary: ScannerRunSummary {
-                    scanner: "osv".into(),
-                    status: ScannerStatus::Failed,
-                    finding_count: 0,
-                    detail: Some("failed executing osv-scanner".into()),
-                },
-                findings: Vec::new(),
-            };
+                "--",
+                &root.to_string_lossy(),
+            ]),
+            SCANNER_TIMEOUT,
+            MAX_SCANNER_STDOUT_BYTES,
+            MAX_SCANNER_STDERR_BYTES,
+        );
+        let out = match out {
+            Ok(o) => o,
+            Err(reason) => {
+                return ScannerOutput {
+                    summary: ScannerRunSummary {
+                        scanner: "osv".into(),
+                        status: ScannerStatus::Failed,
+                        finding_count: 0,
+                        detail: Some(reason.into()),
+                    },
+                    findings: Vec::new(),
+                };
+            }
         };
         let raw = String::from_utf8_lossy(&out.stdout);
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
@@ -708,8 +913,8 @@ impl ScannerAdapter for SemgrepScanner {
         };
         let mut cmd = Command::new(bin);
         apply_safe_subprocess_env(&mut cmd, scratch.path());
-        let out = cmd
-            .args([
+        let out = run_command_bounded(
+            cmd.args([
                 "scan",
                 "--config",
                 &config_arg,
@@ -718,20 +923,27 @@ impl ScannerAdapter for SemgrepScanner {
                 "--no-git-ignore",
                 "--disable-version-check",
                 "--metrics=off",
+                "--",
                 &root.to_string_lossy(),
-            ])
-            .output();
+            ]),
+            SCANNER_TIMEOUT,
+            MAX_SCANNER_STDOUT_BYTES,
+            MAX_SCANNER_STDERR_BYTES,
+        );
 
-        let Ok(out) = out else {
-            return ScannerOutput {
-                summary: ScannerRunSummary {
-                    scanner: "semgrep".into(),
-                    status: ScannerStatus::Failed,
-                    finding_count: 0,
-                    detail: Some("failed executing semgrep".into()),
-                },
-                findings: Vec::new(),
-            };
+        let out = match out {
+            Ok(o) => o,
+            Err(reason) => {
+                return ScannerOutput {
+                    summary: ScannerRunSummary {
+                        scanner: "semgrep".into(),
+                        status: ScannerStatus::Failed,
+                        finding_count: 0,
+                        detail: Some(reason.into()),
+                    },
+                    findings: Vec::new(),
+                };
+            }
         };
 
         let raw = String::from_utf8_lossy(&out.stdout);
@@ -881,5 +1093,27 @@ mod tests {
             !scratch_path.exists(),
             "RAII scratch dir must be deleted on drop"
         );
+    }
+
+    #[test]
+    fn gitleaks_parser_redacts_exact_secret_before_regex_and_fingerprint() {
+        let opaque = "opaqueCustomToken_ZZ998877665544";
+        let items = vec![serde_json::json!({
+            "File": "/repo/config.txt",
+            "RuleID": "custom-opaque",
+            "Description": "Custom token",
+            "StartLine": 7,
+            "Match": format!("bearer_value = {opaque}"),
+            "Secret": opaque,
+        })];
+        let findings = parse_gitleaks_findings(items, Path::new("/repo"), &Policy::default());
+        assert_eq!(findings.len(), 1);
+        assert!(
+            !findings[0].evidence.contains(opaque),
+            "raw secret must never appear in evidence: {}",
+            findings[0].evidence
+        );
+        assert!(findings[0].evidence.contains("[REDACTED]"));
+        assert!(!findings[0].fingerprint.contains(opaque));
     }
 }

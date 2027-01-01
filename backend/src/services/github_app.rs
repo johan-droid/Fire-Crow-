@@ -169,6 +169,122 @@ pub async fn register_installation(
     .map_err(AppError::Database)
 }
 
+/// Register or update an installation without transferring ownership away from
+/// a different active, non-deleted user. Intended for interactive OAuth/App
+/// installation callbacks; verified `installation.created` webhooks use
+/// [`register_installation`] when GitHub explicitly reports a new installation.
+pub async fn register_installation_preserving_active_owner(
+    pool: &sqlx::PgPool,
+    installation_id: i64,
+    account_id: i64,
+    account_login: &str,
+    account_type: &str,
+    installed_by_user_id: &str,
+) -> Result<GithubInstallation> {
+    if installation_id <= 0 || account_id <= 0 {
+        return Err(AppError::BadRequest(
+            "GitHub installation identity has an invalid identifier".into(),
+        ));
+    }
+    let login = account_login.trim();
+    if login.is_empty() || login.len() > 255 {
+        return Err(AppError::BadRequest(
+            "GitHub installation identity has an invalid account login".into(),
+        ));
+    }
+    if !matches!(account_type, "User" | "Organization") {
+        return Err(AppError::BadRequest(
+            "GitHub installation identity has an unknown account type".into(),
+        ));
+    }
+    let installer = installed_by_user_id.trim();
+    if installer.is_empty() {
+        return Err(AppError::BadRequest(
+            "GitHub installation identity has no installer".into(),
+        ));
+    }
+
+    let updated = sqlx::query_as::<_, GithubInstallation>(
+        "INSERT INTO github_installations
+             (installation_id, account_id, account_login, account_type, installed_by_user_id)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (installation_id) DO UPDATE SET
+             account_id = EXCLUDED.account_id,
+             account_login = EXCLUDED.account_login,
+             account_type = EXCLUDED.account_type,
+             installed_by_user_id = EXCLUDED.installed_by_user_id,
+             updated_at = NOW()
+         WHERE github_installations.installed_by_user_id = EXCLUDED.installed_by_user_id
+            OR NOT EXISTS (
+                SELECT 1 FROM users u
+                 WHERE u.id = github_installations.installed_by_user_id
+                   AND u.is_active = true
+                   AND u.deleted_at IS NULL
+            )
+         RETURNING *",
+    )
+    .bind(installation_id)
+    .bind(account_id)
+    .bind(login)
+    .bind(account_type)
+    .bind(installer)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::Database)?;
+
+    updated.ok_or_else(|| {
+        AppError::Conflict(
+            "This GitHub installation is already connected to another account.".into(),
+        )
+    })
+}
+
+/// Update metadata for an existing installation without modifying ownership.
+///
+/// Used for `new_permissions_accepted` webhook deliveries so a different org
+/// member accepting updated permissions can never hijack `installed_by_user_id`.
+pub async fn update_installation_metadata(
+    pool: &sqlx::PgPool,
+    installation_id: i64,
+    account_id: i64,
+    account_login: &str,
+    account_type: &str,
+) -> Result<Option<GithubInstallation>> {
+    if installation_id <= 0 || account_id <= 0 {
+        return Err(AppError::BadRequest(
+            "GitHub installation identity has an invalid identifier".into(),
+        ));
+    }
+    let login = account_login.trim();
+    if login.is_empty() || login.len() > 255 {
+        return Err(AppError::BadRequest(
+            "GitHub installation identity has an invalid account login".into(),
+        ));
+    }
+    if !matches!(account_type, "User" | "Organization") {
+        return Err(AppError::BadRequest(
+            "GitHub installation identity has an unknown account type".into(),
+        ));
+    }
+
+    sqlx::query_as::<_, GithubInstallation>(
+        "UPDATE github_installations
+            SET account_id = $2,
+                account_login = $3,
+                account_type = $4,
+                updated_at = NOW()
+          WHERE installation_id = $1
+          RETURNING *",
+    )
+    .bind(installation_id)
+    .bind(account_id)
+    .bind(login)
+    .bind(account_type)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::Database)
+}
+
 /// Look up an installation. A non-positive ID is malformed and resolves to
 /// `None` — the same answer as "unknown", so callers cannot distinguish them
 /// and neither answer leaks which installations exist to the wrong caller.
@@ -523,6 +639,8 @@ pub async fn post_check_run_with_annotations(
     summary: &str,
     annotations: &[CheckRunAnnotation],
 ) -> Result<i64> {
+    let owner = validate_account_segment(owner)?;
+    let repo = validate_account_segment(repo)?;
     if !crate::agents::fetch::is_valid_commit_sha(head_sha) {
         return Err(AppError::BadRequest(
             "check run head is not a commit SHA".into(),
@@ -590,8 +708,8 @@ pub async fn post_check_run_with_annotations(
         response.status().as_u16(),
         true,
         None,
-        owner,
-        repo,
+        &owner,
+        &repo,
     ))
 }
 
@@ -762,12 +880,13 @@ pub enum DeliveryReplay {
 
 /// Record a delivery ID, or detect a replay.
 ///
-/// `Process` the first time an ID is seen — and also when the stored outcome
-/// is `pending` or `failed_transient`, meaning the first attempt died before
-/// finishing: GitHub redelivers, and the redelivery must be allowed to
-/// complete the work. A repeated ID with a *different* body hash is a replay
-/// carrying different bytes → `Conflict`, never processed. A repeated ID
-/// already `processed` or `ignored` → `Duplicate`.
+/// `Process` the first time an ID is seen, when the stored outcome is
+/// `failed_transient`, or when a `pending` attempt is stale (>2 minutes old,
+/// meaning the first attempt likely died before finishing). A fresh `pending`
+/// delivery returns `Duplicate` so concurrent retries cannot race. A repeated
+/// ID with a *different* body hash is a replay carrying different bytes →
+/// `Conflict`, never processed. A repeated ID already `processed` or `ignored`
+/// → `Duplicate`.
 pub async fn record_webhook_delivery(
     pool: &sqlx::PgPool,
     delivery_id: &str,
@@ -796,8 +915,10 @@ pub async fn record_webhook_delivery(
     if inserted.rows_affected() > 0 {
         return Ok(DeliveryReplay::Process);
     }
-    let stored: (String, String) = sqlx::query_as(
-        "SELECT body_sha256, outcome FROM github_webhook_deliveries WHERE delivery_id = $1",
+    let stored: (String, String, bool) = sqlx::query_as(
+        "SELECT body_sha256, outcome, (received_at < NOW() - INTERVAL '2 minutes')
+           FROM github_webhook_deliveries
+          WHERE delivery_id = $1",
     )
     .bind(delivery_id)
     .fetch_one(pool)
@@ -808,8 +929,47 @@ pub async fn record_webhook_delivery(
             "GitHub webhook delivery was replayed with a different body".into(),
         ));
     }
+    // MED-17: prevent two concurrent 'pending' deliveries from racing.
+    // Only 'failed_transient' deliveries are immediately replayable; a 'pending'
+    // delivery is reclaimed only after it becomes stale (>2 minutes old).
     match stored.1.as_str() {
-        "pending" | "failed_transient" => Ok(DeliveryReplay::Process),
+        "failed_transient" => {
+            let claimed = sqlx::query(
+                "UPDATE github_webhook_deliveries
+                    SET outcome = 'pending', received_at = NOW()
+                  WHERE delivery_id = $1 AND body_sha256 = $2 AND outcome = 'failed_transient'",
+            )
+            .bind(delivery_id)
+            .bind(body_sha256)
+            .execute(pool)
+            .await
+            .map_err(AppError::Database)?;
+            if claimed.rows_affected() > 0 {
+                Ok(DeliveryReplay::Process)
+            } else {
+                Ok(DeliveryReplay::Duplicate)
+            }
+        }
+        "pending" if stored.2 => {
+            let claimed = sqlx::query(
+                "UPDATE github_webhook_deliveries
+                    SET received_at = NOW()
+                  WHERE delivery_id = $1
+                    AND body_sha256 = $2
+                    AND outcome = 'pending'
+                    AND received_at < NOW() - INTERVAL '2 minutes'",
+            )
+            .bind(delivery_id)
+            .bind(body_sha256)
+            .execute(pool)
+            .await
+            .map_err(AppError::Database)?;
+            if claimed.rows_affected() > 0 {
+                Ok(DeliveryReplay::Process)
+            } else {
+                Ok(DeliveryReplay::Duplicate)
+            }
+        }
         _ => Ok(DeliveryReplay::Duplicate),
     }
 }

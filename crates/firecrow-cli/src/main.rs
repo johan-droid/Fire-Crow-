@@ -14,8 +14,12 @@ use firecrow_core::{
     Severity,
 };
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn print_usage() {
     eprintln!(
@@ -158,11 +162,114 @@ fn cmd_fix(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn random_suffix() -> String {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0u8; 16];
+            if f.read_exact(&mut buf).is_ok() {
+                return buf.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}-{nanos:x}", std::process::id())
+}
+
+fn create_private_scratch_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for _ in 0..8 {
+        let path = base.join(format!("{prefix}-{}", random_suffix()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed creating private temp dir: {e}")),
+        }
+    }
+    Err("failed creating unique private temp dir after retries".into())
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+    overflow: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = Read::by_ref(&mut reader).take((max_bytes as u64).saturating_add(1));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match limited.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_bytes {
+                        overflow.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    })
+}
+
+fn kill_git_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            // Safety: negative PID targets the dedicated process group created
+            // with `process_group(0)` below so git helper grandchildren holding
+            // stdio open are terminated alongside git itself.
+            unsafe {
+                kill(-pid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 fn git_changed_files(root: &Path, diff_base: &str) -> Result<BTreeSet<String>, String> {
+    const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(15);
+    const MAX_GIT_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
+
+    if diff_base.is_empty()
+        || diff_base.starts_with('-')
+        || diff_base
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            "invalid --diff-base ref: must not be empty, start with '-', or contain whitespace/control characters"
+                .into(),
+        );
+    }
     let range = format!("{diff_base}...HEAD");
-    let scratch = std::env::temp_dir().join(format!("firecrow-git-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&scratch);
-    let out = Command::new("git")
+    let scratch = create_private_scratch_dir("firecrow-git")?;
+    let mut cmd = Command::new("git");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let spawn_result = cmd
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("HOME", &scratch)
@@ -175,23 +282,96 @@ fn git_changed_files(root: &Path, diff_base: &str) -> Result<BTreeSet<String>, S
             "-c",
             "core.symlinks=false",
             "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.editor=false",
+            "-c",
             "protocol.file.allow=never",
             "-c",
             "submodule.recurse=false",
         ])
         .arg("-C")
         .arg(root)
-        .args(["diff", "--name-only", &range])
-        .output();
+        .args(["diff", "--name-only", &range, "--"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let mut child = match spawn_result {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(format!("failed invoking git diff: {e}"));
+        }
+    };
+
+    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        kill_git_process_group(&mut child);
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err("failed capturing git diff output pipes".into());
+    };
+
+    let stdout_overflow = Arc::new(AtomicBool::new(false));
+    let stderr_overflow = Arc::new(AtomicBool::new(false));
+    let out_thread =
+        spawn_bounded_reader(stdout_pipe, MAX_GIT_STDOUT_BYTES, stdout_overflow.clone());
+    let err_thread =
+        spawn_bounded_reader(stderr_pipe, MAX_GIT_STDERR_BYTES, stderr_overflow.clone());
+
+    let deadline = Instant::now() + GIT_DIFF_TIMEOUT;
+    let status = loop {
+        if stdout_overflow.load(Ordering::Relaxed) {
+            kill_git_process_group(&mut child);
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err("git diff output exceeded 2 MiB limit".into());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_git_process_group(&mut child);
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    let _ = std::fs::remove_dir_all(&scratch);
+                    return Err("git diff timed out after 15 seconds".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                kill_git_process_group(&mut child);
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                let _ = std::fs::remove_dir_all(&scratch);
+                return Err(format!("failed waiting on git diff: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
     let _ = std::fs::remove_dir_all(&scratch);
-    let out = out.map_err(|e| format!("failed invoking git diff: {e}"))?;
-    if !out.status.success() {
+
+    if stdout_overflow.load(Ordering::Relaxed) {
+        return Err("git diff output exceeded 2 MiB limit".into());
+    }
+    if !status.success() {
         return Err(format!(
             "git diff --name-only {range} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&stdout)
         .lines()
         .map(|l| l.trim().replace('\\', "/"))
         .filter(|l| !l.is_empty())

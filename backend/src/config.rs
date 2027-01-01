@@ -195,12 +195,26 @@ pub struct Settings {
     pub privacy_policy_version: String,
     #[serde(default)]
     pub terms_version: String,
-    /// Scanner execution backend: `"container"` (Docker daemon, full
-    /// isolation) or `"native"` (direct subprocesses, reduced isolation,
-    /// opt-in). Validated fail-closed at startup; `ExecutionMode::resolve`
-    /// defaults anything unset to the strongest boundary (`container`).
+    /// Scanner execution backend: `"native"` (Docker-free subprocesses with
+    /// process-level hardening) or `"container"` (Docker daemon). Validated at
+    /// startup.
     #[serde(default = "default_scanner_execution_mode")]
     pub scanner_execution_mode: String,
+    /// Default scan profile: `quick`, `standard`, `deep`, or `full`.
+    #[serde(default = "default_scan_profile")]
+    pub default_scan_profile: String,
+    /// Maximum concurrent external scanner subprocesses (1 for Render Free).
+    #[serde(default = "default_max_concurrent_external_scanners")]
+    pub max_concurrent_external_scanners: usize,
+    /// Optional per-scanner memory admission cap in MiB.
+    #[serde(default)]
+    pub scanner_memory_budget_mb: Option<u64>,
+    /// Cache directory for Trivy vulnerability database metadata/files.
+    #[serde(default)]
+    pub trivy_cache_dir: String,
+    /// Maximum allowed age (hours) before Trivy vulnerability DB is treated as stale.
+    #[serde(default = "default_trivy_db_max_age_hours")]
+    pub trivy_db_max_age_hours: i64,
 }
 
 /// Secret-safe `Debug`: credentials and credential-bearing URLs render as
@@ -278,7 +292,10 @@ impl std::fmt::Debug for Settings {
                 &self.max_scans_per_hour_per_user,
             )
             .field("scanner_timeout_secs", &self.scanner_timeout_secs)
-            .field("osv_egress_proxy", &self.osv_egress_proxy)
+            .field(
+                "osv_egress_proxy",
+                &self.osv_egress_proxy.as_deref().map(|_| HIDDEN),
+            )
             .field(
                 "housekeeping_interval_seconds",
                 &self.housekeeping_interval_seconds,
@@ -288,6 +305,14 @@ impl std::fmt::Debug for Settings {
             .field("privacy_policy_version", &self.privacy_policy_version)
             .field("terms_version", &self.terms_version)
             .field("scanner_execution_mode", &self.scanner_execution_mode)
+            .field("default_scan_profile", &self.default_scan_profile)
+            .field(
+                "max_concurrent_external_scanners",
+                &self.max_concurrent_external_scanners,
+            )
+            .field("scanner_memory_budget_mb", &self.scanner_memory_budget_mb)
+            .field("trivy_cache_dir", &self.trivy_cache_dir)
+            .field("trivy_db_max_age_hours", &self.trivy_db_max_age_hours)
             .finish()
     }
 }
@@ -481,6 +506,15 @@ fn default_scanner_execution_mode() -> String {
     // validated opt-in — it is never the implicit choice.
     "container".into()
 }
+fn default_scan_profile() -> String {
+    "standard".into()
+}
+fn default_max_concurrent_external_scanners() -> usize {
+    1
+}
+fn default_trivy_db_max_age_hours() -> i64 {
+    24
+}
 fn default_housekeeping_interval() -> i64 {
     3600
 }
@@ -537,14 +571,14 @@ impl Settings {
                 "SECRET_KEY is required. Generate one with: openssl rand -base64 48".into(),
             ));
         }
-        if insecure_dev_values.contains(&settings.secret_key.as_str()) {
+        if insecure_dev_values.contains(&settings.secret_key.trim()) {
             return Err(ConfigError::Message(
                 "SECRET_KEY is set to a known development or previously-committed value. \
                  Treat it as compromised and rotate it."
                     .into(),
             ));
         }
-        if settings.secret_key.len() < 32 {
+        if settings.secret_key.trim().len() < 32 {
             return Err(ConfigError::Message(
                 "SECRET_KEY must be at least 32 characters.".into(),
             ));
@@ -555,8 +589,8 @@ impl Settings {
                 "ENCRYPTION_KEY is required. Generate one with: openssl rand -base64 48".into(),
             ));
         }
-        if insecure_dev_values.contains(&settings.encryption_key.as_str())
-            || settings.encryption_key.len() < 32
+        if insecure_dev_values.contains(&settings.encryption_key.trim())
+            || settings.encryption_key.trim().len() < 32
         {
             return Err(ConfigError::Message(
                 "ENCRYPTION_KEY must be at least 32 characters and not a known development \
@@ -589,35 +623,31 @@ impl Settings {
                     settings.scanner_execution_mode
                 )));
             }
-            // Phase 2: native mode runs scanners directly as same-UID host
-            // subprocesses without namespace/mount/network isolation. It is
-            // strictly restricted to local development unless explicitly
-            // unlocked via the local-dev-only flag; production always refuses
-            // to start with native execution enabled.
+            // Docker-free native mode runs scanners directly as hardened
+            // subprocesses with PR_SET_NO_NEW_PRIVS, setrlimit, cleared env,
+            // and 0o700 scratch dirs. On Render Free (no Docker daemon), native
+            // mode is allowed when explicitly configured via
+            // SCANNER_EXECUTION_MODE=native, with an explicit startup warning
+            // documenting the reduced (process-level) isolation boundary.
             if mode == "native" {
-                let is_prod = std::env::var("APP_ENV")
-                    .map(|e| e.eq_ignore_ascii_case("production"))
-                    .unwrap_or(false)
-                    || std::env::var("RENDER").is_ok();
-                let dev_opt_in = std::env::var("FIRECROW_LOCAL_DEV_NATIVE")
-                    .map(|v| v.trim() == "true")
-                    .unwrap_or(false);
-                if is_prod || (!settings.debug && !dev_opt_in) {
-                    return Err(ConfigError::Message(
-                        "SCANNER_EXECUTION_MODE=native is restricted to local development \
-                         (requires DEBUG=true or FIRECROW_LOCAL_DEV_NATIVE=true, and is \
-                         forbidden when APP_ENV=production or RENDER is set). Use \
-                         SCANNER_EXECUTION_MODE=container for untrusted repositories."
-                            .into(),
-                    ));
-                }
+                tracing::warn!(
+                    "SCANNER_EXECUTION_MODE=native active: Docker execution is disabled; \
+                     scanners run as hardened subprocesses (process-level isolation only, \
+                     not equivalent to container/VM isolation)."
+                );
+            } else if mode == "container" && std::env::var("RENDER").is_ok() {
+                tracing::warn!(
+                    "SCANNER_EXECUTION_MODE=container set under RENDER: Render Free has no \
+                     Docker daemon and the pipeline runs native mode. Set \
+                     SCANNER_EXECUTION_MODE=native to match the runtime boundary."
+                );
             }
         }
 
         // CRIT-02: SECRET_KEY and ENCRYPTION_KEY must never be identical.
         // Reusing one key for JWT signing AND data encryption collapses the
         // security boundary — compromising one key compromises both.
-        if settings.encryption_key == settings.secret_key {
+        if settings.encryption_key.trim() == settings.secret_key.trim() {
             return Err(ConfigError::Message(
                 "SECRET_KEY and ENCRYPTION_KEY must be different values. Using the same \
                  value for both collapses crypto separation (CWE-326)."
@@ -752,13 +782,26 @@ impl Settings {
                 .map(|e| e.eq_ignore_ascii_case("production"))
                 .unwrap_or(false);
         if is_cloud_prod {
-            if settings.cors_origins().is_empty() {
+            if settings.debug {
+                return Err(ConfigError::Message(
+                    "DEBUG=true is forbidden in cloud production deployments.".into(),
+                ));
+            }
+            let origins = settings.cors_origins();
+            if origins.is_empty() {
                 return Err(ConfigError::Message(
                     "Production startup requires FRONTEND_URL or CORS_ORIGINS (exact https:// origins, no wildcards)."
                         .into(),
                 ));
             }
-            if !Self::database_url_has_required_tls(&settings.database_url) {
+            for origin in &origins {
+                if !origin.to_ascii_lowercase().starts_with("https://") {
+                    return Err(ConfigError::Message(format!(
+                        "Production CORS origin '{origin}' must use https://."
+                    )));
+                }
+            }
+            if !Self::database_url_has_required_tls_for_env(&settings.database_url, true) {
                 return Err(ConfigError::Message(
                     "External DATABASE_URL must require TLS (sslmode=require, verify-ca, or verify-full) in production."
                         .into(),
@@ -813,6 +856,13 @@ impl Settings {
     }
 
     pub(crate) fn database_url_has_required_tls(database_url: &str) -> bool {
+        Self::database_url_has_required_tls_for_env(database_url, true)
+    }
+
+    pub(crate) fn database_url_has_required_tls_for_env(
+        database_url: &str,
+        is_cloud_prod: bool,
+    ) -> bool {
         let Ok(parsed) = url::Url::parse(database_url) else {
             return false;
         };
@@ -820,20 +870,24 @@ impl Settings {
             return false;
         };
         let lower_host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-        // Localhost and Render internal single-label database hostnames (e.g. `dpg-xxxx-a`)
-        // travel over loopback or Render's private network; external hosts carry a dot.
+        // Only explicit loopback hosts are unconditionally exempt; local compose
+        // service names (`postgres`, `db`) are exempt only outside cloud production.
         if matches!(lower_host.as_str(), "localhost" | "127.0.0.1" | "::1")
-            || !lower_host.contains('.')
+            || (!is_cloud_prod && matches!(lower_host.as_str(), "postgres" | "db"))
         {
             return true;
         }
-        parsed.query_pairs().any(|(k, v)| {
-            k.eq_ignore_ascii_case("sslmode")
-                && matches!(
-                    v.to_ascii_lowercase().as_str(),
-                    "require" | "verify-ca" | "verify-full"
-                )
-        })
+        // Match libpq semantics: when `sslmode` appears multiple times, the last
+        // occurrence wins.
+        let last_sslmode = parsed
+            .query_pairs()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("sslmode"))
+            .last()
+            .map(|(_, v)| v.to_ascii_lowercase());
+        matches!(
+            last_sslmode.as_deref(),
+            Some("require" | "verify-ca" | "verify-full")
+        )
     }
 
     pub fn cors_origins(&self) -> Vec<String> {
@@ -1100,7 +1154,21 @@ mod free_tier_security_config_tests {
             "postgres://u:p@127.0.0.1:5432/db"
         ));
         assert!(Settings::database_url_has_required_tls(
+            "postgres://u:p@[::1]:5432/db"
+        ));
+        assert!(!Settings::database_url_has_required_tls(
             "postgres://u:p@dpg-abc123-a/firecrow"
+        ));
+        assert!(!Settings::database_url_has_required_tls(
+            "postgres://u:p@postgres/firecrow"
+        ));
+        assert!(Settings::database_url_has_required_tls_for_env(
+            "postgres://u:p@postgres/firecrow",
+            false
+        ));
+        assert!(Settings::database_url_has_required_tls_for_env(
+            "postgres://u:p@db:5432/firecrow",
+            false
         ));
         assert!(!Settings::database_url_has_required_tls(
             "postgres://u:p@ep-example.neon.tech/neondb"
@@ -1108,12 +1176,43 @@ mod free_tier_security_config_tests {
         assert!(!Settings::database_url_has_required_tls(
             "postgres://u:p@ep-example.neon.tech/neondb?sslmode=disable"
         ));
+        assert!(!Settings::database_url_has_required_tls(
+            "postgres://u:p@ep-example.neon.tech/neondb?sslmode=require&sslmode=disable"
+        ));
+        assert!(Settings::database_url_has_required_tls(
+            "postgres://u:p@ep-example.neon.tech/neondb?sslmode=disable&sslmode=verify-full"
+        ));
         assert!(Settings::database_url_has_required_tls(
             "postgres://u:p@ep-example.neon.tech/neondb?sslmode=require"
         ));
         assert!(Settings::database_url_has_required_tls(
             "postgres://u:p@db.example.supabase.co:5432/postgres?sslmode=verify-full"
         ));
+    }
+
+    #[test]
+    fn debug_redacts_osv_egress_proxy_and_includes_scanner_fields() {
+        let mut s = config::Config::builder()
+            .set_default("database_url", "postgres://localhost/db")
+            .unwrap()
+            .set_default("osv_egress_proxy", "http://user:supersecret@proxy:3128")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap();
+        let rendered = format!("{s:?}");
+        assert!(!rendered.contains("supersecret"));
+        assert!(rendered.contains("osv_egress_proxy: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("default_scan_profile"));
+        assert!(rendered.contains("max_concurrent_external_scanners"));
+        assert!(rendered.contains("scanner_memory_budget_mb"));
+        assert!(rendered.contains("trivy_cache_dir"));
+        assert!(rendered.contains("trivy_db_max_age_hours"));
+
+        s.osv_egress_proxy = None;
+        let rendered_none = format!("{s:?}");
+        assert!(rendered_none.contains("osv_egress_proxy: None"));
     }
 
     #[test]

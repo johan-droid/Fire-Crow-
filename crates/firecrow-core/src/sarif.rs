@@ -75,10 +75,26 @@ pub fn render_json(report: &ScanReport) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(report)
 }
 
+fn escape_md_cell(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '|' => out.push_str("\\|"),
+            '\r' | '`' => {}
+            '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub fn render_markdown(report: &ScanReport) -> String {
     let mut out = String::new();
     out.push_str("# Firecrow Security Scan Report\n\n");
-    out.push_str(&format!("- **Target:** `{}`\n", report.target));
+    out.push_str(&format!(
+        "- **Target:** `{}`\n",
+        escape_md_cell(&report.target)
+    ));
     out.push_str(&format!(
         "- **Findings (new/active):** {}\n",
         report.findings.len()
@@ -108,13 +124,13 @@ pub fn render_markdown(report: &ScanReport) -> String {
     for f in &report.findings {
         out.push_str(&format!(
             "| {} | {} | `{}` | `{}:{}` | {} | `{}` |\n",
-            f.severity.as_str(),
-            f.scanner,
-            f.rule_id,
-            f.file_path,
+            escape_md_cell(f.severity.as_str()),
+            escape_md_cell(&f.scanner),
+            escape_md_cell(&f.rule_id),
+            escape_md_cell(&f.file_path),
             f.line_number,
-            f.cwe_id.as_deref().unwrap_or("—"),
-            &f.fingerprint[..f.fingerprint.len().min(22)],
+            escape_md_cell(f.cwe_id.as_deref().unwrap_or("—")),
+            escape_md_cell(&f.fingerprint[..f.fingerprint.len().min(22)]),
         ));
     }
     out

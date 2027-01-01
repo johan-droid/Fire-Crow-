@@ -834,7 +834,22 @@ async fn delivery_ids_deduplicate_and_replays_conflict(pool: PgPool) {
         DeliveryReplay::Process,
         "first sighting processes"
     );
-    // Still pending: a redelivery retries the unfinished work.
+    // Fresh pending: concurrent redelivery must be treated as duplicate (MED-17)
+    // to prevent two workers racing on the same unfinished webhook.
+    assert_eq!(
+        record_webhook_delivery(&pool, "delivery-1", "ping", &sha, None)
+            .await
+            .unwrap(),
+        DeliveryReplay::Duplicate,
+    );
+    // Stale pending (> 2m old): safe to reclaim and retry unfinished work.
+    sqlx::query(
+        "UPDATE github_webhook_deliveries SET received_at = NOW() - INTERVAL '3 minutes' WHERE delivery_id = $1",
+    )
+    .bind("delivery-1")
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         record_webhook_delivery(&pool, "delivery-1", "ping", &sha, None)
             .await
@@ -1197,6 +1212,7 @@ async fn a_verified_push_queues_one_pinned_audit(pool: PgPool) {
     .unwrap();
 
     let api = mock_github_for_push().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let app = push_app(pool.clone(), &api.uri()).await;
 
@@ -1270,6 +1286,7 @@ async fn pushes_that_authorize_nothing_queue_nothing(pool: PgPool) {
     .unwrap();
 
     let api = mock_github_for_push().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let app = push_app(pool.clone(), &api.uri()).await;
 
@@ -1409,6 +1426,7 @@ async fn a_pull_request_pins_its_head_through_the_same_door(pool: PgPool) {
     .unwrap();
 
     let api = mock_github_for_push().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let app = push_app(pool.clone(), &api.uri()).await;
 
@@ -1477,6 +1495,16 @@ async fn a_finished_webhook_job_reports_its_outcome_as_a_check(pool: PgPool) {
     let user = support::seed_user(&pool, "check").await;
     let job = support::seed_job(&pool, &user.id, "failed").await;
     let head = "ffffffffffffffffffffffffffffffffffffffff";
+    sqlx::query(
+        "INSERT INTO github_installations (installation_id, account_id, account_login, account_type, installed_by_user_id)
+         VALUES ($1, 1, 'acme', 'Organization', $2)
+         ON CONFLICT (installation_id) DO NOTHING",
+    )
+    .bind(INSTALLATION_ID)
+    .bind(&user.id)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE audit_jobs SET github_installation_id=$1, commit_sha=$2 WHERE id=$3")
         .bind(INSTALLATION_ID)
         .bind(head)
@@ -1510,6 +1538,7 @@ async fn a_finished_webhook_job_reports_its_outcome_as_a_check(pool: PgPool) {
         .await
         .unwrap();
 
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let mut settings = support::test_settings();
     settings.github_app_id = APP_ID;
@@ -1540,6 +1569,7 @@ async fn check_reporting_is_best_effort_and_never_fires_unattributed(pool: PgPoo
     let job = support::seed_job(&pool, &user.id, "failed").await;
 
     let api = MockServer::start().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let mut settings = support::test_settings();
     settings.github_app_id = APP_ID;
@@ -1575,6 +1605,7 @@ async fn concurrent_deliveries_of_one_event_produce_one_job(pool: PgPool) {
     .unwrap();
 
     let api = mock_github_for_push().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let app = push_app(pool.clone(), &api.uri()).await;
 
@@ -1651,6 +1682,7 @@ async fn concurrent_distinct_events_respect_the_per_user_gate(pool: PgPool) {
     .unwrap();
 
     let api = mock_github_for_push().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let app = push_app(pool.clone(), &api.uri()).await;
 
@@ -1788,6 +1820,7 @@ async fn pull_request_webhook_persists_diff_scope(pool: PgPool) {
         .expect(1)
         .mount(&api)
         .await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let app = push_app(pool.clone(), &api.uri()).await;
 
@@ -1859,6 +1892,7 @@ async fn pull_request_file_fetch_permanent_refusal_falls_back_to_full_scan(pool:
         .expect(1)
         .mount(&api)
         .await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let app = push_app(pool.clone(), &api.uri()).await;
 
@@ -1910,12 +1944,24 @@ async fn seed_check_fixture(
     executions: &[(&str, &[FindingSeed<'_>])],
 ) -> Vec<String> {
     let user = support::seed_user(pool, "check-fixture").await;
+    sqlx::query(
+        "INSERT INTO github_installations (installation_id, account_id, account_login, account_type, installed_by_user_id)
+         VALUES ($1, 1, 'acme', 'Organization', $2)
+         ON CONFLICT (installation_id) DO NOTHING",
+    )
+    .bind(INSTALLATION_ID)
+    .bind(&user.id)
+    .execute(pool)
+    .await
+    .unwrap();
     let mut job_ids = Vec::new();
     for (index, (final_status, findings)) in executions.iter().enumerate() {
         let job = support::seed_job(pool, &user.id, job_status).await;
         let head = format!("{index:040x}");
         let exec_id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("UPDATE audit_jobs SET github_installation_id=$1, commit_sha=$2, repo_url=$3")
+        sqlx::query(
+            "UPDATE audit_jobs SET github_installation_id=$1, commit_sha=$2, repo_url=$3 WHERE id=$4",
+        )
             .bind(INSTALLATION_ID)
             .bind(&head)
             .bind("https://github.com/acme/widget")
@@ -2003,6 +2049,7 @@ async fn completed_audit_with_high_findings_fails_check_with_safe_annotations(po
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 77100})))
         .mount(&api)
         .await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let mut settings = support::test_settings();
     settings.github_app_id = APP_ID;
@@ -2058,6 +2105,7 @@ async fn completed_audit_conclusion_matches_finding_severity(pool: PgPool) {
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 77101})))
         .mount(&api)
         .await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", api.uri());
     let mut settings = support::test_settings();
     settings.github_app_id = APP_ID;

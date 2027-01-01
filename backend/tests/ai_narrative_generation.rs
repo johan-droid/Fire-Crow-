@@ -693,19 +693,27 @@ async fn untrusted_output_variants_are_all_refused(pool: PgPool) {
         .to_string(),
     ];
 
-    for case in cases {
-        // One execution per attempt so a refusal never consumes the next case.
-        let lease = finalized(&pool, &job, &findings).await;
-        assert_rejected(&pool, &job, &lease.execution_id, &case).await;
+    for (idx, case) in cases.iter().enumerate() {
+        // One job and unique finding id per case: completed jobs and their
+        // findings are permanently immutable and cannot be re-parented across jobs.
+        let case_job = seed_job(&pool, JobStatus::Running).await;
+        let case_findings = vec![secret_finding(&format!("untrusted-{idx}"))];
+        let lease = finalized(&pool, &case_job, &case_findings).await;
+        let case_report = report_of(&pool, &case_job, &lease).await;
+        let case_payload = case.replace(&finding_id, &case_report.findings[0].id);
+        assert_rejected(&pool, &case_job, &lease.execution_id, &case_payload).await;
     }
 
     // Sanity: the same harness accepts the good response, so the refusals above
     // are about the content and not about the harness.
-    let lease = finalized(&pool, &job, &findings).await;
-    let model = FakeModel::returning(valid_response(&report));
+    let ok_job = seed_job(&pool, JobStatus::Running).await;
+    let ok_findings = vec![secret_finding("untrusted-ok")];
+    let lease = finalized(&pool, &ok_job, &ok_findings).await;
+    let ok_report = report_of(&pool, &ok_job, &lease).await;
+    let model = FakeModel::returning(valid_response(&ok_report));
     ensure_ai_narrative(
         &pool,
-        &job,
+        &ok_job,
         &lease.execution_id,
         &model_config(),
         model.transport(),
@@ -1028,7 +1036,19 @@ async fn an_existing_narrative_is_returned_without_a_second_generation(pool: PgP
 #[sqlx::test(migrations = "./migrations")]
 async fn each_attempt_is_explained_from_its_own_report(pool: PgPool) {
     let job = seed_job(&pool, JobStatus::Running).await;
-    let first = finalized(&pool, &job, &[secret_finding("a1")]).await;
+    let first_findings = vec![secret_finding("a1")];
+    let first = begin_execution(&pool, &job).await.unwrap();
+    finalize_execution(
+        &pool,
+        &first,
+        &finalization_for(
+            &first,
+            &first_findings,
+            &build_audit(&first_findings, false),
+        ),
+    )
+    .await
+    .unwrap();
     let first_report = report_of(&pool, &job, &first).await;
 
     let second = begin_execution(&pool, &job).await.unwrap();

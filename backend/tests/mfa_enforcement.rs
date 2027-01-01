@@ -76,7 +76,7 @@ async fn login_challenge(app: &TestServer, user: &support::SeededUser) -> String
 
 fn current_totp(secret: &str) -> String {
     let totp = otpauth::TOTP::new(secret.to_string());
-    totp.generate(1, Utc::now().timestamp() as u64).to_string()
+    format!("{:06}", totp.generate(30, Utc::now().timestamp() as u64))
 }
 
 /// Enable MFA for a seeded user with a known TOTP secret, mirroring the

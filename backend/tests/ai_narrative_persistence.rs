@@ -263,7 +263,13 @@ async fn narrative_belongs_to_execution_and_retries_are_isolated(pool: PgPool) {
     finalize_execution(
         &pool,
         &first,
-        &finalization_for(&first, &f1, &build_audit(&f1)),
+        &Finalization {
+            coverage_status: "partial".into(),
+            coverage_complete: false,
+            security_score: None,
+            job_status: "partial".into(),
+            ..finalization_for(&first, &f1, &build_audit(&f1))
+        },
     )
     .await
     .unwrap();
@@ -536,7 +542,13 @@ async fn an_execution_without_a_narrative_does_not_fall_back_to_another(pool: Pg
     finalize_execution(
         &pool,
         &first,
-        &finalization_for(&first, &f1, &build_audit(&f1)),
+        &Finalization {
+            coverage_status: "partial".into(),
+            coverage_complete: false,
+            security_score: None,
+            job_status: "partial".into(),
+            ..finalization_for(&first, &f1, &build_audit(&f1))
+        },
     )
     .await
     .unwrap();
@@ -939,7 +951,36 @@ async fn finalized_with_narrative(pool: &PgPool, job: &str, fingerprint: &str) -
 #[sqlx::test(migrations = "./migrations")]
 async fn the_api_serves_the_narrative_of_the_named_execution(pool: PgPool) {
     let job = seed_job(&pool, JobStatus::Running).await;
-    let first = finalized_with_narrative(&pool, &job, "api-1").await;
+    let first = begin_execution(&pool, &job).await.unwrap();
+    let f1 = vec![secret_finding("api-1")];
+    finalize_execution(
+        &pool,
+        &first,
+        &Finalization {
+            coverage_status: "partial".into(),
+            coverage_complete: false,
+            security_score: None,
+            job_status: "partial".into(),
+            ..finalization_for(&first, &f1, &build_audit(&f1))
+        },
+    )
+    .await
+    .unwrap();
+    let r1 = build_report(
+        &reconstruct_report_source(&pool, &job, Some(&first.execution_id))
+            .await
+            .unwrap()
+            .unwrap()
+            .audit,
+        &ExecutionIdentity {
+            execution_id: first.execution_id.clone(),
+            attempt_number: first.attempt_number,
+        },
+    )
+    .unwrap();
+    persist_ai_narrative(&pool, &first.execution_id, &faithful_narrative(&r1))
+        .await
+        .unwrap();
     let retry = begin_execution(&pool, &job).await.unwrap();
     let f2 = vec![secret_finding("api-2")];
     finalize_execution(
@@ -1399,7 +1440,13 @@ async fn a_narrative_validated_for_another_attempt_cannot_be_persisted(pool: PgP
     finalize_execution(
         &pool,
         &first,
-        &finalization_for(&first, &f1, &build_audit(&f1)),
+        &Finalization {
+            coverage_status: "partial".into(),
+            coverage_complete: false,
+            security_score: None,
+            job_status: "partial".into(),
+            ..finalization_for(&first, &f1, &build_audit(&f1))
+        },
     )
     .await
     .unwrap();

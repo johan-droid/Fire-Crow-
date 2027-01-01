@@ -120,7 +120,7 @@ pub(crate) async fn log_phase_skipped(
     reason: &str,
 ) -> Result<()> {
     let now = Utc::now().naive_utc();
-    let _ = sqlx::query("INSERT INTO phase_ledger (id, job_id, execution_id, phase_name, status, mode, started_at, ended_at, duration_sec, error_message) VALUES ($1,$2,$3,$4,'skipped','skipped',$5,$5,0,$6)")
+    if let Err(e) = sqlx::query("INSERT INTO phase_ledger (id, job_id, execution_id, phase_name, status, mode, started_at, ended_at, duration_sec, error_message) VALUES ($1,$2,$3,$4,'skipped','skipped',$5,$5,0,$6)")
         .bind(generate_uuid())
         .bind(job_id)
         .bind(execution_id)
@@ -128,7 +128,10 @@ pub(crate) async fn log_phase_skipped(
         .bind(now)
         .bind(reason)
         .execute(pool)
-        .await;
+        .await
+    {
+        tracing::warn!("Failed to log skipped phase '{phase}' for job {job_id}: {e}");
+    }
     broadcast_job_progress(pool, job_id).await;
     Ok(())
 }
@@ -140,8 +143,11 @@ pub(crate) async fn log_phase_started(
     phase: &str,
 ) -> Result<()> {
     let id = generate_uuid();
-    let _ = sqlx::query("INSERT INTO phase_ledger (id, job_id, execution_id, phase_name, status, mode, started_at) VALUES ($1,$2,$3,$4,'started','real',$5)")
-        .bind(id).bind(job_id).bind(execution_id).bind(phase).bind(Utc::now().naive_utc()).execute(pool).await;
+    if let Err(e) = sqlx::query("INSERT INTO phase_ledger (id, job_id, execution_id, phase_name, status, mode, started_at) VALUES ($1,$2,$3,$4,'started','real',$5)")
+        .bind(id).bind(job_id).bind(execution_id).bind(phase).bind(Utc::now().naive_utc()).execute(pool).await
+    {
+        tracing::warn!("Failed to log started phase '{phase}' for job {job_id}: {e}");
+    }
     broadcast_job_progress(pool, job_id).await;
     Ok(())
 }
@@ -149,6 +155,7 @@ pub(crate) async fn log_phase_started(
 pub(crate) async fn log_phase_completed(
     pool: &PgPool,
     job_id: &str,
+    execution_id: Option<&str>,
     phase: &str,
     status: &str,
     started_at: DateTime<Utc>,
@@ -156,8 +163,50 @@ pub(crate) async fn log_phase_completed(
 ) -> Result<()> {
     let ended_at = Utc::now();
     let duration = (ended_at - started_at).num_milliseconds() as f64 / 1000.0;
-    let _ = sqlx::query("UPDATE phase_ledger SET status=$1, ended_at=$2, duration_sec=$3, error_message=$4 WHERE id IN (SELECT id FROM phase_ledger WHERE job_id=$5 AND phase_name=$6 AND status='started' ORDER BY started_at DESC LIMIT 1)")
-        .bind(status).bind(ended_at.naive_utc()).bind(duration).bind(error_message).bind(job_id).bind(phase).execute(pool).await;
+    let update_res = match execution_id {
+        Some(exec_id) => {
+            sqlx::query(
+                "UPDATE phase_ledger
+                    SET status=$1, ended_at=$2, duration_sec=$3, error_message=$4
+                  WHERE id IN (
+                      SELECT id FROM phase_ledger
+                       WHERE job_id=$5 AND execution_id=$6 AND phase_name=$7 AND status='started'
+                       ORDER BY started_at DESC LIMIT 1
+                  )",
+            )
+            .bind(status)
+            .bind(ended_at.naive_utc())
+            .bind(duration)
+            .bind(error_message)
+            .bind(job_id)
+            .bind(exec_id)
+            .bind(phase)
+            .execute(pool)
+            .await
+        }
+        None => {
+            sqlx::query(
+                "UPDATE phase_ledger
+                    SET status=$1, ended_at=$2, duration_sec=$3, error_message=$4
+                  WHERE id IN (
+                      SELECT id FROM phase_ledger
+                       WHERE job_id=$5 AND execution_id IS NULL AND phase_name=$6 AND status='started'
+                       ORDER BY started_at DESC LIMIT 1
+                  )",
+            )
+            .bind(status)
+            .bind(ended_at.naive_utc())
+            .bind(duration)
+            .bind(error_message)
+            .bind(job_id)
+            .bind(phase)
+            .execute(pool)
+            .await
+        }
+    };
+    if let Err(e) = update_res {
+        tracing::warn!("Failed to log completed phase '{phase}' for job {job_id}: {e}");
+    }
     broadcast_job_progress(pool, job_id).await;
     Ok(())
 }
@@ -193,17 +242,28 @@ async fn broadcast_job_progress_named(pool: &PgPool, job_id: &str, event_name: O
     };
 
     let phases: Vec<crate::models::PhaseLedgerModel> =
-        sqlx::query_as::<_, crate::models::PhaseLedgerModel>(
+        match sqlx::query_as::<_, crate::models::PhaseLedgerModel>(
             "SELECT * FROM phase_ledger WHERE job_id=$1 ORDER BY started_at ASC",
         )
         .bind(job_id)
         .fetch_all(pool)
         .await
-        .unwrap_or_default();
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("Failed to fetch phase_ledger for job {job_id} broadcast: {e}");
+                Vec::new()
+            }
+        };
 
-    let progress = crate::scanners::agent::load_progress(pool, job_id, job.status.as_str())
-        .await
-        .ok();
+    let progress =
+        match crate::scanners::agent::load_progress(pool, job_id, job.status.as_str()).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!("Failed to load scanner progress for job {job_id} broadcast: {e}");
+                None
+            }
+        };
     let is_terminal = job.status.is_terminal();
     let event_name = event_name
         .map(str::to_string)
@@ -212,6 +272,7 @@ async fn broadcast_job_progress_named(pool: &PgPool, job_id: &str, event_name: O
     let event = crate::state::JobBroadcastEvent {
         job_id: job.id.clone(),
         user_id: job.user_id.clone(),
+        tenant_id: job.tenant_id.clone(),
         status: job.status.as_str().to_string(),
         job: Some(crate::schemas::audit_api::JobResponse::from(job)),
         phases: Some(phases),

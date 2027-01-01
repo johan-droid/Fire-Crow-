@@ -229,7 +229,6 @@ fn tables_referenced_in_sql() -> BTreeSet<String> {
         include_str!("../src/api/routes_user.rs"),
         include_str!("../src/api/routes_verify.rs"),
         include_str!("../src/services/mfa_service.rs"),
-        include_str!("../src/services/session.rs"),
         include_str!("../src/services/tenant_service.rs"),
         include_str!("../src/workers/mod.rs"),
         include_str!("../src/orchestrator/mod.rs"),
@@ -371,10 +370,15 @@ async fn schema_no_phantom_tables(pool: sqlx::PgPool) {
 
     let known: BTreeSet<&str> = KNOWN_PHANTOM_TABLES.iter().map(|(t, _, _)| *t).collect();
 
-    // Tables whose name is clearly not one of ours, e.g. information_schema.
-    let ignorable: BTreeSet<&str> = ["information_schema", "pg_catalog", "_sqlx_migrations"]
-        .into_iter()
-        .collect();
+    // Tables whose name is clearly not one of ours, e.g. information_schema / pg_catalog views.
+    let ignorable: BTreeSet<&str> = [
+        "information_schema",
+        "pg_catalog",
+        "pg_stat_user_tables",
+        "_sqlx_migrations",
+    ]
+    .into_iter()
+    .collect();
 
     let referenced = tables_referenced_in_sql();
     let undocumented: Vec<String> = referenced

@@ -101,7 +101,11 @@ async fn native_agents_execute_real_tools_and_persist_truthful_states(pool: PgPo
     )
     .await
     .expect("run_scan_agents must persist rows and return all 4 results");
-    assert_eq!(results.len(), 4, "four scanner agents must run");
+    assert_eq!(
+        results.len(),
+        SCANNER_AGENT_NAMES.len(),
+        "all configured scanner agents must run"
+    );
 
     let result_for = |name: &str| {
         results
@@ -183,11 +187,11 @@ async fn native_agents_execute_real_tools_and_persist_truthful_states(pool: PgPo
         );
     }
 
-    // Durable rows exist for all four scanners with explicit states.
+    // Durable rows exist for all configured scanners with explicit states.
     let progress = load_progress(&pool, &job_id, "running")
         .await
         .expect("progress must load");
-    assert_eq!(progress.scanners.len(), 4);
+    assert_eq!(progress.scanners.len(), SCANNER_AGENT_NAMES.len());
     assert!(!progress.terminal, "audit is still running");
     assert!(
         progress.progress_percent <= 99.0,
@@ -229,7 +233,10 @@ async fn native_agents_execute_real_tools_and_persist_truthful_states(pool: PgPo
         let row = row_for("semgrep");
         assert_eq!(row.status.as_str(), "unavailable");
         assert_eq!(row.coverage_status, "unknown");
-        assert_eq!(row.error_code.as_deref(), Some("scanner_unavailable"));
+        assert!(matches!(
+            row.error_code.as_deref(),
+            Some("scanner_unavailable") | Some("SKIP_DEPENDENCY_UNAVAILABLE")
+        ));
         assert!(
             progress.coverage.partial,
             "an unavailable scanner must make coverage visibly partial"
@@ -250,12 +257,12 @@ struct PanickingScannerAdapter;
 
 impl ScannerAdapter for PanickingScannerAdapter {
     fn id(&self) -> &'static str {
-        "semgrep"
+        "native"
     }
 
     fn capabilities(&self) -> ScannerCapabilities {
         ScannerCapabilities {
-            mode: "sast",
+            mode: "native",
             requires_network: false,
             languages: &["python"],
             manifests: &[],
@@ -263,7 +270,7 @@ impl ScannerAdapter for PanickingScannerAdapter {
     }
 
     fn scanner_spec(&self) -> Scanner {
-        Scanner::semgrep()
+        firecrow_backend::scanners::native_engine::native_scanner()
     }
 
     fn run<'a>(
@@ -319,26 +326,26 @@ async fn panicking_scanner_persists_failed_and_forces_partial_coverage(pool: PgP
 
     // Verify the panicked task yielded a Failed result and persisted `failed`.
     assert_eq!(results.len(), 2);
-    let semgrep_res = results.iter().find(|r| r.scanner == "semgrep").unwrap();
-    assert!(matches!(semgrep_res.outcome, ScannerOutcome::Failed { .. }));
+    let panic_res = results.iter().find(|r| r.scanner == "native").unwrap();
+    assert!(matches!(panic_res.outcome, ScannerOutcome::Failed { .. }));
 
     let progress = load_progress(&pool, &job_id, "running")
         .await
         .expect("load progress");
-    let semgrep_row = progress
+    let panic_row = progress
         .scanners
         .iter()
-        .find(|s| s.scanner_name == "semgrep")
-        .expect("semgrep row persisted");
-    assert_eq!(semgrep_row.status, ScannerExecutionStatus::Failed);
+        .find(|s| s.scanner_name == "native")
+        .expect("native row persisted");
+    assert_eq!(panic_row.status, ScannerExecutionStatus::Failed);
     assert_eq!(
-        semgrep_row.error_code.as_deref(),
+        panic_row.error_code.as_deref(),
         Some("scanner_task_panicked")
     );
 
     // Coverage calculation across expected scanners forces Partial + null score.
     ensure_expected_scanner_results(&mut results, &SCANNER_AGENT_NAMES, &input);
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), SCANNER_AGENT_NAMES.len());
     let refs: Vec<&_> = results.iter().collect();
     let (_findings, coverage, _detail) = aggregate_scan_results(&refs);
     assert!(!coverage.complete);

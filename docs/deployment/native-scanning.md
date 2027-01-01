@@ -12,7 +12,33 @@ one actually guarantees, how to enable native mode, and what is **not** verified
 | Filesystem boundary | Container FS, `--read-only`, `--cap-drop=ALL`, `--user=65534` | None — subprocess inherits the backend's uid (`10001`) |
 | Network boundary | `--network=none` / filtered proxy, kernel-enforced | **Not kernel-enforced** — flags/proxy only |
 | Resource ceilings | Container cgroups | `setrlimit` (AS/CPU/FSIZE/NPROC) + `PR_SET_NO_NEW_PRIVS` |
-| Suitable for Render free tier | No (no Docker-in-Docker) | No while `RENDER` is set (startup gate refuses native mode) |
+| Suitable for Render free tier | No (no Docker-in-Docker) | **Yes** — active Render Free path (`render.yaml` sets `SCANNER_EXECUTION_MODE=native`, sequential admission-controlled execution; process-level isolation only) |
+
+## Docker-Free 6-Engine Suite & Measured Local Benchmarks
+
+Active audit execution uses `ExecutionMode::Native` (Docker disabled in the active `pipeline.rs` audit path) with sequential execution (`MAX_CONCURRENT_EXTERNAL_SCANNERS=1`) and resource-aware admission control (`backend/src/services/admission.rs`):
+
+| Engine | Local Verified Version | Small (0.82 MiB) | Medium (8.44 MiB) | Large (25.94 MiB) |
+|---|---|---|---|---|
+| `native` (Rust in-process) | crate version | in-process (`spawn_blocking`) | in-process | in-process |
+| `cicd` (Rust in-process) | crate version | in-process (`spawn_blocking`, 1 MiB file cap) | in-process | in-process |
+| `gitleaks` | `8.30.1` (21 MiB ELF) | `63.7 MB` RSS / `508 ms` | `66.0 MB` RSS / `539 ms` | `83.9 MB` RSS / `700 ms` |
+| `osv-scanner` | `2.7.0` (56 MiB ELF) | `54.0 MB` RSS / `2.55 s` | `53.1 MB` RSS / `1.87 s` | *(manifest-dependent)* |
+| `semgrep` | `1.190.0` (uv Python) | `146.5 MB` RSS / `4.21 s` | `259.9 MB` RSS / `12.84 s` | *(gated by admission)* |
+| `trivy` (`fs`, `misconfig,secret`) | `0.76.1` (168 MiB ELF) | `169.1 MB` RSS / `854 ms` | `167.2 MB` RSS / `816 ms` | `172.5 MB` RSS / `953 ms` |
+| `trivy` (`fs`, CycloneDX SBOM) | `0.76.1` | `102.9 MB` RSS / `113 ms` | — | — |
+
+### Scan Profiles & Admission Control
+
+- `quick`: `native`, `cicd`, `gitleaks`
+- `standard` (default): `quick` + `osv`, `trivy`, `semgrep` (admitted only when memory/deadline/repo budgets permit)
+- `deep` / `full`: all 6 engines + Trivy SBOM generation within configured resource budgets
+
+Admission outcomes persisted in `scanner_executions.execution_metadata`: `RUN`, `DEFER`, `SKIP_RESOURCE_LIMIT`, `SKIP_DEPENDENCY_UNAVAILABLE`, `SKIP_UNSUPPORTED_ECOSYSTEM`, `SKIP_TIMEOUT_BUDGET`, `SKIP_PROFILE_EXCLUDED`.
+
+Trivy never scans container images and inspects `<TRIVY_CACHE_DIR>/db/metadata.json` before vulnerability scanning; a missing or stale DB downgrades `All` to `misconfig,secret` (explicitly marked `partial`) and refuses `Vuln`-only mode rather than reporting clean coverage.
+
+Process hardening in native mode now includes `PR_SET_DUMPABLE=0` at startup, `0o700` scratch/staging directories, `ProcessGroupGuard` (`killpg` on drop/abort), `AbortOnDrop` heartbeat pollers, and Gitleaks `--redact=100`.
 
 Select it with `SCANNER_EXECUTION_MODE` (`native` or `container`). Any other
 value **fails startup**; unset defaults to `container`, the strongest boundary.

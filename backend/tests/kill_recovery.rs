@@ -130,6 +130,7 @@ async fn a_dead_github_api_fails_the_fetch_without_staging_anything() {
     use firecrow_backend::agents::fetch::fetch_repo_with_cancel;
 
     let _guard = KILL_ENV_LOCK.lock().await;
+    std::env::set_var("APP_ENV", "test");
     std::env::set_var("GITHUB_API_BASE_URL", "http://127.0.0.1:1");
 
     let err = fetch_repo_with_cancel("https://github.com/acme/widget", "main", "", None, &|| {

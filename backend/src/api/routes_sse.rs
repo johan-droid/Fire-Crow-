@@ -30,16 +30,36 @@ pub const SCANNER_EVENTS: [&str; 9] = [
 
 /// P1-I (ZT-01/02-24): re-check authorization while a long-lived SSE stream
 /// stays open. The `AuthenticatedUser` extractor only authorizes at connect;
-/// without this, a user deactivated (or a token family revoked by logout /
-/// rotation) mid-stream keeps receiving events until the client disconnects.
-async fn auth_still_valid(pool: &sqlx::PgPool, user_id: &str, token_family: &str) -> bool {
-    let active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await
-        .unwrap_or(None);
-    if active != Some(true) {
-        return false;
+/// without this, a user deactivated, deleted, moved to another tenant, with a
+/// deactivated tenant, or with a revoked token family keeps receiving events
+/// until the client disconnects. Returns the user's current `tenant_id` when
+/// still authorized, or `None` to terminate the stream.
+async fn auth_still_valid(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    token_family: &str,
+) -> Option<String> {
+    let row: Option<(bool, Option<chrono::NaiveDateTime>, Option<String>)> =
+        sqlx::query_as("SELECT is_active, deleted_at, tenant_id FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+    let (is_active, deleted_at, current_tenant) = row?;
+    if !is_active || deleted_at.is_some() {
+        return None;
+    }
+    let current_tenant_id = current_tenant.unwrap_or_default();
+    if !current_tenant_id.is_empty() {
+        let tenant_active: Option<bool> =
+            sqlx::query_scalar("SELECT is_active FROM tenants WHERE id = $1")
+                .bind(&current_tenant_id)
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None);
+        if tenant_active != Some(true) {
+            return None;
+        }
     }
     let revoked: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM token_revocations WHERE token_family = $1 AND expires_at > NOW()",
@@ -48,7 +68,11 @@ async fn auth_still_valid(pool: &sqlx::PgPool, user_id: &str, token_family: &str
     .fetch_one(pool)
     .await
     .unwrap_or(1); // fail closed: a failed revocation lookup ends the stream
-    revoked == 0
+    if revoked == 0 {
+        Some(current_tenant_id)
+    } else {
+        None
+    }
 }
 
 async fn revalidation_ticker() -> tokio::time::Interval {
@@ -96,7 +120,7 @@ async fn sse_job(
 
     let stream = async_stream::stream! {
         let job: Option<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
-            "SELECT * FROM audit_jobs WHERE id=$1 AND (user_id=$2 OR (tenant_id IS NOT NULL AND tenant_id=$3))",
+            "SELECT * FROM audit_jobs WHERE id=$1 AND (user_id=$2 OR (tenant_id IS NOT NULL AND tenant_id <> '' AND tenant_id=$3))",
         )
         .bind(&job_id)
         .bind(&user_id)
@@ -138,8 +162,9 @@ async fn sse_job(
         loop {
             tokio::select! {
                 _ = revalidate.tick() => {
-                    if !auth_still_valid(&pool, &user_id, &token_family).await {
-                        break;
+                    match auth_still_valid(&pool, &user_id, &token_family).await {
+                        Some(current_tenant) if current_tenant == tenant_id => {}
+                        _ => break,
                     }
                 }
                 msg = rx.recv() => match msg {
@@ -173,7 +198,7 @@ async fn sse_job(
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // Receiver fell behind; rehydrate from persisted state once.
                     let job: Option<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
-                        "SELECT * FROM audit_jobs WHERE id=$1 AND (user_id=$2 OR (tenant_id IS NOT NULL AND tenant_id=$3))",
+                        "SELECT * FROM audit_jobs WHERE id=$1 AND (user_id=$2 OR (tenant_id IS NOT NULL AND tenant_id <> '' AND tenant_id=$3))",
                     )
                     .bind(&job_id)
                     .bind(&user_id)
@@ -234,7 +259,7 @@ async fn sse_dashboard(
 
     let stream = async_stream::stream! {
         let jobs: Vec<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
-            "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id=$2) ORDER BY created_at DESC",
+            "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id <> '' AND tenant_id=$2) ORDER BY created_at DESC LIMIT 100",
         )
         .bind(&user_id)
         .bind(&tenant_id)
@@ -251,15 +276,18 @@ async fn sse_dashboard(
         loop {
             tokio::select! {
                 _ = revalidate.tick() => {
-                    if !auth_still_valid(&pool, &user_id, &token_family).await {
-                        break;
+                    match auth_still_valid(&pool, &user_id, &token_family).await {
+                        Some(current_tenant) if current_tenant == tenant_id => {}
+                        _ => break,
                     }
                 }
                 msg = rx.recv() => match msg {
                 Ok(event) => {
-                    if event.user_id == user_id {
+                    let same_tenant = !tenant_id.is_empty()
+                        && event.tenant_id.as_deref() == Some(tenant_id.as_str());
+                    if event.user_id == user_id || same_tenant {
                         let jobs: Vec<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
-                            "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id=$2) ORDER BY created_at DESC",
+                            "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id <> '' AND tenant_id=$2) ORDER BY created_at DESC LIMIT 100",
                         )
                         .bind(&user_id)
                         .bind(&tenant_id)
@@ -276,7 +304,7 @@ async fn sse_dashboard(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let jobs: Vec<crate::models::AuditJob> = sqlx::query_as::<_, crate::models::AuditJob>(
-                        "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id=$2) ORDER BY created_at DESC",
+                        "SELECT * FROM audit_jobs WHERE user_id=$1 OR (tenant_id IS NOT NULL AND tenant_id <> '' AND tenant_id=$2) ORDER BY created_at DESC LIMIT 100",
                     )
                     .bind(&user_id)
                     .bind(&tenant_id)

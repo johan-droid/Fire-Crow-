@@ -143,10 +143,10 @@ async fn rate_limited_request_is_recorded_in_the_audit_trail(pool: sqlx::PgPool)
     let _audit = AuditCapture::new();
     let app = support::test_app_rate_limited(pool).await;
 
-    let limited = burst(&app, "/health", 90).await;
+    let limited = burst(&app, "/api/v1/auth/csrf", 90).await;
     assert!(limited > 0, "the burst must actually trigger a 429");
 
-    let recorded = rejected_records_for("/health");
+    let recorded = rejected_records_for("/api/v1/auth/csrf");
     assert!(
         recorded > 0,
         "phase_9: {limited} request(s) were rejected with 429 but none were \
@@ -177,11 +177,11 @@ async fn repeated_rejections_are_logged_once_each_without_duplication(pool: sqlx
     let _audit = AuditCapture::new();
     let app = support::test_app_rate_limited(pool).await;
 
-    let limited = burst(&app, "/health", 90).await;
+    let limited = burst(&app, "/api/v1/auth/csrf", 90).await;
     assert!(limited > 0, "the burst must actually trigger a 429");
 
-    let rejected = rejected_records_for("/health");
-    let records = res_records_for("/health");
+    let rejected = rejected_records_for("/api/v1/auth/csrf");
+    let records = res_records_for("/api/v1/auth/csrf");
     let total_res = all_audit_lines()
         .iter()
         .filter(|l| l.contains("[HTTP RES]"))

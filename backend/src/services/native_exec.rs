@@ -67,25 +67,102 @@ fn binary_spec(scanner_name: &str) -> Option<(&'static str, &'static str)> {
         "gitleaks" => Some(("GITLEAKS_BIN", "gitleaks")),
         "osv" => Some(("OSV_SCANNER_BIN", "osv-scanner")),
         "semgrep" => Some(("SEMGREP_BIN", "semgrep")),
+        "trivy" => Some(("TRIVY_BIN", "trivy")),
         _ => None,
     }
 }
 
-/// True when the named scanner has a runnable native binary.
-///
-/// Reported by the capability/readiness endpoints so a scan is never offered
-/// when its scanner cannot run. This is the docker-free analogue of the daemon
-/// probe.
-pub fn scanner_available(scanner_name: &str) -> bool {
-    resolve_binary(scanner_name).is_some()
+/// Hard limits for `scanner_version()` probes.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const VERSION_PROBE_MAX_BYTES: usize = 4096;
+
+/// Probe the real installed version string of a native scanner binary.
+/// Returns `None` if unavailable or if the probe fails/times out.
+pub fn scanner_version(scanner_name: &str) -> Option<String> {
+    let bin = resolve_binary(scanner_name)?;
+    let arg = match scanner_name {
+        "gitleaks" => "version",
+        _ => "--version",
+    };
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let stdout = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::with_capacity(VERSION_PROBE_MAX_BYTES.min(512));
+        let _ = stdout
+            .take(VERSION_PROBE_MAX_BYTES as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + VERSION_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let Some(status) = status else {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader_handle.join();
+        return None;
+    };
+
+    let bytes = reader_handle.join().ok()?;
+    if !status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let first = text.lines().next()?.trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.chars().take(120).collect())
+    }
 }
 
-/// Report availability for all three scanners, keyed by scanner name.
+/// Report availability for all external scanners, keyed by scanner name.
 pub fn availability() -> Vec<(&'static str, bool)> {
     vec![
         ("gitleaks", scanner_available("gitleaks")),
         ("osv", scanner_available("osv")),
         ("semgrep", scanner_available("semgrep")),
+        ("trivy", scanner_available("trivy")),
     ]
 }
 
@@ -162,6 +239,11 @@ fn native_argv(
             format!("--source={src}"),
             "--report-format=json".into(),
             format!("--report-path={report}"),
+            "--no-banner".into(),
+            "--no-color".into(),
+            "--redact=100".into(),
+            "--max-target-megabytes=2".into(),
+            format!("--timeout={}", scanner.timeout_secs.max(1)),
             "--exit-code=1".into(),
             "--log-level=error".into(),
         ],
@@ -171,22 +253,26 @@ fn native_argv(
             "--recursive".into(),
             "--allow-no-lockfiles".into(),
             "--format=json".into(),
-            format!("--output={report}"),
+            format!("--output-file={report}"),
             "--verbosity=error".into(),
             src,
         ],
         SEMGREP_PARSER => {
             let ruleset =
                 crate::agents::scanner::semgrep_ruleset_host_dir().join("firecrow-sast.yml");
+            let max_mem =
+                crate::services::admission::ScanProfile::from_env().semgrep_max_memory_mb();
             vec![
                 "scan".into(),
                 format!("--config={}", ruleset.to_string_lossy()),
                 format!("--json-output={report}"),
-                // Bound worker processes and OCaml heap so semgrep stays inside RLIMIT_AS.
+                // Bound worker processes and OCaml heap so semgrep stays inside budget.
                 "-j".into(),
                 "1".into(),
                 "--max-memory".into(),
-                "1024".into(),
+                max_mem.to_string(),
+                "--timeout".into(),
+                scanner.timeout_secs.clamp(1, 60).to_string(),
                 "--quiet".into(),
                 "--no-git-ignore".into(),
                 "--disable-version-check".into(),
@@ -258,6 +344,9 @@ fn apply_resource_limits() -> std::io::Result<()> {
     // threads (a 1024 cap made the real Go-based gitleaks binary fail to spawn
     // its runtime threads on a busy host — observed in the real-tool test).
     set_rlimit(libc::RLIMIT_NPROC, 4096)?;
+    // 1024 open file descriptors: bounds descriptor exhaustion while matching
+    // the container sandbox ulimit.
+    set_rlimit(libc::RLIMIT_NOFILE, 1024)?;
     Ok(())
 }
 
@@ -286,14 +375,59 @@ struct ReportScratch {
 impl ReportScratch {
     fn new() -> Result<Self> {
         let path = std::env::temp_dir().join(format!("firecrow-native-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path)
-            .map_err(|e| AppError::Internal(format!("failed to create native scratch dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&path)
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to create native scratch dir: {e}"))
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&path).map_err(|e| {
+                AppError::Internal(format!("failed to create native scratch dir: {e}"))
+            })?;
+        }
         Ok(Self { path })
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Ensures the scanner subprocess group is killed even if the awaiting future is
+/// dropped externally (e.g., outer timeout or Tokio task abort).
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// True when the named scanner has a runnable native binary.
+pub fn scanner_available(scanner_name: &str) -> bool {
+    resolve_binary(scanner_name).is_some()
 }
 
 impl Drop for ReportScratch {
@@ -406,10 +540,19 @@ pub async fn run_native(
     let mut child = cmd
         .spawn()
         .map_err(|e| AppError::Internal(format!("failed to spawn native scanner: {e}")))?;
+    let child_pid = child.id();
+    let mut pg_guard = ProcessGroupGuard::new(child_pid);
 
     let stderr_pipe = child.stderr.take();
     let Some(stderr_pipe) = stderr_pipe else {
+        if let Some(pid) = child_pid {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        pg_guard.disarm();
         let _ = child.kill().await;
+        let _ = child.wait().await;
         return Err(AppError::Internal(
             "failed to capture native scanner stderr".into(),
         ));
@@ -421,7 +564,9 @@ pub async fn run_native(
         "stderr",
     ));
 
+    const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(scanner.timeout_secs.max(1));
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
     let mut err_val: Option<Vec<u8>> = None;
     let mut err_err: Option<AppError> = None;
     let mut status: Option<std::process::ExitStatus> = None;
@@ -441,17 +586,37 @@ pub async fn run_native(
         if let Some(e) = err_err.take() {
             break Stop::OutputExceeded(e);
         }
-        tokio::select! {
-            s = child.wait(), if status.is_none() => {
-                status = Some(s.map_err(|e| AppError::Internal(format!("failed waiting on native scanner: {e}")))?);
+        if let Some(drain_until) = drain_deadline {
+            tokio::select! {
+                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
+                    Ok(Ok(v)) => err_val = Some(v),
+                    Ok(Err(e)) => err_err = Some(e),
+                    Err(join) => err_err = Some(AppError::Internal(format!("stderr reader failed: {join}"))),
+                },
+                _ = tokio::time::sleep_until(drain_until) => {
+                    if let Some(pid) = child_pid {
+                        unsafe {
+                            libc::kill(-(pid as i32), libc::SIGKILL);
+                        }
+                    }
+                    break Stop::Finished;
+                }
+                _ = poll.tick(), if cancel() => break Stop::Cancelled,
             }
-            r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
-                Ok(Ok(v)) => err_val = Some(v),
-                Ok(Err(e)) => err_err = Some(e),
-                Err(join) => err_err = Some(AppError::Internal(format!("stderr reader failed: {join}"))),
-            },
-            _ = tokio::time::sleep_until(deadline) => break Stop::Timeout,
-            _ = poll.tick(), if cancel() => break Stop::Cancelled,
+        } else {
+            tokio::select! {
+                s = child.wait(), if status.is_none() => {
+                    status = Some(s.map_err(|e| AppError::Internal(format!("failed waiting on native scanner: {e}")))?);
+                    drain_deadline = Some(tokio::time::Instant::now() + STDERR_DRAIN_GRACE);
+                }
+                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
+                    Ok(Ok(v)) => err_val = Some(v),
+                    Ok(Err(e)) => err_err = Some(e),
+                    Err(join) => err_err = Some(AppError::Internal(format!("stderr reader failed: {join}"))),
+                },
+                _ = tokio::time::sleep_until(deadline) => break Stop::Timeout,
+                _ = poll.tick(), if cancel() => break Stop::Cancelled,
+            }
         }
     };
 
@@ -459,6 +624,7 @@ pub async fn run_native(
 
     let status = match stop {
         Stop::Finished => {
+            pg_guard.disarm();
             // `status` is Some here because the loop only breaks Finished when
             // both are settled; unwrap safely.
             status.expect("Finished implies a reaped status")
@@ -471,6 +637,7 @@ pub async fn run_native(
                     libc::kill(-(pid as i32), libc::SIGKILL);
                 }
             }
+            pg_guard.disarm();
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(match other {
@@ -500,6 +667,196 @@ pub async fn run_native(
 
     Ok(SandboxOutput {
         stdout: report,
+        stderr,
+        success: status.success(),
+    })
+}
+
+/// Run Trivy in Docker-free filesystem-only mode (`trivy fs`), never image mode.
+pub async fn run_trivy_native(
+    scanner: &Scanner,
+    input: &ScanInput,
+    mode: crate::scanners::trivy::TrivyMode,
+    cache_dir: &Path,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<SandboxOutput> {
+    let bin = resolve_binary("trivy").ok_or_else(|| {
+        AppError::Internal("native scanner binary for trivy is not available".into())
+    })?;
+    let scratch = ReportScratch::new()?;
+    let report_path = scratch.path().join("trivy.json");
+    let src = input.source_dir.to_string_lossy().to_string();
+    let report = report_path.to_string_lossy().to_string();
+    let cache = cache_dir.to_string_lossy().to_string();
+    let timeout_str = format!("{}s", scanner.timeout_secs.max(1));
+
+    let mut argv: Vec<String> = vec!["fs".into()];
+    match mode {
+        crate::scanners::trivy::TrivyMode::Sbom => {
+            argv.push("--format".into());
+            argv.push("cyclonedx".into());
+        }
+        _ => {
+            argv.push("--scanners".into());
+            argv.push(mode.scanners_flag().into());
+            argv.push("--format".into());
+            argv.push("json".into());
+        }
+    }
+    argv.extend([
+        "--skip-db-update".into(),
+        "--skip-java-db-update".into(),
+        "--skip-check-update".into(),
+        "--offline-scan".into(),
+        "--no-progress".into(),
+        "--quiet".into(),
+        "--cache-dir".into(),
+        cache,
+        "--timeout".into(),
+        timeout_str,
+        "--output".into(),
+        report,
+        src,
+    ]);
+
+    tracing::info!(
+        scanner = "trivy",
+        mode = mode.scanners_flag(),
+        timeout_secs = scanner.timeout_secs,
+        "Native Trivy filesystem scan starting"
+    );
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(&argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    for (k, v) in native_env(scanner, scratch.path()) {
+        cmd.env(k, v);
+    }
+    cmd.env("TRIVY_DISABLE_VEX_NOTICE", "true");
+    cmd.env("TRIVY_NO_PROGRESS", "true");
+    unsafe {
+        cmd.pre_exec(apply_resource_limits);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("failed to spawn trivy: {e}")))?;
+    let child_pid = child.id();
+    let mut pg_guard = ProcessGroupGuard::new(child_pid);
+
+    let Some(stderr_pipe) = child.stderr.take() else {
+        if let Some(pid) = child_pid {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        pg_guard.disarm();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(AppError::Internal("failed to capture trivy stderr".into()));
+    };
+    let mut err_task = tokio::spawn(crate::services::sandbox::read_capped(
+        stderr_pipe,
+        MAX_STDERR_BYTES,
+        "stderr",
+    ));
+
+    const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(scanner.timeout_secs.max(1));
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut err_val: Option<Vec<u8>> = None;
+    let mut err_err: Option<AppError> = None;
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut poll = tokio::time::interval(Duration::from_millis(200));
+
+    enum Stop {
+        Finished,
+        OutputExceeded(AppError),
+        Timeout,
+        Cancelled,
+    }
+    let stop = loop {
+        if let (Some(_), true) = (status, err_val.is_some() || err_err.is_some()) {
+            break Stop::Finished;
+        }
+        if let Some(e) = err_err.take() {
+            break Stop::OutputExceeded(e);
+        }
+        if let Some(drain_until) = drain_deadline {
+            tokio::select! {
+                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
+                    Ok(Ok(v)) => err_val = Some(v),
+                    Ok(Err(e)) => err_err = Some(e),
+                    Err(join) => err_err = Some(AppError::Internal(format!("trivy stderr reader failed: {join}"))),
+                },
+                _ = tokio::time::sleep_until(drain_until) => {
+                    if let Some(pid) = child_pid {
+                        unsafe {
+                            libc::kill(-(pid as i32), libc::SIGKILL);
+                        }
+                    }
+                    break Stop::Finished;
+                }
+                _ = poll.tick(), if cancel() => break Stop::Cancelled,
+            }
+        } else {
+            tokio::select! {
+                s = child.wait(), if status.is_none() => {
+                    status = Some(s.map_err(|e| AppError::Internal(format!("failed waiting on trivy: {e}")))?);
+                    drain_deadline = Some(tokio::time::Instant::now() + STDERR_DRAIN_GRACE);
+                }
+                r = &mut err_task, if err_val.is_none() && err_err.is_none() => match r {
+                    Ok(Ok(v)) => err_val = Some(v),
+                    Ok(Err(e)) => err_err = Some(e),
+                    Err(join) => err_err = Some(AppError::Internal(format!("trivy stderr reader failed: {join}"))),
+                },
+                _ = tokio::time::sleep_until(deadline) => break Stop::Timeout,
+                _ = poll.tick(), if cancel() => break Stop::Cancelled,
+            }
+        }
+    };
+    err_task.abort();
+
+    let status = match stop {
+        Stop::Finished => {
+            pg_guard.disarm();
+            status.expect("Finished implies reaped status")
+        }
+        other => {
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            pg_guard.disarm();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(match other {
+                Stop::OutputExceeded(e) => e,
+                Stop::Timeout => AppError::Timeout(format!(
+                    "native scanner trivy timed out after {}s",
+                    scanner.timeout_secs
+                )),
+                Stop::Cancelled => AppError::Cancelled("scan cancelled by operator".into()),
+                Stop::Finished => unreachable!(),
+            });
+        }
+    };
+
+    let report_body = read_report_bounded(&report_path, MAX_STDOUT_BYTES)?;
+    let stderr = String::from_utf8_lossy(&err_val.unwrap_or_default()).to_string();
+    if !status.success() {
+        tracing::warn!(
+            "Native trivy failed: {}",
+            crate::services::redaction::redact_text(&stderr, 500)
+        );
+    }
+    Ok(SandboxOutput {
+        stdout: report_body,
         stderr,
         success: status.success(),
     })
@@ -548,7 +905,7 @@ mod tests {
         let joined = argv.join(" ");
         assert!(argv.iter().any(|a| a == "scan"), "{argv:?}");
         assert!(
-            joined.contains("--output=/tmp/scratch/report.json"),
+            joined.contains("--output-file=/tmp/scratch/report.json"),
             "{joined}"
         );
         assert!(joined.contains("/tmp/repo-under-test"), "{joined}");

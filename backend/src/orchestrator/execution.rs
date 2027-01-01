@@ -51,21 +51,42 @@ pub struct ExecutionLease {
     pub attempt_number: i32,
     pub owner_token: String,
 }
+/// Maximum automatic retries allowed after abandoned execution reaping (`HIGH-11`).
+pub const MAX_AUTO_RETRIES: i32 = 3;
+
 /// Begin the next attempt for a job.
 ///
-/// Returns the new execution with a fresh owner token. The attempt number is
-/// derived from the database (`MAX(attempt_number) + 1`, backed by the
-/// `(job_id, attempt_number)` unique constraint) rather than from a counter in
-/// memory, so two racing workers cannot both believe they are attempt 2: the
-/// loser's insert violates the constraint and it recomputes.
+/// Runs inside a single PostgreSQL transaction locking `audit_jobs` `FOR UPDATE`
+/// so racing workers are serialized at the database. Completed jobs are
+/// explicitly rejected; retryable terminal jobs reopen to `queued` and reset
+/// `started_at = NOW()` when entering `running` so the zombie sweeper cannot
+/// immediately kill a fresh retry using a stale timestamp.
 pub async fn begin_execution(pool: &PgPool, job_id: &str) -> Result<ExecutionLease> {
+    let mut tx = pool.begin().await.map_err(AppError::Database)?;
+
+    // Lock the parent job row first to serialize concurrent execution openers.
+    let current_job: Option<(String,)> =
+        sqlx::query_as("SELECT status FROM audit_jobs WHERE id=$1 FOR UPDATE")
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+
+    let Some((mut status,)) = current_job else {
+        return Err(AppError::NotFound(format!("audit job {job_id}")));
+    };
+
+    if status == "completed" {
+        return Err(AppError::Conflict("job is already completed".into()));
+    }
+
     // A job may have at most one running execution. If one is already open this
     // is a duplicate worker, and it must not open a second attempt.
     if let Some((existing,)) = sqlx::query_as::<_, (String,)>(
         "SELECT id FROM audit_executions WHERE job_id=$1 AND status='running'",
     )
     .bind(job_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(AppError::Database)?
     {
@@ -74,33 +95,43 @@ pub async fn begin_execution(pool: &PgPool, job_id: &str) -> Result<ExecutionLea
         )));
     }
 
-    // Ensure the parent audit_job transitions legally to 'running'
-    let current_job: Option<(String,)> =
-        sqlx::query_as("SELECT status FROM audit_jobs WHERE id=$1")
+    let reopened = matches!(
+        status.as_str(),
+        "failed" | "cancelled" | "partial" | "engine_unavailable"
+    );
+    if reopened {
+        // Legal retry transition: terminal -> queued
+        sqlx::query("UPDATE audit_jobs SET status='queued' WHERE id=$1")
             .bind(job_id)
-            .fetch_optional(pool)
+            .execute(&mut *tx)
             .await
             .map_err(AppError::Database)?;
+        status = "queued".to_string();
+    }
 
-    if let Some((status,)) = current_job {
-        if matches!(
-            status.as_str(),
-            "failed" | "cancelled" | "partial" | "engine_unavailable"
-        ) {
-            // Legal retry transition: terminal -> queued
-            sqlx::query("UPDATE audit_jobs SET status='queued' WHERE id=$1")
-                .bind(job_id)
-                .execute(pool)
-                .await
-                .map_err(AppError::Database)?;
-        }
-        // Legal launch transition: queued -> running
-        let _ = sqlx::query(
-            "UPDATE audit_jobs SET status='running', started_at=COALESCE(started_at, NOW()) WHERE id=$1 AND status='queued'",
+    if status == "queued" {
+        // Legal launch transition: queued -> running. Reset started_at when
+        // reopening a retryable terminal job (and whenever entering running)
+        // so sweep_zombie_jobs cannot kill it with a stale started_at.
+        let updated = sqlx::query(
+            "UPDATE audit_jobs SET status='running', started_at=NOW() WHERE id=$1 AND status='queued'",
         )
         .bind(job_id)
-        .execute(pool)
-        .await;
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::Database)?
+        .rows_affected();
+        if updated != 1 {
+            return Err(AppError::Conflict(format!(
+                "job {job_id} could not transition from queued to running"
+            )));
+        }
+    } else if reopened {
+        sqlx::query("UPDATE audit_jobs SET started_at=NOW() WHERE id=$1")
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
     }
 
     let owner_token = generate_uuid();
@@ -109,10 +140,14 @@ pub async fn begin_execution(pool: &PgPool, job_id: &str) -> Result<ExecutionLea
             "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM audit_executions WHERE job_id=$1",
         )
         .bind(job_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(AppError::Database)?;
         let execution_id = generate_uuid();
+        sqlx::query("SAVEPOINT sp_audit_execution_insert")
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
         let inserted = sqlx::query(
             "INSERT INTO audit_executions (id, job_id, attempt_number, status, owner_token,
                                            heartbeat_at, started_at)
@@ -122,21 +157,38 @@ pub async fn begin_execution(pool: &PgPool, job_id: &str) -> Result<ExecutionLea
         .bind(job_id)
         .bind(next)
         .bind(&owner_token)
-        .execute(pool)
+        .execute(&mut *tx)
         .await;
         match inserted {
             Ok(_) => {
+                sqlx::query("RELEASE SAVEPOINT sp_audit_execution_insert")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(AppError::Database)?;
+                tx.commit().await.map_err(AppError::Database)?;
                 return Ok(ExecutionLease {
                     execution_id,
                     job_id: job_id.to_string(),
                     attempt_number: next,
                     owner_token,
-                })
+                });
             }
             Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("23505") => {
-                // Another worker took this attempt number between our read and
-                // our write. Recompute and try the next one.
-                continue;
+                let constraint = err.constraint().unwrap_or_default().to_string();
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_audit_execution_insert")
+                    .execute(&mut *tx)
+                    .await;
+                if constraint == "uq_audit_executions_one_running" {
+                    return Err(AppError::Conflict(format!(
+                        "job {job_id} already has a running execution"
+                    )));
+                }
+                if constraint == "uq_audit_execution_attempt" {
+                    // Another writer took this attempt number between our read
+                    // and our write. Recompute and try the next one.
+                    continue;
+                }
+                return Err(AppError::Database(sqlx::Error::Database(err)));
             }
             Err(err) => return Err(AppError::Database(err)),
         }
@@ -157,18 +209,19 @@ pub async fn bind_snapshot(
     owner_token: &str,
     commit_sha: &str,
 ) -> Result<()> {
-    let updated =
-        sqlx::query("UPDATE audit_executions SET commit_sha=$1 WHERE id=$2 AND owner_token=$3")
-            .bind(commit_sha)
-            .bind(execution_id)
-            .bind(owner_token)
-            .execute(pool)
-            .await
-            .map_err(AppError::Database)?
-            .rows_affected();
+    let updated = sqlx::query(
+        "UPDATE audit_executions SET commit_sha=$1 WHERE id=$2 AND owner_token=$3 AND status='running'",
+    )
+    .bind(commit_sha)
+    .bind(execution_id)
+    .bind(owner_token)
+    .execute(pool)
+    .await
+    .map_err(AppError::Database)?
+    .rows_affected();
     if updated != 1 {
         return Err(AppError::Conflict(format!(
-            "execution {execution_id} is not owned by this worker"
+            "execution {execution_id} is not owned by this worker or is not running"
         )));
     }
     Ok(())
@@ -225,17 +278,42 @@ pub async fn reap_abandoned_execution(
     reason: &str,
 ) -> Result<bool> {
     let mut tx = pool.begin().await.map_err(AppError::Database)?;
-    let row: Option<(String, chrono::NaiveDateTime)> = sqlx::query_as(
-        "SELECT job_id, COALESCE(heartbeat_at, started_at) FROM audit_executions
+    // Read job_id without locking first so we lock audit_jobs -> audit_executions
+    // in the same order as begin_execution, avoiding AB-BA deadlocks.
+    let job_id: Option<String> = sqlx::query_scalar(
+        "SELECT job_id FROM audit_executions
           WHERE id=$1 AND status='running'
-            AND COALESCE(heartbeat_at, started_at) < $2 FOR UPDATE",
+            AND COALESCE(heartbeat_at, started_at) < $2",
     )
     .bind(execution_id)
     .bind(stale_before)
     .fetch_optional(&mut *tx)
     .await
     .map_err(AppError::Database)?;
-    let Some((job_id, _)) = row else {
+    let Some(job_id) = job_id else {
+        return Ok(false);
+    };
+    let cancel_requested: Option<bool> =
+        sqlx::query_scalar("SELECT cancel_requested FROM audit_jobs WHERE id=$1 FOR UPDATE")
+            .bind(&job_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+    let Some(cancel_requested) = cancel_requested else {
+        return Ok(false);
+    };
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT attempt_number FROM audit_executions
+          WHERE id=$1 AND job_id=$2 AND status='running'
+            AND COALESCE(heartbeat_at, started_at) < $3 FOR UPDATE",
+    )
+    .bind(execution_id)
+    .bind(&job_id)
+    .bind(stale_before)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(AppError::Database)?;
+    let Some((attempt_number,)) = row else {
         return Ok(false);
     };
     sqlx::query(
@@ -245,17 +323,6 @@ pub async fn reap_abandoned_execution(
     )
     .bind(reason)
     .bind(execution_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(AppError::Database)?;
-    // The dead attempt also consumed any pending cancellation request: it was
-    // a request to *this* execution, and the next attempt must start clean.
-    // Without this a job reaped once could never retry into success (G3).
-    sqlx::query(
-        "UPDATE audit_jobs SET cancel_requested=false, cancel_requested_at=NULL
-          WHERE id=$1",
-    )
-    .bind(&job_id)
     .execute(&mut *tx)
     .await
     .map_err(AppError::Database)?;
@@ -282,14 +349,46 @@ pub async fn reap_abandoned_execution(
     .await
     .map_err(AppError::Database)?;
     if live.0 == 0 {
-        sqlx::query(
-            "UPDATE audit_jobs SET status='queued'
-              WHERE id=$1 AND status='running'",
-        )
-        .bind(&job_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::Database)?;
+        if cancel_requested {
+            sqlx::query(
+                "UPDATE audit_jobs
+                    SET status='cancelled', finished_at=NOW(), security_score=NULL,
+                        error_message='Job cancelled (abandoned execution reaped)',
+                        cancel_requested=false, cancel_requested_at=NULL
+                  WHERE id=$1 AND status='running'",
+            )
+            .bind(&job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        } else if attempt_number >= MAX_AUTO_RETRIES {
+            let max_retry_msg = format!(
+                "execution failed after reaching maximum automatic retries ({MAX_AUTO_RETRIES}): {reason}"
+            );
+            sqlx::query(
+                "UPDATE audit_jobs
+                    SET status='failed', finished_at=NOW(), security_score=NULL,
+                        error_message=$2,
+                        cancel_requested=false, cancel_requested_at=NULL
+                  WHERE id=$1 AND status='running'",
+            )
+            .bind(&job_id)
+            .bind(&max_retry_msg)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        } else {
+            sqlx::query(
+                "UPDATE audit_jobs
+                    SET status='queued',
+                        cancel_requested=false, cancel_requested_at=NULL
+                  WHERE id=$1 AND status='running'",
+            )
+            .bind(&job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        }
     }
     tx.commit().await.map_err(AppError::Database)?;
     Ok(true)
@@ -627,17 +726,64 @@ pub async fn finalize_execution(
     lease: &ExecutionLease,
     finalization: &Finalization,
 ) -> Result<()> {
+    let _ = finalize_execution_returning_status(pool, lease, finalization).await?;
+    Ok(())
+}
+
+/// Same atomic commit as [`finalize_execution`], returning the actually
+/// committed terminal status (which is `"cancelled"` if a cancellation request
+/// won inside the transaction).
+#[allow(clippy::too_many_arguments)]
+pub async fn finalize_execution_returning_status(
+    pool: &PgPool,
+    lease: &ExecutionLease,
+    finalization: &Finalization,
+) -> Result<String> {
     let mut tx = pool.begin().await.map_err(AppError::Database)?;
 
-    // Ownership + terminality, decided by the database under a row lock. Two
-    // workers cannot finalize the same execution: the second blocks on the lock
-    // and then finds the row already terminal.
-    let current: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, owner_token FROM audit_executions WHERE id=$1 FOR UPDATE")
+    // Read job_id unlocked first, then lock audit_jobs -> audit_executions in
+    // the same order as begin_execution and reap_abandoned_execution to prevent
+    // AB-BA deadlocks.
+    let exec_job_id: Option<String> =
+        sqlx::query_scalar("SELECT job_id FROM audit_executions WHERE id=$1")
             .bind(&lease.execution_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(AppError::Database)?;
+    let Some(exec_job_id) = exec_job_id else {
+        return Err(AppError::NotFound(format!(
+            "audit execution {}",
+            lease.execution_id
+        )));
+    };
+    if exec_job_id != lease.job_id {
+        return Err(AppError::Conflict(format!(
+            "execution {} belongs to job {}, not {}",
+            lease.execution_id, exec_job_id, lease.job_id
+        )));
+    }
+
+    // Cancellation is decided here, inside the transaction, not by whichever
+    // writer happened to run last. If a cancellation was requested, it wins:
+    // a cancelled execution never finalizes successfully.
+    let cancelled: bool =
+        sqlx::query_scalar("SELECT cancel_requested FROM audit_jobs WHERE id=$1 FOR UPDATE")
+            .bind(&exec_job_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+
+    // Ownership + terminality, decided by the database under a row lock. Two
+    // workers cannot finalize the same execution: the second blocks on the lock
+    // and then finds the row already terminal.
+    let current: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT status, owner_token FROM audit_executions WHERE id=$1 AND job_id=$2 FOR UPDATE",
+    )
+    .bind(&lease.execution_id)
+    .bind(&exec_job_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(AppError::Database)?;
     let Some((status, owner)) = current else {
         return Err(AppError::NotFound(format!(
             "audit execution {}",
@@ -657,33 +803,32 @@ pub async fn finalize_execution(
         )));
     }
 
-    // Cancellation is decided here, inside the transaction, not by whichever
-    // writer happened to run last. If a cancellation was requested, it wins:
-    // a cancelled execution never finalizes successfully.
-    let cancelled: bool =
-        sqlx::query_scalar("SELECT cancel_requested FROM audit_jobs WHERE id=$1 FOR UPDATE")
-            .bind(&lease.job_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(AppError::Database)?;
     // The request is a statement about *this* execution, so it is cleared in the
-    // same transaction that acts on it. Leaving it set would let one
-    // cancellation poison every later attempt: the job could never be retried
-    // into a successful audit.
+    // same transaction that acts on it (only after verifying ownership and
+    // running status so a stale worker can never clear a newer attempt's flag).
     if cancelled {
         sqlx::query(
             "UPDATE audit_jobs SET cancel_requested=false, cancel_requested_at=NULL WHERE id=$1",
         )
-        .bind(&lease.job_id)
+        .bind(&exec_job_id)
         .execute(&mut *tx)
         .await
         .map_err(AppError::Database)?;
     }
-    let (final_status, score) = if cancelled && finalization.job_status != "cancelled" {
-        ("cancelled".to_string(), None)
-    } else {
-        (finalization.job_status.clone(), finalization.security_score)
-    };
+    let (final_status, score, effective_failure_reason) =
+        if cancelled && finalization.job_status != "cancelled" {
+            (
+                "cancelled".to_string(),
+                None,
+                Some("Job cancelled by user".to_string()),
+            )
+        } else {
+            (
+                finalization.job_status.clone(),
+                finalization.security_score,
+                finalization.failure_reason.clone(),
+            )
+        };
     // A score may only be stored by an execution that actually completed with
     // complete coverage. Incomplete coverage keeps it null.
     let score = if finalization.coverage_complete && final_status == "completed" {
@@ -692,159 +837,183 @@ pub async fn finalize_execution(
         None
     };
 
-    // Findings: replace this execution's set, and only ever this execution's.
-    let ids: Vec<String> = finalization
-        .findings
-        .iter()
-        .map(|finding| finding.id.clone())
-        .collect();
-    for finding in &finalization.findings {
+    // Cancelled executions never persist findings, scanner runs, reports, or
+    // canonical documents (matching finalize_without_findings).
+    let persist_artifacts = final_status != "cancelled";
+    if persist_artifacts {
+        // Findings: replace this execution's set, and only ever this execution's.
+        let ids: Vec<String> = finalization
+            .findings
+            .iter()
+            .map(|finding| finding.id.clone())
+            .collect();
+        for finding in &finalization.findings {
+            let upserted = sqlx::query(
+                "INSERT INTO findings (id, job_id, execution_id, agent_source, title, description,
+                                       severity, evidence, remediation, cwe_id, owasp_category,
+                                       confidence, scanner_name, scanner_mode, file_path,
+                                       line_number, metadata_json, created_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,CAST($17 AS JSONB),NOW())
+                 ON CONFLICT (id) DO UPDATE SET
+                    execution_id=EXCLUDED.execution_id,
+                    title=EXCLUDED.title,
+                    description=EXCLUDED.description,
+                    severity=EXCLUDED.severity,
+                    evidence=EXCLUDED.evidence,
+                    metadata_json=EXCLUDED.metadata_json
+                 WHERE findings.job_id = EXCLUDED.job_id",
+            )
+            .bind(&finding.id)
+            .bind(&lease.job_id)
+            .bind(&lease.execution_id)
+            .bind(&finding.agent_source)
+            .bind(&finding.title)
+            .bind(&finding.description)
+            .bind(finding.severity.as_str())
+            .bind(finding.evidence.as_deref())
+            .bind(finding.remediation.as_deref())
+            .bind(finding.cwe_id.as_deref())
+            .bind(finding.owasp_category.as_deref())
+            .bind(finding.confidence.as_deref())
+            .bind(finding.scanner_name.as_deref())
+            .bind(finding.scanner_mode.as_deref())
+            .bind(finding.file_path.as_deref())
+            .bind(finding.line_number)
+            .bind(finding.metadata_json.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?
+            .rows_affected();
+            if upserted != 1 {
+                return Err(AppError::Conflict(format!(
+                    "finding {} conflicts with a row belonging to a different job",
+                    finding.id
+                )));
+            }
+        }
+        // Drop findings this execution produced earlier but no longer reports.
+        // Scoped to this execution: another attempt's findings are never touched.
         sqlx::query(
-            "INSERT INTO findings (id, job_id, execution_id, agent_source, title, description,
-                                   severity, evidence, remediation, cwe_id, owasp_category,
-                                   confidence, scanner_name, scanner_mode, file_path,
-                                   line_number, metadata_json, created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,CAST($17 AS JSONB),NOW())
-             ON CONFLICT (id) DO UPDATE SET
-                execution_id=EXCLUDED.execution_id,
-                title=EXCLUDED.title,
-                description=EXCLUDED.description,
-                severity=EXCLUDED.severity,
-                evidence=EXCLUDED.evidence,
-                metadata_json=EXCLUDED.metadata_json",
+            "DELETE FROM findings WHERE execution_id=$1 AND NOT (id = ANY(CAST($2 AS TEXT[])))",
         )
-        .bind(&finding.id)
-        .bind(&lease.job_id)
         .bind(&lease.execution_id)
-        .bind(&finding.agent_source)
-        .bind(&finding.title)
-        .bind(&finding.description)
-        .bind(finding.severity.as_str())
-        .bind(finding.evidence.as_deref())
-        .bind(finding.remediation.as_deref())
-        .bind(finding.cwe_id.as_deref())
-        .bind(finding.owasp_category.as_deref())
-        .bind(finding.confidence.as_deref())
-        .bind(finding.scanner_name.as_deref())
-        .bind(finding.scanner_mode.as_deref())
-        .bind(finding.file_path.as_deref())
-        .bind(finding.line_number)
-        .bind(finding.metadata_json.as_deref())
+        .bind(&ids)
         .execute(&mut *tx)
         .await
         .map_err(AppError::Database)?;
-    }
-    // Drop findings this execution produced earlier but no longer reports.
-    // Scoped to this execution: another attempt's findings are never touched.
-    sqlx::query(
-        "DELETE FROM findings WHERE execution_id=$1 AND NOT (id = ANY(CAST($2 AS TEXT[])))",
-    )
-    .bind(&lease.execution_id)
-    .bind(&ids)
-    .execute(&mut *tx)
-    .await
-    .map_err(AppError::Database)?;
 
-    for run in &finalization.scanner_runs {
-        sqlx::query(
-            "INSERT INTO audit_scanner_runs (id, execution_id, scanner, version, parser, mode,
-                                            image, status, finding_count, coverage_known,
-                                            detail, limitations)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,CAST($12 AS JSONB))
-             ON CONFLICT (execution_id, scanner) DO UPDATE SET
-                status=EXCLUDED.status,
-                finding_count=EXCLUDED.finding_count,
-                coverage_known=EXCLUDED.coverage_known,
-                detail=EXCLUDED.detail,
-                limitations=EXCLUDED.limitations",
-        )
-        .bind(crate::utils::generate_uuid())
-        .bind(&lease.execution_id)
-        .bind(&run.scanner)
-        .bind(&run.version)
-        .bind(&run.parser)
-        .bind(&run.mode)
-        .bind(&run.image)
-        .bind(&run.status)
-        .bind(run.finding_count)
-        .bind(run.coverage_known)
-        .bind(run.detail.as_deref())
-        .bind(serde_json::to_string(&run.limitations).unwrap_or_else(|_| "[]".into()))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::Database)?;
-    }
+        for run in &finalization.scanner_runs {
+            sqlx::query(
+                "INSERT INTO audit_scanner_runs (id, execution_id, scanner, version, parser, mode,
+                                                image, status, finding_count, coverage_known,
+                                                detail, limitations)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,CAST($12 AS JSONB))
+                 ON CONFLICT (execution_id, scanner) DO UPDATE SET
+                    status=EXCLUDED.status,
+                    finding_count=EXCLUDED.finding_count,
+                    coverage_known=EXCLUDED.coverage_known,
+                    detail=EXCLUDED.detail,
+                    limitations=EXCLUDED.limitations",
+            )
+            .bind(crate::utils::generate_uuid())
+            .bind(&lease.execution_id)
+            .bind(&run.scanner)
+            .bind(&run.version)
+            .bind(&run.parser)
+            .bind(&run.mode)
+            .bind(&run.image)
+            .bind(&run.status)
+            .bind(run.finding_count)
+            .bind(run.coverage_known)
+            .bind(run.detail.as_deref())
+            .bind(serde_json::to_string(&run.limitations).unwrap_or_else(|_| "[]".into()))
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        }
 
-    // The report row is keyed by the *execution*, not the job. A retry opens a
-    // new execution and writes its own report; it can never overwrite the report
-    // of an earlier attempt. The versions are extracted from the stored model so
-    // a reader can refuse a document it does not understand.
-    if let Some(markdown) = &finalization.report_markdown {
-        let report_schema_version = finalization
-            .report_json
-            .as_ref()
-            .and_then(|value| value.get("report_schema_version"))
-            .and_then(|value| value.as_i64())
-            .unwrap_or(1) as i32;
-        let canonical_schema_version = finalization
-            .report_json
-            .as_ref()
-            .and_then(|value| value.get("identity"))
-            .and_then(|value| value.get("canonical_schema_version"))
-            .and_then(|value| value.as_i64())
-            .map(|value| value as i32);
-        sqlx::query(
-            "INSERT INTO audit_reports
-                (id, job_id, execution_id, markdown_content, html_content, report_json,
-                 report_schema_version, canonical_schema_version, created_at)
-             VALUES ($1,$2,$3,$4,$5,CAST($6 AS JSONB),$7,$8,NOW())
-             ON CONFLICT (execution_id) WHERE execution_id IS NOT NULL DO UPDATE SET
-                markdown_content=EXCLUDED.markdown_content,
-                html_content=EXCLUDED.html_content,
-                report_json=EXCLUDED.report_json,
-                report_schema_version=EXCLUDED.report_schema_version,
-                canonical_schema_version=EXCLUDED.canonical_schema_version",
-        )
-        .bind(crate::utils::generate_uuid())
-        .bind(&lease.job_id)
-        .bind(&lease.execution_id)
-        .bind(markdown)
-        .bind(finalization.report_html.as_deref())
-        .bind(
-            finalization
+        // The report row is keyed by the *execution*, not the job. A retry opens a
+        // new execution and writes its own report; it can never overwrite the report
+        // of an earlier attempt. The versions are extracted from the stored model so
+        // a reader can refuse a document it does not understand.
+        if let Some(markdown) = &finalization.report_markdown {
+            let report_schema_version = finalization
                 .report_json
                 .as_ref()
-                .map(|value| value.to_string()),
-        )
-        .bind(report_schema_version)
-        .bind(canonical_schema_version)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::Database)?;
+                .and_then(|value| value.get("report_schema_version"))
+                .and_then(|value| value.as_i64())
+                .unwrap_or(1) as i32;
+            let canonical_schema_version = finalization
+                .report_json
+                .as_ref()
+                .and_then(|value| value.get("identity"))
+                .and_then(|value| value.get("canonical_schema_version"))
+                .and_then(|value| value.as_i64())
+                .map(|value| value as i32);
+            sqlx::query(
+                "INSERT INTO audit_reports
+                    (id, job_id, execution_id, markdown_content, html_content, report_json,
+                     report_schema_version, canonical_schema_version, created_at)
+                 VALUES ($1,$2,$3,$4,$5,CAST($6 AS JSONB),$7,$8,NOW())
+                 ON CONFLICT (execution_id) WHERE execution_id IS NOT NULL DO UPDATE SET
+                    markdown_content=EXCLUDED.markdown_content,
+                    html_content=EXCLUDED.html_content,
+                    report_json=EXCLUDED.report_json,
+                    report_schema_version=EXCLUDED.report_schema_version,
+                    canonical_schema_version=EXCLUDED.canonical_schema_version",
+            )
+            .bind(crate::utils::generate_uuid())
+            .bind(&lease.job_id)
+            .bind(&lease.execution_id)
+            .bind(markdown)
+            .bind(finalization.report_html.as_deref())
+            .bind(
+                finalization
+                    .report_json
+                    .as_ref()
+                    .map(|value| value.to_string()),
+            )
+            .bind(report_schema_version)
+            .bind(canonical_schema_version)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+        }
     }
+
+    let persisted_canonical_json = if persist_artifacts {
+        finalization
+            .canonical_json
+            .as_ref()
+            .map(|value| value.to_string())
+    } else {
+        None
+    };
 
     // The execution's own terminal row. This is the last write before commit,
     // so the trigger that freezes terminal executions cannot block it: the
     // `running` -> terminal transition is exactly what is permitted.
-    sqlx::query(
+    let exec_updated = sqlx::query(
         "UPDATE audit_executions
             SET status=$1, finished_at=NOW(), failure_reason=$2, canonical_json=CAST($3 AS JSONB),
                 heartbeat_at=NOW()
           WHERE id=$4 AND owner_token=$5 AND status='running'",
     )
     .bind(&final_status)
-    .bind(finalization.failure_reason.as_deref())
-    .bind(
-        finalization
-            .canonical_json
-            .as_ref()
-            .map(|value| value.to_string()),
-    )
+    .bind(effective_failure_reason.as_deref())
+    .bind(persisted_canonical_json)
     .bind(&lease.execution_id)
     .bind(&lease.owner_token)
     .execute(&mut *tx)
     .await
-    .map_err(AppError::Database)?;
+    .map_err(AppError::Database)?
+    .rows_affected();
+    if exec_updated != 1 {
+        return Err(AppError::Conflict(format!(
+            "execution {} could not be finalized (affected {exec_updated} rows)",
+            lease.execution_id
+        )));
+    }
 
     // The job's status moves with it, in the same commit, so an audit is never
     // terminal in one table and unfinished in another.
@@ -854,21 +1023,61 @@ pub async fn finalize_execution(
     // cancelled attempt left behind. What it still refuses is clobbering a job
     // some *other* execution already finalized — the stale-worker case, which is
     // decided by the ownership check above instead.
-    sqlx::query(
+    let job_updated = sqlx::query(
         "UPDATE audit_jobs
             SET status=$1, finished_at=NOW(), security_score=$2, error_message=$3
           WHERE id=$4 AND status IN ('queued','running','failed','cancelled','partial','engine_unavailable')",
     )
     .bind(&final_status)
     .bind(score)
-    .bind(finalization.failure_reason.as_deref())
+    .bind(effective_failure_reason.as_deref())
     .bind(&lease.job_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::Database)?
+    .rows_affected();
+    if job_updated != 1 {
+        return Err(AppError::Conflict(format!(
+            "job {} could not be finalized (affected {job_updated} rows)",
+            lease.job_id
+        )));
+    }
+
+    // Close any open scanner_executions rows atomically inside the finalization
+    // transaction so a crash cannot leave scanner rows stuck in non-terminal state.
+    let closed_scanner_status = if final_status == "cancelled" {
+        "cancelled"
+    } else {
+        "failed"
+    };
+    let closed_error_code = if closed_scanner_status == "cancelled" {
+        "audit_cancelled"
+    } else {
+        "audit_ended_before_scanner_completed"
+    };
+    let closed_reason = effective_failure_reason.as_deref().unwrap_or("audit ended");
+    sqlx::query(
+        "UPDATE scanner_executions
+            SET status = $2,
+                completed_at = COALESCE(completed_at, NOW()),
+                duration_ms = COALESCE(duration_ms, GREATEST(0, (EXTRACT(EPOCH FROM (NOW() - COALESCE(started_at, created_at))) * 1000)::bigint)),
+                error_code = COALESCE(error_code, $3),
+                sanitized_error_message = COALESCE(sanitized_error_message, $4),
+                coverage_status = CASE WHEN coverage_status = 'known' THEN coverage_status ELSE 'unknown' END,
+                updated_at = NOW()
+          WHERE audit_execution_id = $1
+            AND status IN ('pending','queued','running')",
+    )
+    .bind(&lease.execution_id)
+    .bind(closed_scanner_status)
+    .bind(closed_error_code)
+    .bind(closed_reason)
     .execute(&mut *tx)
     .await
     .map_err(AppError::Database)?;
 
     tx.commit().await.map_err(AppError::Database)?;
-    Ok(())
+    Ok(final_status)
 }
 
 /// Finalize an execution that ended without a result (failure, cancellation,
@@ -885,12 +1094,41 @@ pub async fn finalize_without_findings(
     reason: &str,
 ) -> Result<()> {
     let mut tx = pool.begin().await.map_err(AppError::Database)?;
-    let current: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT status, owner_token FROM audit_executions WHERE id=$1 FOR UPDATE")
+    // Read job_id unlocked first, then lock audit_jobs -> audit_executions in
+    // the same order as begin_execution and reap_abandoned_execution to prevent
+    // AB-BA deadlocks.
+    let exec_job_id: Option<String> =
+        sqlx::query_scalar("SELECT job_id FROM audit_executions WHERE id=$1")
             .bind(&lease.execution_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(AppError::Database)?;
+    let Some(exec_job_id) = exec_job_id else {
+        return Err(AppError::NotFound(format!(
+            "audit execution {}",
+            lease.execution_id
+        )));
+    };
+    if exec_job_id != lease.job_id {
+        return Err(AppError::Conflict(format!(
+            "execution {} belongs to job {}, not {}",
+            lease.execution_id, exec_job_id, lease.job_id
+        )));
+    }
+    let cancel_requested: bool =
+        sqlx::query_scalar("SELECT cancel_requested FROM audit_jobs WHERE id=$1 FOR UPDATE")
+            .bind(&exec_job_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
+    let current: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT status, owner_token FROM audit_executions WHERE id=$1 AND job_id=$2 FOR UPDATE",
+    )
+    .bind(&lease.execution_id)
+    .bind(&exec_job_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(AppError::Database)?;
     let Some((current_status, owner)) = current else {
         return Err(AppError::NotFound(format!(
             "audit execution {}",
@@ -909,28 +1147,49 @@ pub async fn finalize_without_findings(
             lease.execution_id
         )));
     }
-    sqlx::query(
+    // If cancellation was requested on the job, honor it instead of recording
+    // 'failed' (or another non-cancelled terminal status).
+    let final_status = if cancel_requested {
+        "cancelled"
+    } else {
+        status
+    };
+    let exec_updated = sqlx::query(
         "UPDATE audit_executions
             SET status=$1, finished_at=NOW(), failure_reason=$2, heartbeat_at=NOW()
           WHERE id=$3 AND owner_token=$4 AND status='running'",
     )
-    .bind(status)
+    .bind(final_status)
     .bind(reason)
     .bind(&lease.execution_id)
     .bind(&lease.owner_token)
     .execute(&mut *tx)
     .await
-    .map_err(AppError::Database)?;
-    sqlx::query(
+    .map_err(AppError::Database)?
+    .rows_affected();
+    if exec_updated != 1 {
+        return Err(AppError::Conflict(format!(
+            "execution {} could not be finalized (affected {exec_updated} rows)",
+            lease.execution_id
+        )));
+    }
+    let job_updated = sqlx::query(
         "UPDATE audit_jobs SET status=$1, finished_at=NOW(), security_score=NULL, error_message=$2
           WHERE id=$3 AND status IN ('queued','running','failed','cancelled','partial','engine_unavailable')",
     )
-    .bind(status)
+    .bind(final_status)
     .bind(reason)
     .bind(&lease.job_id)
     .execute(&mut *tx)
     .await
-    .map_err(AppError::Database)?;
+    .map_err(AppError::Database)?
+    .rows_affected();
+    if job_updated != 1 {
+        return Err(AppError::Conflict(format!(
+            "job {} could not be finalized (affected {job_updated} rows)",
+            lease.job_id
+        )));
+    }
     // The request describes *this* execution and is consumed by whichever
     // finalization observes it. Also cleared here (not only in
     // `finalize_execution`) so a cancelled-then-retried job starts its next
@@ -946,7 +1205,7 @@ pub async fn finalize_without_findings(
     // Close any scanner rows still open on this attempt, in the same
     // transaction as the audit terminal state, so an early failure or
     // cancellation never leaves a scanner shown as running forever.
-    let closed_scanner_status = if status == "cancelled" {
+    let closed_scanner_status = if final_status == "cancelled" {
         "cancelled"
     } else {
         "failed"

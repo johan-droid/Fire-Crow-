@@ -165,9 +165,9 @@ pub fn build_app(state: Arc<AppState>, serve_frontend: bool) -> Router {
     //   2. security_headers_middleware (injects CSP, HSTS, frame options)
     //   3. cors_layer (outermost to ensure preflights and rejections 429/403/500 carry CORS headers)
     //   4. cloudflare_middleware (extracts verified CF-Connecting-IP)
-    //   5. http_audit_logger (logs request/response metadata using verified IP)
-    //   6. error_sanitizer (intercepts internal errors before logger writes)
-    //   7. CatchPanicLayer (recovers from unwinds and maps cleanly to 500)
+    //   5. CatchPanicLayer (sits OUTSIDE http_audit_logger so logger panics are caught)
+    //   6. http_audit_logger (logs request/response metadata using verified IP)
+    //   7. error_sanitizer (intercepts internal errors before logger writes)
     //   8. body_size_limit_middleware (rejects oversized payloads early)
     //   9. rate_limiter & csrf_middleware (enforces rate limits and Double-Submit Cookie CSRF)
 
@@ -194,17 +194,19 @@ pub fn build_app(state: Arc<AppState>, serve_frontend: bool) -> Router {
             std::time::Duration::from_secs(30),
         ));
 
-    // 7. CatchPanicLayer: Recover from internal thread unwinds and map to 500
-    let app = app.layer(tower_http::catch_panic::CatchPanicLayer::new());
-
-    // 6. error_sanitizer: Map database and internal unwinds to opaque HTTP 500
+    // 7. error_sanitizer: Map database and internal unwinds to opaque HTTP 500
     let app = app.layer(from_fn_with_state(
         state.clone(),
         crate::middleware::error_sanitizer::error_sanitizer,
     ));
 
-    // 5. http_audit_logger: Log request/response metadata using the verified IP
+    // 6. http_audit_logger: Log request/response metadata using the verified IP
     let app = app.layer(from_fn(crate::middleware::http_logger::http_audit_logger));
+
+    // 5. CatchPanicLayer: Recover from internal unwinds (including inside
+    // http_audit_logger) and map cleanly to 500. Must sit OUTSIDE
+    // http_audit_logger (in Axum, the last `.layer()` is outermost).
+    let app = app.layer(tower_http::catch_panic::CatchPanicLayer::new());
 
     // 4. cloudflare_middleware: Extract CF-Connecting-IP only if peer matches verified Cloudflare CIDRs
     let app = app.layer(from_fn(

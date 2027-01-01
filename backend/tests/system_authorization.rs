@@ -414,10 +414,8 @@ async fn system_status_and_metrics_keep_their_existing_access(pool: PgPool) {
     let app = support::test_app(pool.clone()).await;
     let user = support::seed_user(&pool, "scope").await;
 
-    // Deliberately unchanged in Phase 8: /system/status reports only database
-    // connectivity (the same fact the public /health endpoint reports), and
-    // /system/metrics is a scrape endpoint that an external Prometheus cannot
-    // authenticate as an administrator.
+    // /system/status stays readable by any authenticated user; /system/metrics
+    // is now gated behind AdminUser (MED-08).
     for path in ["/api/v1/system/status", "/api/v1/system/metrics"] {
         let anon = app.get(path).await;
         assert_eq!(
@@ -425,17 +423,23 @@ async fn system_status_and_metrics_keep_their_existing_access(pool: PgPool) {
             401,
             "{path} must still require authentication"
         );
-
-        let authed = app
-            .get(path)
-            .add_header("authorization", user.auth_header())
-            .await;
-        assert_eq!(
-            authed.status_code(),
-            200,
-            "{path} access for an ordinary authenticated user is unchanged by Phase 8"
-        );
     }
+
+    let status_authed = app
+        .get("/api/v1/system/status")
+        .add_header("authorization", user.auth_header())
+        .await;
+    assert_eq!(status_authed.status_code(), 200);
+
+    let metrics_authed = app
+        .get("/api/v1/system/metrics")
+        .add_header("authorization", user.auth_header())
+        .await;
+    assert_eq!(
+        metrics_authed.status_code(),
+        403,
+        "/api/v1/system/metrics must require AdminUser (MED-08)"
+    );
 }
 
 /// Guards the fix at the source level: a future edit must not silently revert the

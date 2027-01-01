@@ -9,7 +9,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
+
+const MAX_SBOM_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_manifest_bounded(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_SBOM_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_SBOM_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > MAX_SBOM_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SbomComponent {
@@ -86,7 +106,7 @@ pub fn extract_components_from_repo(root: &Path) -> Vec<SbomComponent> {
     let mut map: BTreeMap<String, SbomComponent> = BTreeMap::new();
 
     // 1. package-lock.json (v2/v3 `packages` or v1 `dependencies`)
-    if let Ok(raw) = std::fs::read_to_string(root.join("package-lock.json")) {
+    if let Some(raw) = read_manifest_bounded(&root.join("package-lock.json")) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(pkgs) = val.get("packages").and_then(|v| v.as_object()) {
                 for (path, entry) in pkgs {
@@ -158,7 +178,7 @@ pub fn extract_components_from_repo(root: &Path) -> Vec<SbomComponent> {
     }
 
     // 1b. package.json direct dependencies (fills gaps when no lockfile exists).
-    if let Ok(raw) = std::fs::read_to_string(root.join("package.json")) {
+    if let Some(raw) = read_manifest_bounded(&root.join("package.json")) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             for (section, is_dev_section) in [
                 ("dependencies", false),
@@ -192,7 +212,7 @@ pub fn extract_components_from_repo(root: &Path) -> Vec<SbomComponent> {
     }
 
     // 1c. Cargo.toml direct dependencies fallback when Cargo.lock is absent.
-    if let Ok(raw) = std::fs::read_to_string(root.join("Cargo.toml")) {
+    if let Some(raw) = read_manifest_bounded(&root.join("Cargo.toml")) {
         if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
             for (section, is_dev_section) in [
                 ("dependencies", false),
@@ -232,7 +252,7 @@ pub fn extract_components_from_repo(root: &Path) -> Vec<SbomComponent> {
     }
 
     // 2. Cargo.lock
-    if let Ok(raw) = std::fs::read_to_string(root.join("Cargo.lock")) {
+    if let Some(raw) = read_manifest_bounded(&root.join("Cargo.lock")) {
         if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
             if let Some(pkgs) = val.get("package").and_then(|v| v.as_array()) {
                 for pkg in pkgs {
@@ -263,7 +283,7 @@ pub fn extract_components_from_repo(root: &Path) -> Vec<SbomComponent> {
     }
 
     // 3. requirements.txt
-    if let Ok(raw) = std::fs::read_to_string(root.join("requirements.txt")) {
+    if let Some(raw) = read_manifest_bounded(&root.join("requirements.txt")) {
         for line in raw.lines() {
             let trimmed = line.split('#').next().unwrap_or("").trim();
             if trimmed.is_empty() || trimmed.starts_with('-') {
@@ -290,7 +310,7 @@ pub fn extract_components_from_repo(root: &Path) -> Vec<SbomComponent> {
     }
 
     // 4. go.mod
-    if let Ok(raw) = std::fs::read_to_string(root.join("go.mod")) {
+    if let Some(raw) = read_manifest_bounded(&root.join("go.mod")) {
         let mut in_require = false;
         for line in raw.lines() {
             let trimmed = line.split("//").next().unwrap_or("").trim();

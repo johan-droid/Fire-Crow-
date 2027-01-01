@@ -182,22 +182,8 @@ pub async fn app_install_callback(
         .to_string();
     let mut return_path = "/console/repositories".to_string();
 
-    if let Some(error) = query.error.as_deref().filter(|e| !e.trim().is_empty()) {
-        let message = query
-            .error_description
-            .as_deref()
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or(error);
-        return frontend_redirect(
-            &frontend,
-            &return_path,
-            &[(
-                "github_error",
-                format!("GitHub authorization was not completed: {message}"),
-            )],
-        );
-    }
-
+    // Validate and consume state BEFORE acting on any callback query parameters,
+    // and never reflect attacker-supplied `error_description` into the redirect URL.
     let state_token = query
         .state
         .as_deref()
@@ -235,6 +221,18 @@ pub async fn app_install_callback(
     };
     return_path = sanitize_return_path(stored_return_path.as_deref());
 
+    if let Some(error) = query.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        let message = match error.trim() {
+            "access_denied" => "GitHub authorization was cancelled.",
+            _ => "GitHub authorization was not completed. Please try again.",
+        };
+        return frontend_redirect(
+            &frontend,
+            &return_path,
+            &[("github_error", message.to_string())],
+        );
+    }
+
     if query.setup_action.as_deref() == Some("request") {
         return frontend_redirect(
             &frontend,
@@ -258,13 +256,26 @@ pub async fn app_install_callback(
             .map_err(|_| "GitHub App is not configured correctly on this server.".to_string())?
             .ok_or_else(|| "GitHub App is not configured on this server.".to_string())?;
 
-        let user_token_row: Option<(Option<String>, Option<String>)> =
-            sqlx::query_as("SELECT github_access_token, github_id FROM users WHERE id = $1")
-                .bind(&user_id)
-                .fetch_optional(state.pool())
-                .await
-                .map_err(|_| "Could not load your GitHub connection status.".to_string())?;
-        let (encrypted_token, github_id_raw) = user_token_row.unwrap_or((None, None));
+        type InstallUserTokenRow = (
+            Option<String>,
+            Option<String>,
+            bool,
+            Option<chrono::NaiveDateTime>,
+        );
+        let user_token_row: Option<InstallUserTokenRow> =
+            sqlx::query_as(
+                "SELECT github_access_token, github_id, is_active, deleted_at FROM users WHERE id = $1",
+            )
+            .bind(&user_id)
+            .fetch_optional(state.pool())
+            .await
+            .map_err(|_| "Could not load your GitHub connection status.".to_string())?;
+        let Some((encrypted_token, github_id_raw, is_active, deleted_at)) = user_token_row else {
+            return Err("Your account is no longer active.".to_string());
+        };
+        if !is_active || deleted_at.is_some() {
+            return Err("Your account is deactivated or has been deleted.".to_string());
+        }
         let user_token = encrypted_token
             .and_then(|encrypted| state.crypto().decrypt_secret(&encrypted).ok())
             .filter(|token| !token.trim().is_empty())
@@ -295,7 +306,7 @@ pub async fn app_install_callback(
             _ => "Could not verify your access to this GitHub installation. Please try again."
                 .to_string(),
         })?;
-        crate::services::github_app::register_installation(
+        crate::services::github_app::register_installation_preserving_active_owner(
             state.pool(),
             installation_id,
             info.account_id,
@@ -304,7 +315,10 @@ pub async fn app_install_callback(
             &user_id,
         )
         .await
-        .map_err(|_| "Could not save the GitHub installation.".to_string())?;
+        .map_err(|error| match error {
+            AppError::Conflict(_) => error.to_string(),
+            _ => "Could not save the GitHub installation.".to_string(),
+        })?;
         set_installation_suspended(state.pool(), installation_id, info.suspended)
             .await
             .map_err(|_| "Could not save the GitHub installation status.".to_string())?;
@@ -400,6 +414,32 @@ pub async fn verify_installation(
     })?;
     let api_base = crate::agents::fetch::github_api_base();
     let info = fetch_installation_info(&api_base, &identity, installation_id).await?;
+    let user_token_row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT github_access_token, github_id FROM users WHERE id = $1")
+            .bind(&user.user_id)
+            .fetch_optional(state.pool())
+            .await
+            .map_err(AppError::Database)?;
+    if let Some((encrypted_opt, github_id_raw)) = user_token_row {
+        if let Some(user_token) = encrypted_opt
+            .and_then(|enc| state.crypto().decrypt_secret(&enc).ok())
+            .filter(|t| !t.trim().is_empty())
+        {
+            let user_github_id = github_id_raw
+                .as_deref()
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                .filter(|id| *id > 0);
+            verify_installation_access_for_user(
+                state.pool(),
+                &api_base,
+                &user.user_id,
+                user_github_id,
+                &user_token,
+                &info,
+            )
+            .await?;
+        }
+    }
     set_installation_suspended(state.pool(), installation_id, info.suspended).await?;
     if info.suspended {
         return Err(AppError::Forbidden(

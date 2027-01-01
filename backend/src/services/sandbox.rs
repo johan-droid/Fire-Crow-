@@ -728,6 +728,7 @@ fn assert_hardened_argv(argv: &[String], network: NetworkMode) -> Result<()> {
             || a == "--device"
             || a.starts_with("--device=")
             || a == "--volumes-from"
+            || a.starts_with("--volumes-from=")
             || a == "exec"
             || a.contains("docker.sock");
         if forbidden {
@@ -899,6 +900,10 @@ pub fn docker_argv(spec: &SandboxSpec, name: &str) -> Vec<String> {
     argv.extend([
         // Root filesystem immutable; only the tmpfs below is writable.
         "--read-only".into(),
+        // Isolate cgroup namespace from host hierarchy.
+        "--cgroupns=private".into(),
+        // Bound open file descriptors per container.
+        "--ulimit=nofile=1024:1024".into(),
         // No capabilities, and no way to acquire any.
         "--cap-drop=ALL".into(),
         "--security-opt=no-new-privileges".into(),
@@ -1098,18 +1103,23 @@ impl SandboxManager {
         // certificate path and TLS verification flag are fixed constants —
         // not env passthrough — preserving the anti-tamper intent (FC-SAND-03).
         cmd.env_clear();
-        if let Some(raw) = std::env::var_os("DOCKER_HOST") {
-            let Some(host) = validated_docker_host(&raw) else {
-                // Phase 2: fail closed immediately — never spawn `docker` with
-                // DOCKER_HOST unset, which could fall back to a local socket.
-                return Err(AppError::Internal(
-                    "malformed DOCKER_HOST; refusing to invoke docker".into(),
-                ));
-            };
-            cmd.env("DOCKER_HOST", host);
-            cmd.env("DOCKER_TLS_VERIFY", "1");
-            cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
-        }
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        let raw_docker_host = std::env::var_os("DOCKER_HOST").ok_or_else(|| {
+            AppError::Internal(
+                "DOCKER_HOST is not set; refusing to fall back to the default local Docker socket"
+                    .into(),
+            )
+        })?;
+        let Some(host) = validated_docker_host(&raw_docker_host) else {
+            // Phase 2: fail closed immediately — never spawn `docker` with
+            // DOCKER_HOST unset, which could fall back to a local socket.
+            return Err(AppError::Internal(
+                "malformed DOCKER_HOST; refusing to invoke docker".into(),
+            ));
+        };
+        cmd.env("DOCKER_HOST", host);
+        cmd.env("DOCKER_TLS_VERIFY", "1");
+        cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
 
         // F-G2-05 compatibility preflight: the docker CLI must speak a daemon
         // API version >= the daemon's MinAPIVersion (1.44 on this host). A
@@ -1123,11 +1133,13 @@ impl SandboxManager {
         let mut child = cmd
             .spawn()
             .map_err(|e| AppError::Internal(format!("Failed to execute sandbox: {e}")))?;
+        let mut container_guard = ContainerGuard::new(name.clone());
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let (Some(stdout_pipe), Some(stderr_pipe)) = (stdout_pipe, stderr_pipe) else {
             terminate(&mut child, &name).await;
+            container_guard.disarm();
             return Err(AppError::Internal(
                 "Failed to capture sandbox output pipes".into(),
             ));
@@ -1181,6 +1193,7 @@ impl SandboxManager {
 
         let (status, stdout, stderr) = match stop {
             Stop::Finished(status) => {
+                container_guard.disarm();
                 let stdout = out_val.unwrap_or_default();
                 let stderr = err_val.unwrap_or_default();
                 (status, stdout, stderr)
@@ -1189,6 +1202,7 @@ impl SandboxManager {
                 // Terminate before returning: kill the client, reap it, and
                 // force-remove the container so nothing survives this call.
                 terminate(&mut child, &name).await;
+                container_guard.disarm();
                 return Err(match other {
                     Stop::OutputExceeded(e) => e,
                     Stop::Timeout => AppError::Timeout(format!(
@@ -1261,21 +1275,104 @@ async fn terminate(child: &mut tokio::process::Child, name: &str) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_clear();
-    if let Some(raw) = std::env::var_os("DOCKER_HOST") {
-        let Some(host) = validated_docker_host(&raw) else {
-            tracing::error!(
-                %name,
-                "malformed DOCKER_HOST during sandbox termination; refusing to invoke docker rm"
-            );
-            return;
-        };
-        cmd.env("DOCKER_HOST", host);
-        cmd.env("DOCKER_TLS_VERIFY", "1");
-        cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
-    }
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    let Some(raw) = std::env::var_os("DOCKER_HOST") else {
+        tracing::error!(
+            %name,
+            "DOCKER_HOST is unset during sandbox termination; refusing to invoke docker rm"
+        );
+        return;
+    };
+    let Some(host) = validated_docker_host(&raw) else {
+        tracing::error!(
+            %name,
+            "malformed DOCKER_HOST during sandbox termination; refusing to invoke docker rm"
+        );
+        return;
+    };
+    cmd.env("DOCKER_HOST", host);
+    cmd.env("DOCKER_TLS_VERIFY", "1");
+    cmd.env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
     let _ = tokio::time::timeout(KILL_GRACE, cmd.status()).await;
     tracing::debug!(%name, "Sandbox terminated and container removed");
+}
+
+/// Drop guard that triggers a detached `docker rm -f <name>` if
+/// `SandboxManager::run` is dropped/aborted before normal completion or
+/// explicit termination.
+struct ContainerGuard {
+    name: String,
+    armed: bool,
+}
+
+impl ContainerGuard {
+    fn new(name: String) -> Self {
+        Self { name, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let name = std::mem::take(&mut self.name);
+        let docker_host = match std::env::var_os("DOCKER_HOST") {
+            Some(raw) => match validated_docker_host(&raw) {
+                Some(host) => host,
+                None => {
+                    tracing::error!(
+                        %name,
+                        "malformed DOCKER_HOST during container drop cleanup; refusing to invoke docker rm"
+                    );
+                    return;
+                }
+            },
+            None => {
+                tracing::error!(
+                    %name,
+                    "DOCKER_HOST is unset during container drop cleanup; refusing to invoke docker rm"
+                );
+                return;
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut cmd = tokio::process::Command::new("docker");
+                cmd.args(["rm", "-f", &name])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .env_clear()
+                    .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                    .env("DOCKER_HOST", docker_host)
+                    .env("DOCKER_TLS_VERIFY", "1")
+                    .env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
+                let _ = tokio::time::timeout(KILL_GRACE, cmd.status()).await;
+            });
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("firecrow-container-reap".into())
+                .spawn(move || {
+                    let mut cmd = std::process::Command::new("docker");
+                    cmd.args(["rm", "-f", &name])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .env_clear()
+                        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                        .env("DOCKER_HOST", docker_host)
+                        .env("DOCKER_TLS_VERIFY", "1")
+                        .env("DOCKER_CERT_PATH", "/etc/firecrow/docker-tls");
+                    let _ = cmd.status();
+                });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1350,6 +1447,30 @@ mod cli_version_tests {
                 parse_docker_cli_version(bad),
                 None,
                 "{bad:?} must fail closed, never default to a version"
+            );
+        }
+    }
+
+    #[test]
+    fn assert_hardened_argv_rejects_volumes_from_forms() {
+        let spec = super::SandboxSpec::new(
+            "ghcr.io/gitleaks/gitleaks:v8.18.4",
+            vec!["detect".into()],
+            vec![],
+            30,
+            super::ResourceLimits::default(),
+        );
+        let base = super::docker_argv(&spec, "firecrow-scan-test");
+        assert!(base.iter().any(|a| a == "--cgroupns=private"));
+        assert!(base.iter().any(|a| a == "--ulimit=nofile=1024:1024"));
+        super::assert_hardened_argv(&base, super::NetworkMode::None).unwrap();
+
+        for bad_flag in ["--volumes-from", "--volumes-from=other"] {
+            let mut argv = base.clone();
+            argv.push(bad_flag.into());
+            assert!(
+                super::assert_hardened_argv(&argv, super::NetworkMode::None).is_err(),
+                "must reject {bad_flag}"
             );
         }
     }

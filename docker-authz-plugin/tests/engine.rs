@@ -742,14 +742,18 @@ fn lifecycle_ops_require_registered_or_scanner_name() {
         "target-name"
     );
     // Register an id via a base64 allowed create response, then allowed.
-    assert!(p.observe(&json!({"ResponseBody": b64(r#"{"Id":"cid-0001","Warnings":[]}"#)})));
+    let cid1 = "000000000001000000000001";
+    assert!(p.observe(&json!({"ResponseBody": b64(&format!(r#"{{"Id":"{cid1}","Warnings":[]}}"#))})));
     assert_eq!(
-        start("/v1.52/containers/cid-0001/start").rule,
+        start(&format!("/v1.52/containers/{cid1}/start")).rule,
         "target-registered"
     );
-    assert_eq!(start("/v1.52/containers/cid-0001").rule, "endpoint-denied"); // GET inspect
+    assert_eq!(
+        start(&format!("/v1.52/containers/{cid1}")).rule,
+        "endpoint-denied"
+    ); // GET inspect
     let del = format!(
-        r#"{{"RequestMethod":"DELETE","RequestUri":"/v1.52/containers/cid-0001?force=1",{TLS}}}"#
+        r#"{{"RequestMethod":"DELETE","RequestUri":"/v1.52/containers/{cid1}?force=1",{TLS}}}"#
     );
     assert_eq!(p.decide(&req(&del)).rule, "target-registered");
     // attach/wait/stop/kill are lifecycle too.
@@ -761,7 +765,7 @@ fn lifecycle_ops_require_registered_or_scanner_name() {
     }
     // Gap 1: DELETE archive is not a removal — denied even for owned target.
     let del_archive = format!(
-        r#"{{"RequestMethod":"DELETE","RequestUri":"/v1.52/containers/cid-0001/archive?path=/tmp",{TLS}}}"#
+        r#"{{"RequestMethod":"DELETE","RequestUri":"/v1.52/containers/{cid1}/archive?path=/tmp",{TLS}}}"#
     );
     assert_eq!(p.decide(&req(&del_archive)).rule, "endpoint-denied");
 }
@@ -771,7 +775,8 @@ fn registry_only_narrows_never_widens() {
     // A UUID scanner name that was never created is name-allowed (frozen
     // rule); anything else stays denied even though the registry has entries.
     let p = plugin();
-    assert!(p.observe(&json!({"ResponseBody": b64(r#"{"Id":"cid-9"}"#)})));
+    let cid9 = "000000000009000000000009";
+    assert!(p.observe(&json!({"ResponseBody": b64(&format!(r#"{{"Id":"{cid9}"}}"#))})));
     // Malformed observe payloads fail closed and register nothing.
     assert!(!p.observe(&json!({"ResponseBody": "!!!not-base64!!!"})));
     assert!(!p.observe(&json!({"ResponseBody": b64(r#"{"Warnings":[]}"#)})));
@@ -781,7 +786,7 @@ fn registry_only_narrows_never_widens() {
     );
     assert_eq!(p.decide(&req(&json)).rule, "target-name");
     let json =
-        format!(r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/containers/cid-9/start",{TLS}}}"#);
+        format!(r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/containers/{cid9}/start",{TLS}}}"#);
     assert_eq!(p.decide(&req(&json)).rule, "target-registered");
 }
 
@@ -978,4 +983,672 @@ fn phase2_tmpfs_binds_volumes_and_image_network_binding_enforced() {
         v["HostConfig"]["NetworkMode"] = json!("scanners-internal");
     });
     assert_eq!(allow_rule(&create_req("", &osv_ok)), "create-allowed");
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial regression tests: CRIT-01, CRIT-02, MED-09
+// ---------------------------------------------------------------------------
+
+#[test]
+fn crit01_miscased_and_unknown_keys_are_denied() {
+    let mutate = |base: &str, f: fn(&mut serde_json::Value)| {
+        let mut v: serde_json::Value = serde_json::from_str(base).unwrap();
+        f(&mut v);
+        v.to_string()
+    };
+    let compliant = compliant_body();
+
+    // Lowercase/miscased dangerous fields inside HostConfig (Go encoding/json
+    // would fold these onto the real struct fields).
+    let cases: &[(&str, String)] = &[
+        (
+            "create-unknown-field",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["privileged"] = json!(true);
+            }),
+        ),
+        (
+            "create-unknown-field",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["capadd"] = json!(["SYS_ADMIN"]);
+            }),
+        ),
+        (
+            "create-duplicate-key",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["binds"] = json!(["/:/host:rw"]);
+            }),
+        ),
+        (
+            "create-unknown-field",
+            mutate(&compliant, |v| {
+                v["HostConfig"].as_object_mut().unwrap().remove("Binds");
+                v["HostConfig"]["binds"] = json!(["/:/host:rw"]);
+            }),
+        ),
+        (
+            "create-unknown-field",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["mounts"] =
+                    json!([{"Type":"bind","Source":"/","Target":"/host"}]);
+            }),
+        ),
+        (
+            "create-unknown-field",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["pidmode"] = json!("host");
+            }),
+        ),
+        (
+            "create-unknown-field",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["UnknownFutureFlag"] = json!(true);
+            }),
+        ),
+        (
+            "create-unknown-field",
+            mutate(&compliant, |v| {
+                v["UnknownTopLevel"] = json!("evil");
+            }),
+        ),
+        (
+            "create-duplicate-key",
+            mutate(&compliant, |v| {
+                v["image"] = json!("alpine:latest");
+            }),
+        ),
+        (
+            "create-restartpolicy",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["RestartPolicy"] = json!({"name":"always"});
+            }),
+        ),
+    ];
+    for (expected, body) in cases {
+        assert_eq!(deny_rule(&create_req("", body)), *expected, "body: {body}");
+    }
+}
+
+#[test]
+fn crit01_duplicate_and_case_folded_json_keys_are_denied() {
+    use docker_authz_plugin::{parse_json_strict, parse_request_bytes};
+
+    // Exact duplicate Privileged key inside HostConfig.
+    let dup_priv = r#"{"Image":"ghcr.io/gitleaks/gitleaks:v8.18.4","Cmd":["true"],"User":"65534:65534","HostConfig":{"Privileged":false,"Privileged":true,"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
+    assert_eq!(deny_rule(&create_req("", dup_priv)), "create-duplicate-key");
+
+    // Case-folded duplicate Privileged key inside HostConfig.
+    let fold_priv = r#"{"Image":"ghcr.io/gitleaks/gitleaks:v8.18.4","Cmd":["true"],"User":"65534:65534","HostConfig":{"Privileged":false,"privileged":true,"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
+    assert_eq!(deny_rule(&create_req("", fold_priv)), "create-duplicate-key");
+
+    // Duplicate top-level Image key.
+    let dup_img = r#"{"Image":"bad","Image":"ghcr.io/gitleaks/gitleaks:v8.18.4","Cmd":["true"],"User":"65534:65534","HostConfig":{"CapDrop":["ALL"],"NetworkMode":"none","SecurityOpt":["no-new-privileges:true"],"Tmpfs":{"/work":"rw,noexec,nosuid,nodev,size=64m"},"ReadonlyRootfs":true}}"#;
+    assert_eq!(deny_rule(&create_req("", dup_img)), "create-duplicate-key");
+
+    // Unicode case-folding edge case: Kelvin sign U+212A folds to 'k' in Go.
+    assert_eq!(
+        parse_json_strict("{\"k\":1,\"\u{212a}\":2}"),
+        Err("duplicate-json-key")
+    );
+
+    // Deeply nested JSON is rejected before exhausting the stack.
+    let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
+    assert_eq!(parse_json_strict(&deep), Err("json-too-deep"));
+
+    // Duplicate & case-folded keys in the AuthZReq envelope (wire bytes).
+    let env_dup = br#"{"RequestMethod":"GET","RequestUri":"/version","requesturi":"/containers/create","UserAuthNMethod":"TLS","User":"firecrow-backend"}"#;
+    assert_eq!(parse_request_bytes(env_dup).unwrap_err(), "duplicate-json-key");
+
+    let env_both_uri = br#"{"RequestMethod":"GET","RequestUri":"/version","RequestURI":"/version","UserAuthNMethod":"TLS","User":"firecrow-backend"}"#;
+    assert_eq!(
+        parse_request_bytes(env_both_uri).unwrap_err(),
+        "duplicate-json-key"
+    );
+
+    let env_miscased = br#"{"requestmethod":"GET","RequestUri":"/version","UserAuthNMethod":"TLS","User":"firecrow-backend"}"#;
+    assert_eq!(
+        parse_request_bytes(env_miscased).unwrap_err(),
+        "envelope-miscased-key"
+    );
+
+    let env_dup_body = br#"{"RequestMethod":"POST","RequestUri":"/containers/create","RequestBody":"e30=","requestbody":"e30=","UserAuthNMethod":"TLS","User":"firecrow-backend"}"#;
+    assert_eq!(
+        parse_request_bytes(env_dup_body).unwrap_err(),
+        "duplicate-json-key"
+    );
+
+    // Duplicate key inside nested RequestHeaders must also fail.
+    let env_nested_dup = br#"{"RequestMethod":"GET","RequestUri":"/version","UserAuthNMethod":"TLS","User":"firecrow-backend","RequestHeaders":{"A":"1","a":"2"}}"#;
+    assert_eq!(
+        parse_request_bytes(env_nested_dup).unwrap_err(),
+        "duplicate-json-key"
+    );
+}
+
+#[test]
+fn crit02_critical_isolation_fields_and_resource_limits_are_enforced() {
+    let mutate = |base: &str, f: fn(&mut serde_json::Value)| {
+        let mut v: serde_json::Value = serde_json::from_str(base).unwrap();
+        f(&mut v);
+        v.to_string()
+    };
+    let compliant = compliant_body();
+
+    let cases: &[(&str, String)] = &[
+        // NetworkingConfig attaching to extra network.
+        (
+            "create-networking",
+            mutate(&compliant, |v| {
+                v["NetworkingConfig"] = json!({"EndpointsConfig":{"bridge":{}}});
+            }),
+        ),
+        (
+            "create-networking",
+            mutate(&compliant, |v| {
+                v["NetworkingConfig"] = json!({"Extra":"x"});
+            }),
+        ),
+        // DeviceRequests & DeviceCgroupRules.
+        (
+            "create-devices",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["DeviceRequests"] = json!([{"Driver":"nvidia","Count":-1}]);
+            }),
+        ),
+        (
+            "create-devices",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["DeviceCgroupRules"] = json!(["c *:* rwm"]);
+            }),
+        ),
+        // Cgroup confinement.
+        (
+            "create-cgroup",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["CgroupnsMode"] = json!("host");
+            }),
+        ),
+        (
+            "create-cgroup",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["CgroupParent"] = json!("/system.slice");
+            }),
+        ),
+        (
+            "create-cgroup",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["Cgroup"] = json!("custom");
+            }),
+        ),
+        // MaskedPaths & ReadonlyPaths cleared/overridden.
+        (
+            "create-masked-paths",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["MaskedPaths"] = json!([]);
+            }),
+        ),
+        (
+            "create-masked-paths",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["ReadonlyPaths"] = json!([]);
+            }),
+        ),
+        // Sysctls, ExtraHosts, Links, GroupAdd, Runtime, VolumeDriver.
+        (
+            "create-sysctls",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["Sysctls"] = json!({"kernel.core_pattern":"|/evil"});
+            }),
+        ),
+        (
+            "create-extra-hosts",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["ExtraHosts"] = json!(["evil.com:127.0.0.1"]);
+            }),
+        ),
+        (
+            "create-links",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["Links"] = json!(["postgres:db"]);
+            }),
+        ),
+        (
+            "create-groupadd",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["GroupAdd"] = json!(["0"]);
+            }),
+        ),
+        (
+            "create-runtime",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["Runtime"] = json!("runc-evil");
+            }),
+        ),
+        (
+            "create-volume-driver",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["VolumeDriver"] = json!("local");
+            }),
+        ),
+        // OomKillDisable, PortBindings, PublishAllPorts.
+        (
+            "create-oom",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["OomKillDisable"] = json!(true);
+            }),
+        ),
+        (
+            "create-ports",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["PortBindings"] = json!({"80/tcp":[{"HostPort":"8080"}]});
+            }),
+        ),
+        (
+            "create-ports",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["PublishAllPorts"] = json!(true);
+            }),
+        ),
+        // Healthcheck & Shell.
+        (
+            "create-healthcheck",
+            mutate(&compliant, |v| {
+                v["Healthcheck"] = json!({"Test":["CMD","id"]});
+            }),
+        ),
+        (
+            "create-shell",
+            mutate(&compliant, |v| {
+                v["Shell"] = json!(["/bin/sh","-c"]);
+            }),
+        ),
+        // LogConfig arbitrary driver.
+        (
+            "create-logconfig",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["LogConfig"] = json!({"Type":"syslog","Config":{}});
+            }),
+        ),
+        (
+            "create-logconfig",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["LogConfig"] = json!({"Type":"json-file","Config":{"max-size":"10m"}});
+            }),
+        ),
+        // Resource limits: negative/unlimited and excessive values.
+        (
+            "create-resources",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["Memory"] = json!(-1);
+            }),
+        ),
+        (
+            "create-resources",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["Memory"] = json!(8_i64 * 1024 * 1024 * 1024);
+            }),
+        ),
+        (
+            "create-resources",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["Memory"] = json!(512_i64 * 1024 * 1024);
+                v["HostConfig"]["MemorySwap"] = json!(-1);
+            }),
+        ),
+        (
+            "create-resources",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["Memory"] = json!(512_i64 * 1024 * 1024);
+                v["HostConfig"]["MemorySwap"] = json!(1024_i64 * 1024 * 1024);
+            }),
+        ),
+        (
+            "create-resources",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["NanoCpus"] = json!(8_000_000_000_i64);
+            }),
+        ),
+        (
+            "create-resources",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["PidsLimit"] = json!(-1);
+            }),
+        ),
+        (
+            "create-resources",
+            mutate(&compliant, |v| {
+                v["HostConfig"]["PidsLimit"] = json!(4096);
+            }),
+        ),
+    ];
+    for (expected, body) in cases {
+        assert_eq!(deny_rule(&create_req("", body)), *expected, "body: {body}");
+    }
+
+    // Valid bounded resource limits and CgroupnsMode=private pass.
+    let valid_limits = mutate(&compliant, |v| {
+        v["HostConfig"]["CgroupnsMode"] = json!("private");
+        v["HostConfig"]["Memory"] = json!(512_i64 * 1024 * 1024);
+        v["HostConfig"]["MemorySwap"] = json!(512_i64 * 1024 * 1024);
+        v["HostConfig"]["NanoCpus"] = json!(1_000_000_000_i64);
+        v["HostConfig"]["PidsLimit"] = json!(128);
+    });
+    assert_eq!(allow_rule(&create_req("", &valid_limits)), "create-allowed");
+}
+
+#[test]
+fn med09_path_traversal_query_params_lifecycle_binds_and_plugin_name() {
+    use docker_authz_plugin::{normalize_path, valid_plugin_name};
+
+    // Encoded dots/backslashes rejected in normalize_path.
+    for bad in [
+        "/v1.52/%2e%2e/containers/create",
+        "/v1.52/%2E%2E/containers/create",
+        "/v1.52/containers%5ccreate",
+        "/v1.52/containers%5Ccreate",
+        "/v1.52/containers\\create",
+    ] {
+        assert_eq!(normalize_path(bad), "", "must reject {bad}");
+    }
+
+    // Lifecycle ops require exact 3 segments (/containers/{id}/{op}).
+    let deep_start = format!(
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/containers/firecrow-scan-{SCAN_ID}/extra/start",{TLS}}}"#
+    );
+    assert_eq!(deny_rule(&deep_start), "endpoint-denied");
+
+    // Duplicate name= query param denied on create.
+    let dup_name = format!(
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/containers/create?name=firecrow-scan-{SCAN_ID}&name=evil",{TLS},"RequestBody":"{}"}}"#,
+        b64(&compliant_body())
+    );
+    assert_eq!(deny_rule(&dup_name), "create-name");
+
+    // Fragment stripped before parsing name= (allowed compliant request).
+    let with_frag = format!(
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/containers/create?name=firecrow-scan-{SCAN_ID}#frag",{TLS},"RequestBody":"{}"}}"#,
+        b64(&compliant_body())
+    );
+    assert_eq!(allow_rule(&with_frag), "create-allowed");
+
+    // Unknown pull query param (fromSrc) denied; fragment stripped cleanly.
+    let from_src = format!(
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4&fromSrc=https://evil.example",{TLS}}}"#
+    );
+    assert_eq!(deny_rule(&from_src), "pull-image");
+
+    let pull_frag = format!(
+        r#"{{"RequestMethod":"POST","RequestUri":"/v1.52/images/create?fromImage=ghcr.io%2Fgitleaks%2Fgitleaks%3Av8.18.4#frag",{TLS}}}"#
+    );
+    assert_eq!(allow_rule(&pull_frag), "pull-allowed");
+
+    // Expanded DENIED_HOST_PREFIXES block system/app directories.
+    let mut base: Value = serde_json::from_str(&compliant_body()).unwrap();
+    for dir in [
+        "/usr/local",
+        "/bin/sh",
+        "/sbin/init",
+        "/lib/x86_64-linux-gnu",
+        "/lib64/ld-linux-x86-64.so.2",
+        "/opt/secret",
+        "/var/log/auth.log",
+        "/app/workspace",
+    ] {
+        base["HostConfig"]["Binds"] = json!([format!("{dir}:/scan:ro")]);
+        assert_eq!(
+            deny_rule(&create_req("", &base.to_string())),
+            "create-binds",
+            "host prefix must be denied: {dir}"
+        );
+    }
+
+    // Plugin name validation.
+    assert!(valid_plugin_name("firecrow"));
+    assert!(valid_plugin_name("firecrow_authz-1"));
+    for bad in ["", "../evil", "a/b", "fire crow", "firecrow.sock", "a\0b"] {
+        assert!(!valid_plugin_name(bad), "must reject plugin name {bad:?}");
+    }
+}
+
+#[test]
+fn round2_hostconfig_resource_ulimits_and_tmpfs_bounds() {
+    let mut base: Value = serde_json::from_str(&compliant_body()).unwrap();
+
+    // Ulimits: deny memlock:-1, nproc:-1, extra keys, out-of-range, >4 entries.
+    for (label, ul) in [
+        (
+            "memlock-unlimited",
+            json!([{"Name":"memlock","Soft":-1,"Hard":-1}]),
+        ),
+        (
+            "nproc-unlimited",
+            json!([{"Name":"nproc","Soft":-1,"Hard":-1}]),
+        ),
+        (
+            "nofile-too-high",
+            json!([{"Name":"nofile","Soft":2048,"Hard":2048}]),
+        ),
+        (
+            "nofile-soft-gt-hard",
+            json!([{"Name":"nofile","Soft":512,"Hard":256}]),
+        ),
+        (
+            "extra-key",
+            json!([{"Name":"nofile","Soft":64,"Hard":64,"Extra":1}]),
+        ),
+        ("non-array", json!({"Name":"nofile"})),
+    ] {
+        base["HostConfig"]["Ulimits"] = ul;
+        assert_eq!(
+            deny_rule(&create_req("", &base.to_string())),
+            "create-ulimits",
+            "must deny Ulimits case: {label}"
+        );
+    }
+    base["HostConfig"]["Ulimits"] = json!([{"Name":"nofile","Soft":256,"Hard":1024}]);
+    assert_eq!(
+        allow_rule(&create_req("", &base.to_string())),
+        "create-allowed"
+    );
+    base["HostConfig"]["Ulimits"] = json!([]);
+
+    // Tmpfs: deny traversal, dot segments, duplicate slashes, trailing slash, >4 entries.
+    for dest in ["/work/../etc", "/work/./sub", "/work//sub", "/work/sub/", "/work\\x"] {
+        base["HostConfig"]["Tmpfs"] = json!({dest: "rw,noexec,nosuid,nodev,size=16m"});
+        assert_eq!(
+            deny_rule(&create_req("", &base.to_string())),
+            "create-tmpfs",
+            "must deny tmpfs dest: {dest}"
+        );
+    }
+    base["HostConfig"]["Tmpfs"] = json!({
+        "/work/a": "rw,noexec,nosuid,nodev,size=8m",
+        "/work/b": "rw,noexec,nosuid,nodev,size=8m",
+        "/work/c": "rw,noexec,nosuid,nodev,size=8m",
+        "/work/d": "rw,noexec,nosuid,nodev,size=8m",
+        "/work/e": "rw,noexec,nosuid,nodev,size=8m",
+    });
+    assert_eq!(deny_rule(&create_req("", &base.to_string())), "create-tmpfs");
+    base["HostConfig"]["Tmpfs"] = json!({"/work/sub": "rw,noexec,nosuid,nodev,size=16m"});
+    assert_eq!(
+        allow_rule(&create_req("", &base.to_string())),
+        "create-allowed"
+    );
+
+    // ShmSize, OomScoreAdj, MemorySwappiness, CpuQuota, CpuRealtimeRuntime, Blkio.
+    for (field, val, expected_rule) in [
+        ("ShmSize", json!(134_217_728), "create-resources"),
+        ("ShmSize", json!(-1), "create-resources"),
+        ("OomScoreAdj", json!(-1000), "create-oom"),
+        ("OomScoreAdj", json!(1001), "create-oom"),
+        ("MemorySwappiness", json!(100), "create-resources"),
+        ("MemorySwappiness", json!(-2), "create-resources"),
+        ("MemoryReservation", json!(-1), "create-resources"),
+        ("CpuShares", json!(100_000), "create-resources"),
+        ("CpuPeriod", json!(500), "create-resources"),
+        ("CpuQuota", json!(-1), "create-resources"),
+        ("CpuRealtimeRuntime", json!(1000), "create-resources"),
+        ("IOMaximumBandwidth", json!(-1), "create-resources"),
+        ("IOMaximumIOps", json!(999_999), "create-resources"),
+        ("BlkioWeight", json!(5), "create-resources"),
+        ("BlkioDeviceReadBps", json!([{"Path":"/dev/sda","Rate":1}]), "create-resources"),
+    ] {
+        let mut spec: Value = serde_json::from_str(&compliant_body()).unwrap();
+        spec["HostConfig"][field] = val;
+        assert_eq!(
+            deny_rule(&create_req("", &spec.to_string())),
+            expected_rule,
+            "must deny {field}"
+        );
+    }
+    // Docker CLI default MemorySwappiness=-1 remains allowed.
+    let mut cli_sw: Value = serde_json::from_str(&compliant_body()).unwrap();
+    cli_sw["HostConfig"]["MemorySwappiness"] = json!(-1);
+    assert_eq!(
+        allow_rule(&create_req("", &cli_sw.to_string())),
+        "create-allowed"
+    );
+}
+
+#[test]
+fn round2_observe_requires_hex_container_id() {
+    let p = plugin();
+    let bad = json!({"ResponseBody": b64(r#"{"Id":"not-a-hex-id!!"}"#)});
+    assert!(!p.observe(&bad));
+    let short = json!({"ResponseBody": b64(r#"{"Id":"abc"}"#)});
+    assert!(!p.observe(&short));
+    let good_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let good = json!({"ResponseBody": b64(&format!(r#"{{"Id":"{good_id}"}}"#))});
+    assert!(p.observe(&good));
+    assert!(p.registered().contains(&good_id.to_string()));
+}
+
+#[test]
+fn round3_hostconfig_env_query_and_authz_res_hardening() {
+    fn mutate(base: &str, f: impl FnOnce(&mut Value)) -> String {
+        let mut v: Value = serde_json::from_str(base).unwrap();
+        f(&mut v);
+        v.to_string()
+    }
+    let compliant = compliant_body();
+
+    // ContainerIDFile, Isolation, CpusetCpus, CpusetMems must be absent/null/"".
+    for (field, val, expected_rule) in [
+        (
+            "ContainerIDFile",
+            json!("/tmp/cid"),
+            "create-container-id-file",
+        ),
+        ("ContainerIDFile", json!(true), "create-container-id-file"),
+        ("Isolation", json!("hyperv"), "create-isolation"),
+        ("CpusetCpus", json!("0-1"), "create-cpuset"),
+        ("CpusetMems", json!("0"), "create-cpuset"),
+        ("Dns", json!(["8.8.8.8"]), "create-dns"),
+        ("DnsOptions", json!(["ndots:1"]), "create-dns"),
+        ("DnsSearch", json!(["evil.local"]), "create-dns"),
+    ] {
+        let body = mutate(&compliant, |v| v["HostConfig"][field] = val);
+        assert_eq!(
+            deny_rule(&create_req("", &body)),
+            expected_rule,
+            "must deny HostConfig.{field}"
+        );
+    }
+
+    // Env allowlist: reject loader/runtime hijack vars and malformed entries.
+    for bad_env in [
+        json!(["LD_PRELOAD=/tmp/evil.so"]),
+        json!(["LD_LIBRARY_PATH=/tmp"]),
+        json!(["PYTHONPATH=/tmp"]),
+        json!(["PATH"]),
+        json!([123]),
+        json!("PATH=/usr/bin"),
+    ] {
+        let body = mutate(&compliant, |v| v["Env"] = bad_env);
+        assert_eq!(deny_rule(&create_req("", &body)), "create-env");
+    }
+    // Allowed Env keys and prefixes pass.
+    let ok_env = mutate(&compliant, |v| {
+        v["Env"] = json!([
+            "PATH=/usr/local/bin:/usr/bin",
+            "HTTP_PROXY=http://egress-proxy:3128",
+            "GITLEAKS_CONFIG=/config/gitleaks.toml",
+            "OSV_SCANNER_SKIP_UPDATE=true",
+            "SEMGREP_SEND_METRICS=off"
+        ]);
+    });
+    assert_eq!(allow_rule(&create_req("", &ok_env)), "create-allowed");
+
+    // Unknown or valueless query params on POST /containers/create are denied.
+    assert_eq!(
+        deny_rule(&create_req("&platform=linux/amd64", &compliant)),
+        "create-query-param"
+    );
+    assert_eq!(
+        deny_rule(&create_req("&flagonly", &compliant)),
+        "create-query-param"
+    );
+
+    // AuthZRes gating fails closed on missing RequestMethod/RequestUri/ResponseStatusCode.
+    let p = plugin();
+    let cid = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let body_b64 = b64(&format!(r#"{{"Id":"{cid}"}}"#));
+    assert!(!p.handle_authz_res(&json!({
+        "RequestUri": "/v1.52/containers/create",
+        "ResponseStatusCode": 201,
+        "ResponseBody": body_b64,
+    })));
+    assert!(!p.handle_authz_res(&json!({
+        "RequestMethod": "POST",
+        "ResponseStatusCode": 201,
+        "ResponseBody": body_b64,
+    })));
+    assert!(!p.handle_authz_res(&json!({
+        "RequestMethod": "POST",
+        "RequestUri": "/v1.52/containers/create",
+        "ResponseBody": body_b64,
+    })));
+    assert!(!p.handle_authz_res(&json!({
+        "RequestMethod": "POST",
+        "RequestUri": "/v1.52/evil/containers/create",
+        "ResponseStatusCode": 201,
+        "ResponseBody": body_b64,
+    })));
+    assert!(!p.handle_authz_res(&json!({
+        "RequestMethod": "POST",
+        "RequestUri": "/v1.52/containers/create",
+        "ResponseStatusCode": 500,
+        "ResponseBody": body_b64,
+    })));
+    assert!(p.registered().is_empty());
+
+    // Valid 201 create registers; valid 204 DELETE evicts.
+    assert!(p.handle_authz_res(&json!({
+        "RequestMethod": "POST",
+        "RequestUri": "/v1.52/containers/create",
+        "ResponseStatusCode": 201,
+        "ResponseBody": body_b64,
+    })));
+    assert!(p.registered().contains(&cid.to_string()));
+    assert!(p.handle_authz_res(&json!({
+        "RequestMethod": "DELETE",
+        "RequestUri": format!("/v1.52/containers/{cid}?force=1"),
+        "ResponseStatusCode": 204,
+    })));
+    assert!(!p.registered().contains(&cid.to_string()));
+
+    // Registry size cap (MAX_REGISTRY_ENTRIES) evicts oldest entries.
+    for i in 0..(docker_authz_plugin::MAX_REGISTRY_ENTRIES + 5) {
+        let id = format!("{i:024x}");
+        assert!(p.observe(&json!({ "ResponseBody": b64(&format!(r#"{{"Id":"{id}"}}"#)) })));
+    }
+    assert_eq!(
+        p.registered().len(),
+        docker_authz_plugin::MAX_REGISTRY_ENTRIES
+    );
+    assert!(!p.registered().contains(&format!("{:024x}", 0)));
+    assert!(p.registered().contains(&format!(
+        "{:024x}",
+        docker_authz_plugin::MAX_REGISTRY_ENTRIES + 4
+    )));
 }

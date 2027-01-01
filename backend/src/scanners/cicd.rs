@@ -63,7 +63,7 @@ fn convert_finding(finding: firecrow_core::Finding) -> Finding {
         severity: map_severity(finding.severity),
         cvss_vector: None,
         cvss_score: None,
-        evidence: Some(finding.evidence),
+        evidence: Some(redact_text(&finding.evidence, SNIPPET_MAX_CHARS)),
         remediation: finding.remediation,
         cwe_id: finding.cwe_id,
         owasp_category: finding.owasp_category,
@@ -84,10 +84,22 @@ pub async fn run_cicd_scan(input: &ScanInput, cancel: &(dyn Fn() -> bool + Sync)
     if cancel() {
         return cancelled_result(&scanner, input);
     }
-    let output = CicdScanner.scan(&input.source_dir, &Policy::default());
+    let dir = input.source_dir.clone();
+    let res = tokio::task::spawn_blocking(move || CicdScanner.scan(&dir, &Policy::default())).await;
     if cancel() {
         return cancelled_result(&scanner, input);
     }
+    let output = match res {
+        Ok(out) => out,
+        Err(join_err) => {
+            return failed_result(
+                &scanner,
+                input,
+                format!("cicd scanner task failed: {join_err}"),
+                serde_json::json!({ "detail": "task_panic" }),
+            );
+        }
+    };
     let findings: Vec<Finding> = output.findings.into_iter().map(convert_finding).collect();
     let count = findings.len();
     success_result(

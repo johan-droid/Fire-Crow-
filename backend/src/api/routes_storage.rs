@@ -55,20 +55,28 @@ pub async fn download_artifact(
         .map_err(|e| AppError::Internal(format!("failed building artifact response: {e}")))
 }
 
+#[derive(serde::Deserialize)]
+pub struct LegalHoldQuery {
+    pub hold: Option<bool>,
+}
+
 pub async fn set_legal_hold(
     State(state): State<Arc<crate::AppState>>,
     Path(artifact_id): Path<String>,
-    Query(params): Query<serde_json::Value>,
+    Query(params): Query<LegalHoldQuery>,
     user: crate::middleware::auth::AuthenticatedUser,
 ) -> Result<Json<serde_json::Value>> {
-    let hold = params.get("hold").and_then(|v| v.as_bool()).unwrap_or(true);
-    sqlx::query("UPDATE audit_artifacts SET legal_hold=$1 WHERE id=$2 AND user_id=$3")
+    let hold = params.hold.unwrap_or(true);
+    let r = sqlx::query("UPDATE audit_artifacts SET legal_hold=$1 WHERE id=$2 AND user_id=$3")
         .bind(hold)
         .bind(artifact_id)
         .bind(&user.user_id)
         .execute(state.pool())
         .await
         .map_err(AppError::Database)?;
+    if r.rows_affected() == 0 {
+        return Err(AppError::NotFound("Artifact not found".into()));
+    }
     Ok(Json(
         serde_json::json!({"status": "updated", "legal_hold": hold}),
     ))

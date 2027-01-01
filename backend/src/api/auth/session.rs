@@ -1,4 +1,7 @@
-use super::{enforce_turnstile, resolve_lockout_keys, session_response};
+use super::{
+    enforce_turnstile, get_cookie_samesite, is_cookie_secure, resolve_lockout_keys,
+    session_response,
+};
 use crate::error::{AppError, Result};
 use axum::extract::{ConnectInfo, State};
 use axum::Json;
@@ -85,7 +88,7 @@ pub async fn login(
         )
         .await?
         {
-            let _ = crate::services::security_log::record_security_event(
+            if let Err(e) = crate::services::security_log::record_security_event(
                 state.pool(),
                 None,
                 None,
@@ -96,7 +99,10 @@ pub async fn login(
                 Some(&serde_json::json!({ "key": key }).to_string()),
                 None,
             )
-            .await;
+            .await
+            {
+                tracing::error!("Failed to record login_lockout security event: {e}");
+            }
             return Err(AppError::AccountLocked);
         }
     }
@@ -115,9 +121,13 @@ pub async fn login(
             // an aliased-or-shared key twice is exactly the double-count and
             // global-lockout defects this resolution removed.
             if let Some(ip_key) = &ip_lockout_key {
-                let _ = crate::services::auth::record_login_failure(state.pool(), ip_key).await;
+                if let Err(e) =
+                    crate::services::auth::record_login_failure(state.pool(), ip_key).await
+                {
+                    tracing::error!("Failed to record IP login failure: {e}");
+                }
             }
-            let _ = crate::services::security_log::record_security_event(
+            if let Err(e) = crate::services::security_log::record_security_event(
                 state.pool(),
                 None,
                 None,
@@ -130,16 +140,29 @@ pub async fn login(
                 ),
                 None,
             )
-            .await;
+            .await
+            {
+                tracing::error!("Failed to record login_failed security event: {e}");
+            }
             return Err(AppError::InvalidCredentials);
         }
     };
-    if !user.is_active {
+    let deleted_at: Option<chrono::NaiveDateTime> =
+        sqlx::query_scalar("SELECT deleted_at FROM users WHERE id = $1")
+            .bind(&user.id)
+            .fetch_optional(state.pool())
+            .await
+            .map_err(AppError::Database)?
+            .flatten();
+    if !user.is_active || deleted_at.is_some() {
         crate::services::auth::record_login_failure(state.pool(), &lockout_key).await?;
         if let Some(ip_key) = &ip_lockout_key {
-            let _ = crate::services::auth::record_login_failure(state.pool(), ip_key).await;
+            if let Err(e) = crate::services::auth::record_login_failure(state.pool(), ip_key).await
+            {
+                tracing::error!("Failed to record IP login failure: {e}");
+            }
         }
-        let _ = crate::services::security_log::record_security_event(
+        if let Err(e) = crate::services::security_log::record_security_event(
             state.pool(),
             Some(&user.id),
             None,
@@ -147,16 +170,22 @@ pub async fn login(
             Some("{\"reason\":\"deactivated\"}"),
             None,
         )
-        .await;
+        .await
+        {
+            tracing::error!("Failed to record login_failed security event: {e}");
+        }
         return Err(AppError::Forbidden("Account is deactivated".into()));
     }
     let password_hash = user.password_hash.as_deref().unwrap_or("");
     if !crate::services::auth::verify_password(password, password_hash)? {
         crate::services::auth::record_login_failure(state.pool(), &lockout_key).await?;
         if let Some(ip_key) = &ip_lockout_key {
-            let _ = crate::services::auth::record_login_failure(state.pool(), ip_key).await;
+            if let Err(e) = crate::services::auth::record_login_failure(state.pool(), ip_key).await
+            {
+                tracing::error!("Failed to record IP login failure: {e}");
+            }
         }
-        let _ = crate::services::security_log::record_security_event(
+        if let Err(e) = crate::services::security_log::record_security_event(
             state.pool(),
             Some(&user.id),
             None,
@@ -164,7 +193,10 @@ pub async fn login(
             Some("{\"reason\":\"bad_password\"}"),
             None,
         )
-        .await;
+        .await
+        {
+            tracing::error!("Failed to record login_failed security event: {e}");
+        }
         return Err(AppError::InvalidCredentials);
     }
     crate::services::auth::clear_login_failures(state.pool(), &lockout_key).await?;
@@ -184,7 +216,7 @@ pub async fn login(
             &state.settings().secret_key,
             &tenant_id,
         )?;
-        let _ = crate::services::security_log::record_security_event(
+        if let Err(e) = crate::services::security_log::record_security_event(
             state.pool(),
             Some(&user.id),
             None,
@@ -192,7 +224,10 @@ pub async fn login(
             None,
             None,
         )
-        .await;
+        .await
+        {
+            tracing::error!("Failed to record mfa_challenge_issued security event: {e}");
+        }
         return Ok((
             jar,
             Json(serde_json::json!({
@@ -203,13 +238,15 @@ pub async fn login(
         ));
     }
 
-    sqlx::query("UPDATE users SET last_login_at=$1 WHERE id=$2")
+    if let Err(e) = sqlx::query("UPDATE users SET last_login_at=$1 WHERE id=$2")
         .bind(chrono::Utc::now().naive_utc())
         .bind(&user.id)
         .execute(state.pool())
         .await
-        .ok();
-    let _ = crate::services::security_log::record_security_event(
+    {
+        tracing::error!("Failed to update last_login_at for {}: {e}", user.id);
+    }
+    if let Err(e) = crate::services::security_log::record_security_event(
         state.pool(),
         Some(&user.id),
         None,
@@ -217,7 +254,10 @@ pub async fn login(
         None,
         None,
     )
-    .await;
+    .await
+    {
+        tracing::error!("Failed to record login_success security event: {e}");
+    }
     let tenant_id = user.tenant_id.clone().unwrap_or_default();
     session_response(
         &state,
@@ -227,6 +267,7 @@ pub async fn login(
         &tenant_id,
         user.email.clone(),
     )
+    .await
 }
 
 // P0-A (ZT-01-1): redeem an MFA challenge for a full session. The challenge
@@ -250,18 +291,84 @@ pub async fn logout(
     let access_ttl = state.settings().jwt_access_token_expire_minutes * 60;
     let family_ttl = crate::services::auth::REFRESH_TOKEN_TTL_SECONDS + 3600;
     if let Some(redis) = state.redis() {
-        let _ = crate::services::auth::revoke_token_jti(redis, &user.jti, access_ttl).await;
-        let _ =
-            crate::services::auth::revoke_token_family(redis, &user.token_family, family_ttl).await;
+        if let Err(e) = crate::services::auth::revoke_token_jti(redis, &user.jti, access_ttl).await
+        {
+            tracing::error!("Failed to revoke token JTI in Redis during logout: {e}");
+        }
+        if let Err(e) =
+            crate::services::auth::revoke_token_family(redis, &user.token_family, family_ttl).await
+        {
+            tracing::error!("Failed to revoke token family in Redis during logout: {e}");
+        }
     }
-    let _ = crate::services::auth::revoke_token_in_db(
+    crate::services::auth::revoke_token_in_db(
         state.pool(),
         &user.jti,
         &user.token_family,
         family_ttl,
     )
-    .await;
-    let _ = crate::services::security_log::record_security_event(
+    .await?;
+    sqlx::query(
+        "UPDATE user_sessions
+            SET is_revoked = true, revocation_reason = 'logout'
+          WHERE token_family = $1 AND is_revoked = false",
+    )
+    .bind(&user.token_family)
+    .execute(state.pool())
+    .await
+    .map_err(AppError::Database)?;
+
+    // Also revoke the refresh cookie's token_family if it differs from the
+    // access token's family (e.g., pre-V2 or mismatched cookie pair).
+    let cookie_name = state.settings().auth_cookie_name.clone();
+    let refresh_cookie_name = format!("{cookie_name}_refresh");
+    if let Some(refresh_val) = jar
+        .get(&refresh_cookie_name)
+        .or_else(|| jar.get("refresh_token"))
+        .map(|c| c.value().to_string())
+    {
+        if let Ok(refresh_data) =
+            crate::services::auth::validate_token(&refresh_val, &state.settings().secret_key)
+        {
+            if refresh_data.claims.token_type == crate::services::auth::TokenType::Refresh
+                && refresh_data.claims.sub == user.user_id
+                && refresh_data.claims.token_family != user.token_family
+            {
+                let refresh_family = refresh_data.claims.token_family;
+                if let Some(redis) = state.redis() {
+                    if let Err(e) = crate::services::auth::revoke_token_family(
+                        redis,
+                        &refresh_family,
+                        family_ttl,
+                    )
+                    .await
+                    {
+                        tracing::error!(
+                            "Failed to revoke refresh token family in Redis during logout: {e}"
+                        );
+                    }
+                }
+                crate::services::auth::revoke_token_in_db(
+                    state.pool(),
+                    &refresh_data.claims.jti,
+                    &refresh_family,
+                    family_ttl,
+                )
+                .await?;
+                sqlx::query(
+                    "UPDATE user_sessions
+                        SET is_revoked = true, revocation_reason = 'logout'
+                      WHERE token_family = $1 AND is_revoked = false",
+                )
+                .bind(&refresh_family)
+                .execute(state.pool())
+                .await
+                .map_err(AppError::Database)?;
+            }
+        }
+    }
+
+    if let Err(e) = crate::services::security_log::record_security_event(
         state.pool(),
         Some(&user.user_id),
         None,
@@ -269,18 +376,26 @@ pub async fn logout(
         None,
         None,
     )
-    .await;
+    .await
+    {
+        tracing::error!("Failed to record logout security event: {e}");
+    }
 
-    let cookie_name = state.settings().auth_cookie_name.clone();
+    let samesite = get_cookie_samesite(&state);
+    let is_secure = is_cookie_secure(&state, samesite);
     let mut access_cookie = Cookie::build((cookie_name.clone(), ""))
         .path("/")
         .http_only(true)
+        .secure(is_secure)
+        .same_site(samesite)
         .build();
     access_cookie.make_removal();
 
     let mut refresh_cookie = Cookie::build((format!("{}_refresh", cookie_name), ""))
         .path("/")
         .http_only(true)
+        .secure(is_secure)
+        .same_site(samesite)
         .build();
     refresh_cookie.make_removal();
 

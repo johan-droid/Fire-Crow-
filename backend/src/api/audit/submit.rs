@@ -9,23 +9,32 @@ pub async fn submit_audit(
     user: crate::middleware::auth::AuthenticatedUser,
     Json(req): Json<SubmitJobRequest>,
 ) -> Result<Json<JobResponse>> {
+    // Validate URL and pre-check active/hourly quotas before making outbound
+    // GitHub API calls in `authorize_repository_for_submission`. The
+    // authoritative advisory-locked check still runs inside
+    // `create_audit_job_inner` (and webhooks preserve dedup-before-quota).
+    let normalized_repo_url = validate_github_repo_url(&req.repo_url)?;
+    let max_active = state.settings().max_active_jobs_per_user.max(1) as i64;
+    let max_scans_per_hour = state.settings().max_scans_per_hour_per_user.max(1);
+    check_user_quotas(state.pool(), &user.user_id, max_active, max_scans_per_hour).await?;
+
     // Repository authorization: when the GitHub App is configured, a private
     // repository is scanned only through an owned, non-suspended installation
     // that GitHub still authorizes for exactly this repository. Verified
     // immediately before queueing; public repositories remain scannable.
     let (installation_ref, repository_ref) =
-        authorize_repository_for_submission(&state, &user.user_id, &req.repo_url).await?;
+        authorize_repository_for_submission(&state, &user.user_id, &normalized_repo_url).await?;
 
     // One door: URL validation, SHA shape, backpressure gate, and GitHub App
     // installation binding all commit atomically inside one transaction so a
     // worker can never claim a queued job before `github_installation_id` is set.
     let job_id = create_audit_job_inner(
         state.pool(),
-        state.settings().max_active_jobs_per_user.max(1) as i64,
-        state.settings().max_scans_per_hour_per_user.max(1),
+        max_active,
+        max_scans_per_hour,
         &user.user_id,
         (!user.tenant_id.is_empty()).then_some(user.tenant_id.as_str()),
-        &req.repo_url,
+        &normalized_repo_url,
         req.repo_branch.as_deref().unwrap_or("main"),
         req.commit_sha.as_deref(),
         None,
@@ -104,8 +113,18 @@ async fn authorize_repository_for_submission(
 
     // No installation authorization on record: only a public repository may be
     // scanned in this state. The token is used only to ask GitHub visibility.
-    let token =
-        crate::workers::resolve_github_token_for_job(pool, state.settings(), user_id, None).await;
+    let token = match crate::workers::resolve_github_token_for_job_checked(
+        pool,
+        state.settings(),
+        user_id,
+        None,
+    )
+    .await?
+    {
+        crate::workers::ResolvedGitHubToken::Token(tok) => tok,
+        crate::workers::ResolvedGitHubToken::Denied
+        | crate::workers::ResolvedGitHubToken::Unauthenticated => String::new(),
+    };
     match crate::agents::fetch::check_repository_visibility(&token, &owner, &repo).await {
         Ok(crate::agents::fetch::Visibility::Public) => Ok((None, None)),
         Ok(crate::agents::fetch::Visibility::Private) => Err(AppError::Forbidden(
@@ -140,9 +159,43 @@ fn valid_changed_file_path(path: &str) -> bool {
         && trimmed.len() <= 1024
         && !trimmed.starts_with('/')
         && !trimmed.contains('\0')
+        && !trimmed.contains('\\')
         && !trimmed
             .split('/')
             .any(|segment| segment == ".." || segment == "." || segment.is_empty())
+}
+
+async fn check_user_quotas<'e, E>(
+    executor: E,
+    user_id: &str,
+    max_active: i64,
+    max_scans_per_hour: i64,
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let window_start = (chrono::Utc::now() - chrono::Duration::hours(1)).naive_utc();
+    let (live, hourly): (i64, i64) = sqlx::query_as(
+        "SELECT
+            COUNT(*) FILTER (WHERE status IN ('queued','running')),
+            COUNT(*) FILTER (WHERE status != 'cancelled' AND created_at > $2)
+           FROM audit_jobs
+          WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .bind(window_start)
+    .fetch_one(executor)
+    .await
+    .map_err(AppError::Database)?;
+    if live >= max_active {
+        return Err(AppError::Conflict(format!(
+            "too many active audits ({live}/{max_active}); wait for one to finish or cancel it",
+        )));
+    }
+    if hourly >= max_scans_per_hour.max(1) {
+        return Err(AppError::RateLimited);
+    }
+    Ok(())
 }
 
 /// The single audit-job creation path.
@@ -252,12 +305,17 @@ async fn create_audit_job_inner(
     installation_ref: Option<i64>,
     repository_ref: Option<i64>,
 ) -> Result<String> {
-    validate_github_repo_url(repo_url)?;
-    if !repo_branch.trim().is_empty() && !crate::agents::fetch::is_valid_branch_name(repo_branch) {
+    let normalized_repo_url = validate_github_repo_url(repo_url)?;
+    let trimmed_branch = repo_branch.trim();
+    let normalized_branch = if trimmed_branch.is_empty() {
+        "main"
+    } else if !crate::agents::fetch::is_valid_branch_name(trimmed_branch) {
         return Err(AppError::BadRequest(
             "repo_branch contains invalid characters or format".into(),
         ));
-    }
+    } else {
+        trimmed_branch
+    };
 
     let sha = match requested_sha.map(str::trim) {
         None | Some("") => None,
@@ -296,19 +354,6 @@ async fn create_audit_job_inner(
     }
 
     let max_active = max_active_jobs.max(1);
-    if let Some(attribution) = webhook.as_ref() {
-        // A redelivery finds its job before any gate: backpressure must never
-        // turn a retry into a lost audit.
-        let existing: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM audit_jobs WHERE webhook_delivery_id = $1")
-                .bind(&attribution.delivery_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(AppError::Database)?;
-        if let Some((existing,)) = existing {
-            return Ok(existing);
-        }
-    }
     // Phase 20: the gate and the insert must be one atomic step.
     //
     // `SELECT COUNT(*)` followed by a bare `INSERT` is a read-then-write race:
@@ -328,33 +373,22 @@ async fn create_audit_job_inner(
         .await
         .map_err(AppError::Database)?;
 
-    let live: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM audit_jobs WHERE user_id=$1 AND status IN ('queued','running')",
-    )
-    .bind(user_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(AppError::Database)?;
-    if live.0 >= max_active {
-        return Err(AppError::Conflict(format!(
-            "too many active audits ({live_0}/{max_active}); wait for one to finish or cancel it",
-            live_0 = live.0,
-        )));
+    // MED-17: perform webhook delivery idempotency check inside the
+    // advisory-locked transaction BEFORE quota checks so concurrent webhook
+    // redeliveries return the existing job_id instead of 409/429.
+    if let Some(attribution) = webhook.as_ref() {
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM audit_jobs WHERE webhook_delivery_id = $1")
+                .bind(&attribution.delivery_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(AppError::Database)?;
+        if let Some((existing,)) = existing {
+            return Ok(existing);
+        }
     }
 
-    // Persistent Postgres-backed per-user hourly scan quota (survives Render 15m sleep).
-    let window_start = (chrono::Utc::now() - chrono::Duration::hours(1)).naive_utc();
-    let hourly: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM audit_jobs WHERE user_id=$1 AND status != 'cancelled' AND created_at > $2",
-    )
-    .bind(user_id)
-    .bind(window_start)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(AppError::Database)?;
-    if hourly.0 >= max_scans_per_hour.max(1) {
-        return Err(AppError::RateLimited);
-    }
+    check_user_quotas(&mut *tx, user_id, max_active, max_scans_per_hour).await?;
 
     let job_id = uuid::Uuid::new_v4().to_string();
     let inserted = if let Some(attribution) = webhook.as_ref() {
@@ -362,8 +396,8 @@ async fn create_audit_job_inner(
             .bind(&job_id)
             .bind(user_id)
             .bind(tenant_id)
-            .bind(repo_url)
-            .bind(repo_branch)
+            .bind(&normalized_repo_url)
+            .bind(normalized_branch)
             .bind(sha.as_deref())
             .bind(&attribution.delivery_id)
             .bind(attribution.installation_id)
@@ -380,8 +414,8 @@ async fn create_audit_job_inner(
             .bind(&job_id)
             .bind(user_id)
             .bind(tenant_id)
-            .bind(repo_url)
-            .bind(repo_branch)
+            .bind(&normalized_repo_url)
+            .bind(normalized_branch)
             .bind(sha.as_deref())
             .bind(installation_ref)
             .bind(repository_ref)

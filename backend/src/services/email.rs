@@ -3,11 +3,49 @@ use crate::error::{DeliveryError, Result};
 use lettre::message::MultiPart;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 /// Retry ceiling regardless of configuration: a delivery must not become a retry
 /// storm against the operator's mail provider.
 const MAX_SEND_ATTEMPTS: u32 = 3;
+
+/// Ceiling on Resend 2xx JSON response reads so an unexpected payload cannot
+/// exhaust backend memory.
+const MAX_RESEND_RESPONSE_BYTES: usize = 64 * 1024;
+
+fn build_resend_client() -> std::result::Result<reqwest::Client, DeliveryError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| DeliveryError::Transport)
+}
+
+async fn read_bounded_json(
+    mut response: reqwest::Response,
+    cap_bytes: usize,
+) -> Option<serde_json::Value> {
+    if response
+        .content_length()
+        .is_some_and(|declared| declared > cap_bytes as u64)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > cap_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
+fn recipient_idempotency_hash(to: &str) -> String {
+    let normalized = to.trim().to_ascii_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    hex::encode(&digest[..8])
+}
 
 /// Reject CRLF in a recipient. An address carrying line breaks is a header
 /// injection attempt, and `lettre`'s parser is the only thing between it and an
@@ -178,8 +216,16 @@ impl EmailService {
         base_url: &str,
         timeout: Duration,
     ) -> std::result::Result<Self, DeliveryError> {
-        let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"];
-        if !loopback.iter().any(|prefix| base_url.starts_with(prefix)) {
+        let parsed = reqwest::Url::parse(base_url).map_err(|_| DeliveryError::NotConfigured)?;
+        let is_loopback_host = matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        );
+        if parsed.scheme() != "http"
+            || !is_loopback_host
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
             return Err(DeliveryError::NotConfigured);
         }
         Ok(Self {
@@ -188,8 +234,8 @@ impl EmailService {
             max_attempts: 1,
             transport: Transport::Resend {
                 api_key: api_key.into(),
-                base_url: base_url.trim_end_matches('/').into(),
-                client: reqwest::Client::new(),
+                base_url: parsed.as_str().trim_end_matches('/').into(),
+                client: build_resend_client()?,
             },
         })
     }
@@ -234,7 +280,7 @@ impl EmailService {
                 transport: Transport::Resend {
                     api_key: settings.resend_api_key.clone(),
                     base_url: "https://api.resend.com".into(),
-                    client: reqwest::Client::new(),
+                    client: build_resend_client().ok()?,
                 },
             });
         }
@@ -413,13 +459,11 @@ impl EmailService {
         let response = request.send().await.map_err(classify_reqwest)?;
         let status = response.status();
         if status.is_success() {
-            // Resend's success body is `{"id": "<message-id>"}`. We keep only the
-            // id (an opaque reference) for the delivery record; the body itself
-            // can echo addresses and must never be logged.
-            let message_id = response
-                .json::<serde_json::Value>()
+            // Resend's success body is `{"id": "<message-id>"}`. Read at most
+            // 64 KiB and keep only the id (an opaque reference) for the delivery
+            // record; the body itself can echo addresses and must never be logged.
+            let message_id = read_bounded_json(response, MAX_RESEND_RESPONSE_BYTES)
                 .await
-                .ok()
                 .and_then(|value| {
                     value
                         .get("id")
@@ -483,8 +527,13 @@ impl EmailService {
         idempotency_key: Option<&str>,
     ) -> Result<Option<String>> {
         validate_recipient(to)?;
+        // Defense-in-depth against email header injection.
+        let safe_subject: String = subject
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n'))
+            .collect();
         Ok(self
-            .send_with_retry(to, subject, body, html_body, idempotency_key)
+            .send_with_retry(to, &safe_subject, body, html_body, idempotency_key)
             .await?)
     }
 
@@ -498,13 +547,28 @@ impl EmailService {
         to: &str,
         artifact: &crate::services::email_artifact::EmailArtifact,
     ) -> Result<Option<String>> {
-        // Deterministic, server-derived idempotency key: the artifact's
-        // execution identity, never request input. Resend dedupes provider
-        // retries on this key; the delivery state machine remains the
-        // authoritative idempotency for the application.
+        self.send_artifact_versioned(to, artifact, 1).await
+    }
+
+    /// Send a rendered [`EmailArtifact`] scoped to an explicit `delivery_version`.
+    ///
+    /// Includes `delivery_version` and a short SHA-256 hash of the normalized
+    /// recipient in the Resend `Idempotency-Key` so retries are safe while
+    /// distinct delivery versions or recipients never collide.
+    pub async fn send_artifact_versioned(
+        &self,
+        to: &str,
+        artifact: &crate::services::email_artifact::EmailArtifact,
+        delivery_version: i32,
+    ) -> Result<Option<String>> {
+        // Deterministic, server-derived idempotency key: execution identity,
+        // delivery version, and a short hash of the normalized recipient.
         let idempotency_key = format!(
-            "firecrow-email-{}-{}",
-            artifact.execution_id, artifact.attempt_number
+            "firecrow-email-{}-{}-v{}-{}",
+            artifact.execution_id,
+            artifact.attempt_number,
+            delivery_version,
+            recipient_idempotency_hash(to),
         );
         self.send_email(
             to,
@@ -525,5 +589,46 @@ mod tests {
     fn smtp_is_disabled_on_render() {
         assert!(!EmailService::smtp_allowed_on_host(true));
         assert!(EmailService::smtp_allowed_on_host(false));
+    }
+
+    #[test]
+    fn resend_loopback_rejects_spoofed_hosts() {
+        use std::time::Duration;
+        for spoofed in [
+            "http://localhost.evil.com",
+            "http://localhost@evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://user:pass@127.0.0.1:8080",
+            "https://127.0.0.1:8080",
+            "http://[::1]@evil.com",
+            "not-a-url",
+        ] {
+            assert!(
+                EmailService::resend_loopback(
+                    "a@example.com",
+                    "k",
+                    spoofed,
+                    Duration::from_secs(1)
+                )
+                .is_err(),
+                "expected {spoofed} to be rejected"
+            );
+        }
+        for allowed in [
+            "http://127.0.0.1:8080",
+            "http://localhost:3000",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                EmailService::resend_loopback(
+                    "a@example.com",
+                    "k",
+                    allowed,
+                    Duration::from_secs(1)
+                )
+                .is_ok(),
+                "expected {allowed} to be accepted"
+            );
+        }
     }
 }

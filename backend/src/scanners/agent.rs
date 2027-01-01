@@ -33,8 +33,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-/// Scanner names managed by the agent layer, in deterministic order.
-pub const SCANNER_AGENT_NAMES: [&str; 4] = ["gitleaks", "osv", "semgrep", "cicd"];
+/// Scanner names managed by the agent layer, in deterministic sequential order
+/// (lightest in-process engines first, heavier external tools last).
+pub const SCANNER_AGENT_NAMES: [&str; 6] =
+    ["native", "cicd", "gitleaks", "osv", "semgrep", "trivy"];
 
 /// Explicit scanner execution states. The database check constraint mirrors
 /// this list.
@@ -280,12 +282,17 @@ pub struct AuditProgress {
 /// Maximum concurrent scanner processes. Bounded for a small free-tier host;
 /// override with `SCANNER_MAX_CONCURRENCY` (1..=4).
 pub fn max_concurrency() -> usize {
-    let default = if std::env::var("RENDER").is_ok() {
+    // Docker-free / Render Free defaults strictly to sequential execution (1).
+    let default = if std::env::var("RENDER").is_ok()
+        || crate::services::sandbox::ExecutionMode::resolve()
+            == crate::services::sandbox::ExecutionMode::Native
+    {
         1
     } else {
-        2
+        crate::services::admission::max_concurrent_external_scanners()
     };
     std::env::var("SCANNER_MAX_CONCURRENCY")
+        .or_else(|_| std::env::var("MAX_CONCURRENT_EXTERNAL_SCANNERS"))
         .ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .map(|value| value.clamp(1, 4))
@@ -365,6 +372,9 @@ pub fn compute_audit_progress(job_status: &str, rows: &[ScannerExecutionRow]) ->
         match scanner.status {
             ScannerExecutionStatus::Skipped => {
                 coverage.skipped += 1;
+                if scanner.coverage_status == "unknown" {
+                    coverage.partial = true;
+                }
                 continue;
             }
             ScannerExecutionStatus::Unavailable => {
@@ -490,13 +500,25 @@ fn mode_str(mode: ExecutionMode) -> &'static str {
 }
 
 async fn agent_available(name: &str, mode: ExecutionMode) -> bool {
-    if name == "cicd" {
-        // Deterministic in-process scanner; no external binary or daemon.
+    if name == "cicd" || name == "native" {
+        // Deterministic in-process Rust scanners; no external binary or daemon.
         return true;
     }
     match mode {
-        ExecutionMode::Native => crate::services::native_exec::scanner_available(name),
-        ExecutionMode::Container => crate::api::routes_health::container_scanner_ready(name).await,
+        ExecutionMode::Native => {
+            if name == "osv" && crate::services::egress_policy::resolve_osv_egress_proxy().is_err()
+            {
+                return false;
+            }
+            crate::services::native_exec::scanner_available(name)
+        }
+        ExecutionMode::Container => {
+            if name == "trivy" {
+                // Trivy runs strictly Docker-free in filesystem mode; never via Docker daemon.
+                return crate::services::native_exec::scanner_available("trivy");
+            }
+            crate::api::routes_health::container_scanner_ready(name).await
+        }
     }
 }
 
@@ -601,7 +623,12 @@ pub async fn write_scanner_state(
             execution_metadata = CASE WHEN $9 IS NULL THEN execution_metadata
                                       ELSE execution_metadata || CAST($9 AS JSONB) END,
             updated_at = NOW()
-          WHERE id = $1 AND audit_execution_id = $2",
+          WHERE id = $1
+            AND audit_execution_id = $2
+            AND EXISTS (
+                SELECT 1 FROM audit_executions ae
+                 WHERE ae.id = $2 AND ae.status = 'running'
+            )",
     )
     .bind(id)
     .bind(audit_execution_id)
@@ -664,6 +691,20 @@ struct AgentTask {
     row_id: String,
 }
 
+fn audit_deadline_from_env() -> Option<tokio::time::Instant> {
+    if let Ok(raw) = std::env::var("AUDIT_TIMEOUT_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            if secs > 0 {
+                return Some(tokio::time::Instant::now() + std::time::Duration::from_secs(secs));
+            }
+        }
+    }
+    if std::env::var("RENDER").is_ok() {
+        return Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_task(
     pool: PgPool,
@@ -673,6 +714,7 @@ async fn run_agent_task(
     snapshot: Option<crate::agents::fetch::RepoSnapshot>,
     input: ScanInput,
     cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    deadline: Option<tokio::time::Instant>,
     task: AgentTask,
 ) -> ScannerResult {
     let spec = task.adapter.scanner_spec();
@@ -685,6 +727,7 @@ async fn run_agent_task(
         snapshot,
         input.clone(),
         cancel,
+        deadline,
         task,
     )
     .await
@@ -731,6 +774,7 @@ async fn try_run_agent_task(
     snapshot: Option<crate::agents::fetch::RepoSnapshot>,
     input: ScanInput,
     cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    deadline: Option<tokio::time::Instant>,
     task: AgentTask,
 ) -> Result<ScannerResult> {
     let spec = task.adapter.scanner_spec();
@@ -824,12 +868,13 @@ async fn try_run_agent_task(
     )
     .await?;
     if !agent_available(&name, sandbox_mode).await {
+        let mem = crate::services::admission::MemorySnapshot::sample();
         let reason = match sandbox_mode {
             ExecutionMode::Native => format!(
-                "scanner binary for {name} is not installed or not executable in native mode"
+                "SKIP_DEPENDENCY_UNAVAILABLE: scanner '{name}' is not installed, not executable, or missing required proxy config"
             ),
             ExecutionMode::Container => {
-                "container runtime (Docker/authz/image/proxy) is unavailable for scanner execution"
+                "SKIP_DEPENDENCY_UNAVAILABLE: container runtime (Docker/authz/image/proxy) is unavailable for scanner execution"
                     .to_string()
             }
         };
@@ -839,7 +884,10 @@ async fn try_run_agent_task(
             reason.clone(),
             serde_json::json!({
                 "detail": "scanner_unavailable",
+                "decision_code": "SKIP_DEPENDENCY_UNAVAILABLE",
                 "execution_mode": mode_str(sandbox_mode),
+                "memory_available_mb": mem.estimated_available_mb,
+                "memory_source": mem.source,
             }),
         );
         transition(
@@ -852,9 +900,80 @@ async fn try_run_agent_task(
             Some(ProgressStage::Completed),
             None,
             Some("unknown"),
-            Some("scanner_unavailable"),
+            Some("SKIP_DEPENDENCY_UNAVAILABLE"),
             Some(&reason),
-            Some(serde_json::json!({ "available": false })),
+            Some(serde_json::json!({
+                "available": false,
+                "decision_code": "SKIP_DEPENDENCY_UNAVAILABLE",
+            })),
+        )
+        .await?;
+        return Ok(result);
+    }
+
+    // Resource-aware admission control (memory headroom, profile, repo size).
+    let profile = crate::services::admission::ScanProfile::from_env();
+    let mem_snapshot = crate::services::admission::MemorySnapshot::sample();
+    let db_status_opt = if name == "trivy" {
+        Some(crate::scanners::trivy::inspect_trivy_db_status().status)
+    } else {
+        None
+    };
+    let remaining_deadline_secs = deadline.map(|d| {
+        d.saturating_duration_since(tokio::time::Instant::now())
+            .as_secs()
+    });
+    let admission = crate::services::admission::evaluate_admission(
+        &crate::services::admission::AdmissionRequest {
+            scanner_name: &name,
+            profile,
+            applicable: true,
+            binary_available: true,
+            repo_total_bytes: input.total_size,
+            repo_file_count: input.file_count,
+            remaining_deadline_secs,
+            memory: &mem_snapshot,
+            configured_scanner_budget_mb:
+                crate::services::admission::configured_scanner_memory_budget_mb(),
+            db_status: db_status_opt.as_deref(),
+        },
+    );
+    if !admission.decision.is_run() {
+        let reason = admission
+            .decision
+            .reason()
+            .unwrap_or("skipped by resource admission control")
+            .to_string();
+        let coverage_status = match admission.decision {
+            crate::services::admission::AdmissionDecision::SkipUnsupportedEcosystem { .. }
+            | crate::services::admission::AdmissionDecision::SkipProfileExcluded { .. } => {
+                "not_applicable"
+            }
+            crate::services::admission::AdmissionDecision::SkipResourceLimit { .. }
+            | crate::services::admission::AdmissionDecision::SkipTimeoutBudget { .. }
+            | crate::services::admission::AdmissionDecision::Defer { .. }
+            | crate::services::admission::AdmissionDecision::SkipDependencyUnavailable { .. }
+            | crate::services::admission::AdmissionDecision::Run => "unknown",
+        };
+        let mut result = skipped_result(&spec, &input, &reason);
+        result.execution_record["coverage"] = serde_json::json!(coverage_status);
+        result.execution_record["admission"] =
+            serde_json::to_value(&admission).unwrap_or(serde_json::Value::Null);
+        result.execution_record["decision_code"] =
+            serde_json::json!(admission.decision_code.clone());
+        transition(
+            &pool,
+            &row_id,
+            &audit_execution_id,
+            &job_id,
+            "scanner_skipped",
+            ScannerExecutionStatus::Skipped,
+            Some(ProgressStage::Completed),
+            None,
+            Some(coverage_status),
+            Some(&admission.decision_code),
+            Some(&reason),
+            Some(serde_json::to_value(&admission).unwrap_or(serde_json::Value::Null)),
         )
         .await?;
         return Ok(result);
@@ -975,6 +1094,24 @@ async fn try_run_agent_task(
                 None,
             )
             .await?;
+            let completion_state = if finding_count > 0 {
+                "completed_with_findings"
+            } else {
+                "completed_clean"
+            };
+            let detected_version = if sandbox_mode == ExecutionMode::Native
+                && !matches!(name.as_str(), "native" | "cicd")
+            {
+                let ver_name = name.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::services::native_exec::scanner_version(&ver_name)
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
             transition(
                 &pool,
                 &row_id,
@@ -989,6 +1126,10 @@ async fn try_run_agent_task(
                 None,
                 Some(serde_json::json!({
                     "finding_count": finding_count,
+                    "completion_state": completion_state,
+                    "detected_version": detected_version,
+                    "profile": profile.as_str(),
+                    "decision_code": "RUN",
                     "indeterminate": false,
                 })),
             )
@@ -1108,11 +1249,19 @@ pub async fn run_scan_agent_list(
     let row_ids = ensure_scanner_executions(pool, lease, &descriptors, mode).await?;
 
     let permits = Arc::new(Semaphore::new(max_concurrency()));
+    let audit_deadline = audit_deadline_from_env();
     struct SpawnedTask {
         spec: Scanner,
         name: String,
         row_id: String,
-        handle: tokio::task::JoinHandle<ScannerResult>,
+        handle: Option<tokio::task::JoinHandle<ScannerResult>>,
+    }
+    impl Drop for SpawnedTask {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
     }
     let mut spawned = Vec::with_capacity(adapters.len());
     for (adapter, descriptor) in adapters.into_iter().zip(descriptors) {
@@ -1146,6 +1295,7 @@ pub async fn run_scan_agent_list(
                 snapshot,
                 input,
                 cancel,
+                audit_deadline,
                 task,
             )
             .await
@@ -1154,13 +1304,16 @@ pub async fn run_scan_agent_list(
             spec,
             name,
             row_id,
-            handle,
+            handle: Some(handle),
         });
     }
 
     let mut results = Vec::with_capacity(spawned.len());
-    for item in spawned {
-        match item.handle.await {
+    for mut item in spawned {
+        let Some(handle) = item.handle.take() else {
+            continue;
+        };
+        match handle.await {
             Ok(result) => results.push(result),
             Err(error) => {
                 tracing::error!(
@@ -1327,5 +1480,21 @@ mod progress_tests {
         assert_eq!(progress.coverage.failed, 1);
         assert!(progress.coverage.partial);
         assert!(!progress.scanners[0].indeterminate);
+    }
+
+    #[test]
+    fn skipped_unknown_coverage_marks_audit_partial_while_not_applicable_does_not() {
+        let mut na = row("osv", "skipped", "completed");
+        na.coverage_status = "not_applicable".into();
+        let mut unk = row("semgrep", "skipped", "completed");
+        unk.coverage_status = "unknown".into();
+
+        let p_na =
+            compute_audit_progress("completed", &[row("cicd", "completed", "completed"), na]);
+        assert!(!p_na.coverage.partial);
+
+        let p_unk =
+            compute_audit_progress("completed", &[row("cicd", "completed", "completed"), unk]);
+        assert!(p_unk.coverage.partial);
     }
 }

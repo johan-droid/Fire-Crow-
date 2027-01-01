@@ -124,7 +124,7 @@ pub fn welcome_email(app_base_url: &str, username: &str) -> AccountEmail {
         "Welcome to Fire Crow",
         &inner,
         "Your account is ready.",
-        &format!("Start your first audit: {0}", escape_html(&start_url)),
+        &format!("Start your first audit: {0}", escape_html_plain(&start_url)),
     )
 }
 
@@ -146,7 +146,7 @@ pub fn deletion_requested_email(
   <li style="margin-bottom:8px;">Scan results and reports tied to your account are anonymized or retained per our retention policy.</li>
 </ul>
 <p style="margin:24px 0;"><a href="{2}" class="btn">Cancel deletion</a></p>
-<p class="muted">If you did not request this, no action is needed — the deletion will not proceed unless you confirm, and you can ignore this message.</p>"#,
+<p class="muted">If you did not request this, please cancel deletion immediately using the link above and secure your account — deletion will proceed automatically after the grace period unless cancelled.</p>"#,
         escape_html(username),
         escape_html(deadline_rfc3339),
         escape_html(cancel_url)
@@ -156,7 +156,10 @@ pub fn deletion_requested_email(
         "Account deletion requested",
         &inner,
         "Your account deletion has been requested.",
-        &format!("Cancellation link: {0}", escape_html(cancel_url)),
+        &format!(
+            "Cancellation link: {0}\nIf you did not request this, please cancel deletion immediately — deletion will proceed automatically after the grace period unless cancelled.",
+            escape_html_plain(cancel_url)
+        ),
     )
 }
 
@@ -183,8 +186,8 @@ pub fn deletion_reminder_email(
         "Your account deletion is approaching.",
         &format!(
             "Deadline: {0} · Cancellation link: {1}",
-            escape_html(deadline_rfc3339),
-            escape_html(cancel_url)
+            escape_html_plain(deadline_rfc3339),
+            escape_html_plain(cancel_url)
         ),
     )
 }
@@ -205,7 +208,7 @@ pub fn deletion_completed_email(app_base_url: &str, username: &str) -> AccountEm
         "Your account has been deleted.",
         &format!(
             "Support: {0}/support",
-            escape_html(app_base_url.trim_end_matches('/'))
+            escape_html_plain(app_base_url.trim_end_matches('/'))
         ),
     )
 }
@@ -272,5 +275,47 @@ mod tests {
         assert!(!email.subject.to_lowercase().contains("password"));
         assert!(!email.subject.to_lowercase().contains("token"));
         assert!(!email.subject.to_lowercase().contains("secret"));
+    }
+
+    #[test]
+    fn deletion_plain_text_does_not_html_escape_urls() {
+        let url = "https://app.example.com/account/deletion-cancel?token=abc&ref=email";
+        let req = deletion_requested_email(
+            "https://app.example.com",
+            "bob",
+            "2027-01-15T00:00:00Z",
+            url,
+        );
+        let rem = deletion_reminder_email(
+            "https://app.example.com",
+            "bob",
+            "2027-01-15T00:00:00Z",
+            url,
+        );
+        assert!(req.text_body.contains(url));
+        assert!(!req.text_body.contains("&amp;"));
+        assert!(rem.text_body.contains(url));
+        assert!(!rem.text_body.contains("&amp;"));
+        // HTML body must still escape query ampersands.
+        assert!(req.html_body.contains("&amp;ref=email"));
+    }
+
+    #[test]
+    fn deletion_requested_email_copy_states_automatic_deletion() {
+        let req = deletion_requested_email(
+            "https://app.example.com",
+            "bob",
+            "2027-01-15T00:00:00Z",
+            "https://app.example.com/account/deletion-cancel?token=abc",
+        );
+        assert!(!req
+            .html_body
+            .contains("will not proceed unless you confirm"));
+        assert!(req
+            .html_body
+            .contains("proceed automatically after the grace period unless cancelled"));
+        assert!(req
+            .text_body
+            .contains("proceed automatically after the grace period unless cancelled"));
     }
 }

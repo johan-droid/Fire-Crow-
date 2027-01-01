@@ -93,14 +93,22 @@ fn subject(report: &CanonicalAuditReport) -> String {
     } else {
         report.identity.repository_url.trim()
     };
-    // Bounded: repository identity is user-controlled, so it is capped.
-    let repository: String = repository.chars().take(120).collect();
+    // Bounded and sanitized: repository identity is user-controlled, so strip
+    // CR/LF to prevent email header injection and cap length.
+    let repository: String = repository
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .take(120)
+        .collect();
     format!(
         "Fire Crow — {} — attempt {} — {}",
         coverage_label(report),
         report.identity.attempt_number,
         repository
     )
+    .chars()
+    .filter(|c| !matches!(c, '\r' | '\n'))
+    .collect()
 }
 
 /// Build the artifact for one execution.
@@ -223,17 +231,26 @@ pub fn render(report: &CanonicalAuditReport, narrative: Option<&ReportNarrative>
         });
     }
     for finding in &report.findings {
-        let location = if finding.location.file.trim().is_empty() {
+        let safe_file = crate::services::redaction::redact_text(&finding.location.file, 260);
+        let location = if safe_file.trim().is_empty() {
             "(no location)".to_string()
         } else if finding.location.line > 0 {
-            format!("{}:{}", finding.location.file, finding.location.line)
+            format!("{}:{}", safe_file, finding.location.line)
         } else {
-            finding.location.file.clone()
+            safe_file
         };
+        // Defense-in-depth bounded redaction for untrusted finding fields
+        // before rendering into email bodies.
+        let safe_title = crate::services::redaction::redact_text(&finding.title, 200);
+        let safe_evidence = crate::services::redaction::redact_text(&finding.evidence, 400);
+        let safe_remediation = finding
+            .remediation
+            .as_deref()
+            .map(|r| crate::services::redaction::redact_text(r, 400));
         text.push_str(&format!(
             "\n  [{}] {}\n    id: {}\n    scanner: {} (rule {})\n    location: {}\n",
             finding.severity.as_str(),
-            finding.title,
+            safe_title,
             finding.id,
             finding.provenance.scanner,
             finding.provenance.rule_id,
@@ -242,9 +259,9 @@ pub fn render(report: &CanonicalAuditReport, narrative: Option<&ReportNarrative>
         // Evidence is already redacted upstream; it is copied, never re-derived
         // and never read back from the repository.
         if !finding.evidence.trim().is_empty() {
-            text.push_str(&format!("    evidence: {}\n", finding.evidence));
+            text.push_str(&format!("    evidence: {}\n", safe_evidence));
         }
-        if let Some(remediation) = &finding.remediation {
+        if let Some(remediation) = &safe_remediation {
             text.push_str(&format!("    remediation: {remediation}\n"));
         }
 
@@ -253,7 +270,7 @@ pub fn render(report: &CanonicalAuditReport, narrative: Option<&ReportNarrative>
              <li><strong>id:</strong> {}</li>\
              <li><strong>scanner:</strong> {} (rule {})</li>\
              <li><strong>location:</strong> {}</li>",
-            escape_html(&finding.title),
+            escape_html(&safe_title),
             escape_html(finding.severity.as_str()),
             escape_html(&finding.id),
             escape_html(&finding.provenance.scanner),
@@ -263,10 +280,10 @@ pub fn render(report: &CanonicalAuditReport, narrative: Option<&ReportNarrative>
         if !finding.evidence.trim().is_empty() {
             html.push_str(&format!(
                 "<li><strong>evidence:</strong> {}</li>",
-                escape_html(&finding.evidence)
+                escape_html(&safe_evidence)
             ));
         }
-        if let Some(remediation) = &finding.remediation {
+        if let Some(remediation) = &safe_remediation {
             html.push_str(&format!(
                 "<li><strong>remediation:</strong> {}</li>",
                 escape_html(remediation)
@@ -291,7 +308,8 @@ pub fn render(report: &CanonicalAuditReport, narrative: Option<&ReportNarrative>
         if !narrative.limitations.is_empty() {
             text.push_str("\n  Limitations carried from the audit:\n");
             for limitation in &narrative.limitations {
-                text.push_str(&format!("    - {limitation}\n"));
+                let safe_limitation = crate::services::redaction::redact_text(limitation, 300);
+                text.push_str(&format!("    - {safe_limitation}\n"));
             }
         }
 
@@ -314,7 +332,8 @@ pub fn render(report: &CanonicalAuditReport, narrative: Option<&ReportNarrative>
         if !narrative.limitations.is_empty() {
             html.push_str("<p>Limitations carried from the audit:</p><ul>");
             for limitation in &narrative.limitations {
-                html.push_str(&format!("<li>{}</li>", escape_html(limitation)));
+                let safe_limitation = crate::services::redaction::redact_text(limitation, 300);
+                html.push_str(&format!("<li>{}</li>", escape_html(&safe_limitation)));
             }
             html.push_str("</ul>");
         }
@@ -324,11 +343,13 @@ pub fn render(report: &CanonicalAuditReport, narrative: Option<&ReportNarrative>
     if !report.limitations.is_empty() {
         text.push_str("\nAudit limitations\n");
         for limitation in &report.limitations {
-            text.push_str(&format!("  - {limitation}\n"));
+            let safe_limitation = crate::services::redaction::redact_text(limitation, 300);
+            text.push_str(&format!("  - {safe_limitation}\n"));
         }
         html.push_str("<h2>Audit limitations</h2><ul>");
         for limitation in &report.limitations {
-            html.push_str(&format!("<li>{}</li>", escape_html(limitation)));
+            let safe_limitation = crate::services::redaction::redact_text(limitation, 300);
+            html.push_str(&format!("<li>{}</li>", escape_html(&safe_limitation)));
         }
         html.push_str("</ul>");
     }
@@ -368,5 +389,63 @@ mod tests {
         }
         // Ampersands are escaped too, so no entity confusion.
         assert_eq!(escape_html("a & b"), "a &amp; b");
+    }
+
+    #[test]
+    fn subject_strips_crlf_characters() {
+        use crate::schemas::canonical_audit::CoverageStatus;
+        use crate::schemas::report::{
+            CoverageState, ReportCoverage, ReportIdentity, ReportSummary,
+        };
+        use std::collections::BTreeMap;
+
+        let mut report = CanonicalAuditReport {
+            report_schema_version: 1,
+            identity: ReportIdentity {
+                audit_id: "a1".into(),
+                execution_id: "e1".into(),
+                attempt_number: 1,
+                repository_url: "https://example.com/org/repo\r\nBcc: evil@attacker.com".into(),
+                repo_branch: "main".into(),
+                repo_owner: "org".into(),
+                repo_name: "repo".into(),
+                snapshot_commit: None,
+                snapshot_file_count: 1,
+                snapshot_total_size: 10,
+                canonical_schema_version: 1,
+                report_schema_version: 1,
+            },
+            coverage: ReportCoverage {
+                state: CoverageState::SuccessClean,
+                status: CoverageStatus::Complete,
+                complete: true,
+                scanner_runs: vec![],
+                successful_scanners: vec![],
+                unsuccessful_scanners: BTreeMap::new(),
+                limitations: vec![],
+            },
+            summary: ReportSummary {
+                headline: "ok".into(),
+                finding_count: 0,
+                findings_by_severity: BTreeMap::new(),
+                findings_by_scanner: BTreeMap::new(),
+                invalid_finding_count: 0,
+                duplicate_group_count: 0,
+                security_score: None,
+            },
+            findings: vec![],
+            correlations: vec![],
+            invalid_findings: vec![],
+            limitations: vec![],
+            disclaimers: vec![],
+        };
+        let subj = subject(&report);
+        assert!(!subj.contains('\r'), "CR leaked into subject: {subj:?}");
+        assert!(!subj.contains('\n'), "LF leaked into subject: {subj:?}");
+
+        report.identity.repository_url = "https://example.com/a\rb\nc".into();
+        let artifact = render(&report, None);
+        assert!(!artifact.subject.contains('\r'));
+        assert!(!artifact.subject.contains('\n'));
     }
 }

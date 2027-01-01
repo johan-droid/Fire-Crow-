@@ -1,0 +1,23 @@
+# Security Remediation Baseline
+
+- **Repository:** `johan-droid/Fire-Crow-`
+- **Branch:** `main`
+- **HEAD SHA:** `3c510bcb813b697535866bbbd3f5c6f15a9678a7`
+- **Local Services Available:**
+  - Docker daemon: running (`29.1.3`)
+  - Local PostgreSQL container: `firecrow-dev-postgres` (`postgres:16-alpine`, currently `Exited (0)`)
+  - Local scanner binaries: `gitleaks 8.30.1`, `osv-scanner 2.7.0`, `semgrep 1.190.0`, `trivy 0.76.1`
+  - Frontend `tsc`: not installed locally (`frontend/node_modules` missing)
+- **Prior CI Run on `HEAD` (`51824329503`):**
+  - `backend`: **FAILED** (`panicking_scanner_persists_failed_and_forces_partial_coverage`, exit 101 — `left: Unavailable, right: Failed` because `PanickingScannerAdapter` used `"semgrep"` name which failed `agent_available("semgrep", Native)` on CI before executing mock panic).
+  - `frontend`: **FAILED** (`261` tests: `246` pass, `0` fail, `15` cancelled — pending Promise in `delivery timeout contract` / `withTimeout`).
+  - `cli-workspace`, `docker-authz-plugin`, `security-audit`, `compose-config`: **PASSED**.
+- **Baseline Test State After Prior Docker-Free Overhaul:**
+  - `cargo check --workspace --all-targets`: EXIT `0` (1 pre-existing warning: unused imports in `backend/src/services/mfa_service.rs:1`)
+  - `docker_free_scanners`: `10/10` passed
+  - `firecrow-backend --lib`: `87/87` passed
+  - `canonical_audit`: `23/23`, `config_security`: `31/31`, `docker_host_boundary`: `15/15`, `osv_egress_policy`: `14/14`, `phase3_engine`: `6/6`, `repo_fetch`: `17/17`, `repo_fetch_bounds`: `10/10`, `sandbox_hardening`: `15/15`, `scan_contract`: `19/19` passed
+  - `firecrow-core` + `firecrow-cli`: `22/22` passed
+  - `docker-authz-plugin`: `43/43` passed
+  - `cargo audit` (workspace): `0` vulns, `1` allowed warning (`chrono 0.4.46` unmaintained `RUSTSEC-2026-0543`), `2` ignored optional sqlx advisories
+  - `cargo audit` (`docker-authz-plugin`): `0` vulns, `3` allowed warnings (yanked `serde`, `serde_core`, `serde_derive` `1.0.229`)

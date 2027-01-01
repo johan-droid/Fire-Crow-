@@ -225,13 +225,15 @@ const VERIFIED_REMEDIATION_PHRASES: [&str; 6] = [
 ];
 
 /// Phrases asserting a confidence value.
-const CONFIDENCE_CLAIM_PHRASES: [&str; 6] = [
+const CONFIDENCE_CLAIM_PHRASES: [&str; 8] = [
     "confidence: high",
     "confidence: medium",
     "confidence: low",
     "confidence is high",
     "confidence is low",
     "high confidence",
+    "medium confidence",
+    "low confidence",
 ];
 
 fn contains_any<'a>(haystack: &str, needles: &'a [&'a str]) -> Option<&'a str> {
@@ -583,7 +585,19 @@ fn validate_prose(
 
     // Remediation phrased as an accomplished fix. `verified: false` is a field a
     // model can set truthfully while still writing "this fixes the issue" in the
-    // prose, so the prose is checked too.
+    // prose, so check executive summary, explanations, and guidance.
+    if contains_any(&narrative.executive_summary, &VERIFIED_REMEDIATION_PHRASES).is_some() {
+        return Err(NarrativeViolation::RemediationStatedAsFact {
+            finding_id: String::from("executive_summary"),
+        });
+    }
+    for explanation in &narrative.finding_explanations {
+        if contains_any(&explanation.explanation, &VERIFIED_REMEDIATION_PHRASES).is_some() {
+            return Err(NarrativeViolation::RemediationStatedAsFact {
+                finding_id: explanation.finding_id.clone(),
+            });
+        }
+    }
     for guidance in &narrative.remediation_guidance {
         if contains_any(&guidance.guidance, &VERIFIED_REMEDIATION_PHRASES).is_some() {
             return Err(NarrativeViolation::RemediationStatedAsFact {

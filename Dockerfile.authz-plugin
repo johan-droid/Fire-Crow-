@@ -10,29 +10,19 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /app
 
-# Build dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config \
-    libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy plugin manifests and source
+# Copy plugin manifests and source (pure Rust + serde_json; no extra system libs)
 COPY docker-authz-plugin/Cargo.toml docker-authz-plugin/Cargo.lock ./
 COPY docker-authz-plugin/src ./src
 
 # Build release binary
 RUN cargo build --release --locked --bin docker-authz-plugin
 
-# Runtime stage — minimal, non-root
+# Runtime stage — minimal, no outbound network or TLS dependencies
 FROM debian:bookworm-slim AS runner
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create non-root user for the plugin
+# Create non-root user and socket/log directories
 RUN groupadd --system --gid 10002 firecrow-authz \
     && useradd --system --uid 10002 --gid firecrow-authz --no-create-home \
         --shell /bin/false firecrow-authz \
@@ -41,6 +31,7 @@ RUN groupadd --system --gid 10002 firecrow-authz \
 
 # Copy compiled binary
 COPY --from=builder /app/target/release/docker-authz-plugin /usr/local/bin/docker-authz-plugin
+RUN chmod 0755 /usr/local/bin/docker-authz-plugin
 
 # The plugin needs to create its socket in /run/docker/plugins/ which is
 # root-owned. We use a setuid helper or run as root with reduced capabilities.

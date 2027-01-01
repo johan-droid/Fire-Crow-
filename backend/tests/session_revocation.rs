@@ -157,12 +157,13 @@ async fn v2_refresh_rotation_is_single_use(pool: PgPool) {
         "V2: replaying a rotated refresh token must be 401, body: {}",
         replay.text()
     );
-    // The successor session survives the replay: a lost consume race costs
-    // only the loser, never the live session.
+    // HIGH-01 / RFC 9700 §4.14.2: replaying a rotated refresh token is
+    // treated as token theft and immediately revokes the entire token family,
+    // invalidating the active successor session as well.
     assert_eq!(
         me(&app, &new_access).await,
-        200,
-        "successor session survives"
+        401,
+        "HIGH-01: replaying a rotated refresh token must revoke the successor session"
     );
 }
 
@@ -252,13 +253,16 @@ async fn v2_concurrent_refresh_has_one_winner(pool: PgPool) {
         "the loser must be rejected, got {codes:?}"
     );
 
+    // Under strict replay-kills-family containment (HIGH-01), the losing
+    // duplicate presentation revokes the shared token family rather than
+    // leaving a potentially hijacked session live.
     let winner = if codes[0] == 200 { res_a } else { res_b };
     let winner_access = access_from_set_cookies(&winner);
     let app_c = support::test_app(pool.clone()).await;
     assert_eq!(
         me(&app_c, &winner_access).await,
-        200,
-        "the single winner holds a working session"
+        401,
+        "HIGH-01: duplicate refresh presentation revokes the token family"
     );
 }
 

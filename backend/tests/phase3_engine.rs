@@ -27,7 +27,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn scanner_adapters_advertise_capabilities_and_applicability() {
     let adapters = default_adapters();
-    assert_eq!(adapters.len(), 4);
+    assert_eq!(adapters.len(), 6);
     assert_eq!(GitleaksAdapter.id(), "gitleaks");
     assert!(!GitleaksAdapter.capabilities().requires_network);
     assert_eq!(SemgrepAdapter.id(), "semgrep");

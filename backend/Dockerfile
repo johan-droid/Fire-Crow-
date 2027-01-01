@@ -9,19 +9,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy backend manifests and source code. The build context is the repository
-# root because backend/Cargo.toml depends on the workspace crate
-# ../crates/firecrow-core. Stage that crate at /crates/firecrow-core so the
-# path resolves from /app and the compile-time CARGO_MANIFEST_DIR stays /app
-# (workspace dirs and scanner rule packs are copied there below).
-COPY backend/Cargo.toml backend/Cargo.lock ./
-COPY backend/src ./src
-COPY backend/migrations ./migrations
-COPY backend/scanners ./scanners
-COPY crates/firecrow-core /crates/firecrow-core
+# Copy workspace manifests and source code so Cargo resolves against the
+# canonical workspace root Cargo.lock (not a drifted standalone lockfile).
+# Build context must be the repository root because backend/Cargo.toml depends
+# on crates/firecrow-core (and workspace resolution requires all member crates).
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY backend ./backend
 
 # Build release binary with optimization
-RUN cargo build --release --locked --bin firecrow-backend
+RUN cargo build --release --locked -p firecrow-backend --bin firecrow-backend
 
 # Runtime stage
 FROM debian:bookworm-slim AS runner
@@ -33,26 +30,44 @@ WORKDIR /app
 # Debian bookworm's docker.io package is pinned to 20.10/24.0 (API 1.41/1.43),
 # which is below the minimum. Download the official Docker CLI binary instead.
 ARG DOCKER_CLI_VERSION=29.1.3
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
-    | tar -xz -C /usr/local/bin --strip-components=1 docker/docker \
-    && rm -rf /var/lib/apt/lists/*
+# Supply-chain guard (MED-16): never download an unverified Docker CLI tarball.
+# Pass --build-arg DOCKER_CLI_SHA256=<verified-sha256> to install the Docker CLI
+# for containerized scanner mode; leave empty for Docker-free native deployments
+# (such as Render Free, SCANNER_EXECUTION_MODE=native).
+# Verified upstream SHA-256 for docker-29.1.3.tgz (x86_64):
+#   c019c608ba2bb009dd673f3230e4d743f36a78d36166c6c2444c05d0aa9ff0d9
+ARG DOCKER_CLI_SHA256=""
+RUN set -eu; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl; \
+    rm -rf /var/lib/apt/lists/*; \
+    if [ -n "${DOCKER_CLI_SHA256}" ]; then \
+      curl -fsSL -o /tmp/docker.tgz \
+        "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz"; \
+      echo "${DOCKER_CLI_SHA256}  /tmp/docker.tgz" | sha256sum -c -; \
+      tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1 docker/docker; \
+      rm -f /tmp/docker.tgz; \
+    else \
+      echo "Skipping Docker CLI install: DOCKER_CLI_SHA256 not provided (native mode only)"; \
+    fi
 
 # Native scanner binaries for the docker-free execution mode
-# (SCANNER_EXECUTION_MODE=native). Pinned to the SAME versions as the container
-# images, and each verified against its published SHA-256 before installation —
-# a swapped or corrupted download fails the build rather than shipping a
-# tampered scanner. Semgrep is deliberately NOT installed here: it is a large
-# Python toolchain whose runtime memory footprint exceeds the free tier, so
-# native mode reports it unavailable (partial coverage, never clean) rather than
-# bloating the image. See docs/deployment/native-scanning.md.
-ARG GITLEAKS_VERSION=8.18.4
-ARG GITLEAKS_SHA256=ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d
-ARG OSV_SCANNER_VERSION=2.2.4
-ARG OSV_SCANNER_SHA256=7702cd1e5d9f5059dd9570f4ad967f27d3c5f5391b371ec937b384c238177f55
+# (SCANNER_EXECUTION_MODE=native). Pinned to verified upstream releases with
+# authentic SHA-256 checksums checked before installation — a swapped or
+# corrupted download fails the build rather than shipping a tampered scanner.
+# Semgrep (Python runtime) is NOT bundled in this free-tier image because its
+# runtime footprint exceeds Render Free's 512 MB limit. Trivy is opt-in via
+# --build-arg INSTALL_TRIVY=true (the unpacked binary is ~168 MB and its DB
+# requires additional memory/disk). Unavailable scanners are reported as
+# skipped / partial coverage, never clean. See docs/deployment/native-scanning.md.
+ARG GITLEAKS_VERSION=8.30.1
+ARG GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+ARG OSV_SCANNER_VERSION=2.7.0
+ARG OSV_SCANNER_SHA256=160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+ARG INSTALL_TRIVY=false
+ARG TRIVY_VERSION=0.76.1
+ARG TRIVY_SHA256=c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
 RUN set -eu; \
     curl -fsSL -o /tmp/gitleaks.tgz \
       "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"; \
@@ -62,7 +77,17 @@ RUN set -eu; \
     curl -fsSL -o /usr/local/bin/osv-scanner \
       "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"; \
     echo "${OSV_SCANNER_SHA256}  /usr/local/bin/osv-scanner" | sha256sum -c -; \
-    chmod 0755 /usr/local/bin/gitleaks /usr/local/bin/osv-scanner
+    chmod 0755 /usr/local/bin/gitleaks /usr/local/bin/osv-scanner; \
+    if [ "${INSTALL_TRIVY}" = "true" ]; then \
+      curl -fsSL -o /tmp/trivy.tgz \
+        "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"; \
+      echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum -c -; \
+      tar -xzf /tmp/trivy.tgz -C /usr/local/bin trivy; \
+      rm -f /tmp/trivy.tgz; \
+      chmod 0755 /usr/local/bin/trivy; \
+    else \
+      echo "Skipping Trivy install: INSTALL_TRIVY=${INSTALL_TRIVY}"; \
+    fi
 
 # Create a dedicated non-root runtime user and application directories.
 # Phase A (F1): the backend reaches Docker only through the mTLS channel
@@ -84,8 +109,8 @@ RUN groupadd --system --gid 10001 firecrow \
 COPY --from=builder /app/target/release/firecrow-backend /usr/local/bin/firecrow-backend
 
 # Copy migrations and scanner rulepack
-COPY --from=builder /app/migrations /app/migrations
-COPY --from=builder /app/scanners /app/scanners
+COPY --from=builder /app/backend/migrations /app/migrations
+COPY --from=builder /app/backend/scanners /app/scanners
 
 ENV HOST=0.0.0.0
 # Default only: Render injects the real runtime PORT at deploy time and the

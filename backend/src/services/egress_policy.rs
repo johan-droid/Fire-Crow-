@@ -101,6 +101,15 @@ pub fn evaluate_ip(ip: IpAddr) -> EgressDecision {
                     (segs[7] & 0xff) as u8,
                 )));
             }
+            // IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765)
+            if segs[0..5] == [0, 0, 0, 0, 0xffff] && segs[5] == 0 {
+                return evaluate_ip(IpAddr::V4(Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                )));
+            }
             // NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16),
             // Teredo (2001::/32), site-local (fec0::/10), discard (100::/64),
             // benchmark (2001:2::/48).
@@ -121,11 +130,17 @@ pub fn evaluate_ip(ip: IpAddr) -> EgressDecision {
             if ipv6.is_unique_local() {
                 return EgressDecision::Block("IPv6 unique-local blocked");
             }
-            // Multicast (ff00::/8) and documentation (2001:db8::/32) ranges
-            // are never legitimate OSV destinations.
-            if ipv6.is_multicast() || (ipv6.segments()[0] == 0x2001 && ipv6.segments()[1] == 0x0db8)
+            // Multicast (ff00::/8), documentation (2001:db8::/32, 3fff::/20),
+            // ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28), and SRv6 SID (5f00::/16)
+            // ranges are never legitimate OSV destinations.
+            if ipv6.is_multicast()
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000)
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010)
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
+                || segs[0] == 0x5f00
             {
-                return EgressDecision::Block("IPv6 multicast/documentation blocked");
+                return EgressDecision::Block("IPv6 multicast/documentation/reserved blocked");
             }
             EgressDecision::Allow
         }
@@ -139,53 +154,68 @@ pub fn evaluate_ip(ip: IpAddr) -> EgressDecision {
 /// would fall through to the hostname path and be blocked only by luck of
 /// the allowlist; canonicalizing first gives the precise block reason and
 /// keeps the policy correct even if the allowlist ever widens.
+fn parse_inet_aton_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || hex.len() > 8 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else if part.len() > 1 && part.starts_with('0') {
+        if !part.chars().all(|c| ('0'..='7').contains(&c)) {
+            return None;
+        }
+        u32::from_str_radix(part, 8).ok()
+    } else {
+        if !part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    }
+}
+
 fn parse_alt_ipv4(host: &str) -> Option<Ipv4Addr> {
-    // Integer forms (`0x7f000001`, `2130706433`) only exist without dots;
-    // dotted input always takes the dotted-quad path below.
-    if !host.contains('.') {
-        if let Some(hex) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X")) {
-            if hex.is_empty() || hex.len() > 8 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                return None;
-            }
-            return u32::from_str_radix(hex, 16).ok().map(Ipv4Addr::from);
-        }
-        if !host.is_empty() && host.chars().all(|c| c.is_ascii_digit()) {
-            return host.parse::<u32>().ok().map(Ipv4Addr::from);
-        }
+    if host.is_empty() {
         return None;
     }
     let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
+    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
         return None;
     }
-    let mut out = [0u8; 4];
+    let mut vals = [0u32; 4];
     for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            return None;
-        }
-        let value: u32 =
-            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-                if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return None;
-                }
-                u32::from_str_radix(hex, 16).ok()?
-            } else if part.len() > 1 && part.starts_with('0') {
-                if !part.chars().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                u32::from_str_radix(part, 8).ok()?
-            } else {
-                if !part.chars().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                part.parse::<u32>().ok()?
-            };
-        if value > 255 {
-            return None;
-        }
-        out[i] = value as u8;
+        vals[i] = parse_inet_aton_part(part)?;
     }
-    Some(Ipv4Addr::new(out[0], out[1], out[2], out[3]))
+    // POSIX inet_aton forms:
+    // - `a` (32-bit)
+    // - `a.b` (8-bit, 24-bit)
+    // - `a.b.c` (8-bit, 8-bit, 16-bit)
+    // - `a.b.c.d` (four 8-bit octets)
+    let addr = match parts.len() {
+        1 => vals[0],
+        2 => {
+            if vals[0] > 0xff || vals[1] > 0x00ff_ffff {
+                return None;
+            }
+            (vals[0] << 24) | vals[1]
+        }
+        3 => {
+            if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0x0000_ffff {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | vals[2]
+        }
+        4 => {
+            if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(addr))
 }
 
 /// Evaluates whether a destination host (hostname or IP string) and port are permitted.
@@ -399,5 +429,66 @@ mod tests {
             evaluate_egress_target("api.osv.dev", 53),
             EgressDecision::Block("non-443 port blocked; only HTTPS (443) permitted")
         );
+    }
+
+    #[test]
+    fn test_ipv4_translated_ipv6_blocked() {
+        for addr in [
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:192.168.1.1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(
+                matches!(evaluate_ip(ip), EgressDecision::Block(_)),
+                "IPv4-translated IPv6 {addr} must be blocked"
+            );
+        }
+        let public_translated: IpAddr = "::ffff:0:93.184.216.34".parse().unwrap();
+        assert_eq!(evaluate_ip(public_translated), EgressDecision::Allow);
+        assert!(matches!(
+            evaluate_egress_target("::ffff:0:93.184.216.34", 443),
+            EgressDecision::Block(_)
+        ));
+    }
+
+    #[test]
+    fn test_inet_aton_short_forms_and_new_ipv6_reserved_ranges_blocked() {
+        assert_eq!(parse_alt_ipv4("127.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_alt_ipv4("127.0.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_alt_ipv4("0x7f.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(
+            parse_alt_ipv4("169.254.43518"),
+            Some(Ipv4Addr::new(169, 254, 169, 254))
+        );
+        assert_eq!(
+            parse_alt_ipv4("017700000001"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert!(matches!(
+            evaluate_egress_target("127.1", 443),
+            EgressDecision::Block("loopback blocked")
+        ));
+        assert!(matches!(
+            evaluate_egress_target("169.254.43518", 443),
+            EgressDecision::Block("cloud metadata and link-local blocked")
+        ));
+        for addr in [
+            "3fff::1",
+            "3fff:fff::1",
+            "2001:10::1",
+            "2001:20::1",
+            "5f00::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(
+                matches!(evaluate_ip(ip), EgressDecision::Block(_)),
+                "reserved IPv6 {addr} must be blocked"
+            );
+        }
+        // Adjacent non-reserved address stays allowed.
+        let allowed_v6: IpAddr = "3fff:1000::1".parse().unwrap();
+        assert_eq!(evaluate_ip(allowed_v6), EgressDecision::Allow);
     }
 }

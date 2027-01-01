@@ -836,4 +836,15 @@ impl ScannerAdapter for OsvAdapter {
     fn scanner_spec(&self) -> Scanner {
         Scanner::osv()
     }
+
+    fn run<'a>(
+        &'a self,
+        input: &'a ScanInput,
+        sandbox: &'a SandboxManager,
+        cancel: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ScannerResult> + Send + 'a>> {
+        // HIGH-14 fix: always go through fail-closed `run_dependency_scan` so
+        // `OSV_EGRESS_PROXY` is enforced consistently across both modes.
+        Box::pin(async move { run_dependency_scan(input, sandbox, cancel).await })
+    }
 }

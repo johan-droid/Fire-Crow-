@@ -22,11 +22,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Scanner identity expected by canonical normalization.
-const KNOWN_SCANNERS: [(&str, &str); 4] = [
+const KNOWN_SCANNERS: [(&str, &str); 6] = [
+    ("native", "native"),
+    ("cicd", "cicd"),
     ("gitleaks", "secret"),
     ("osv", "dependency"),
     ("semgrep", "sast"),
-    ("cicd", "cicd"),
+    ("trivy", "trivy"),
 ];
 
 /// Input for one canonical audit.
@@ -439,6 +441,11 @@ fn normalize_finding(
         "gitleaks" => EvidenceKind::Secret,
         "osv" => EvidenceKind::Dependency,
         "semgrep" | "cicd" => EvidenceKind::Source,
+        "native" | "trivy" => match metadata.get("category").and_then(|v| v.as_str()) {
+            Some("secret") => EvidenceKind::Secret,
+            Some("dependency") => EvidenceKind::Dependency,
+            _ => EvidenceKind::Source,
+        },
         _ => EvidenceKind::Unknown,
     };
     let evidence_text = finding
@@ -1091,7 +1098,10 @@ mod expected_scanner_tests {
             &crate::scanners::agent::SCANNER_AGENT_NAMES,
             &input,
         );
-        assert_eq!(results.len(), 4);
+        assert_eq!(
+            results.len(),
+            crate::scanners::agent::SCANNER_AGENT_NAMES.len()
+        );
         let refs: Vec<&ScannerResult> = results.iter().collect();
         let (_findings, coverage, detail) = aggregate_scan_results(&refs);
         assert!(!coverage.complete);

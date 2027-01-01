@@ -25,6 +25,32 @@ fn sanitize_html_entities(input: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
+fn strip_markdown_inline_breaks(input: &str) -> String {
+    input
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '`' => None,
+            '\n' => Some(' '),
+            other => Some(other),
+        })
+        .collect()
+}
+
+fn sanitize_markdown_inline(input: &str) -> String {
+    sanitize_html_entities(&strip_markdown_inline_breaks(input))
+}
+
+fn sanitize_reference_url(raw: &str) -> Option<String> {
+    let cleaned = strip_markdown_inline_breaks(raw);
+    let trimmed = cleaned.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(sanitize_html_entities(trimmed))
+    } else {
+        None
+    }
+}
+
 /// Neutralize a code fence in evidence.
 ///
 /// Break any triple-backtick run so pasted evidence cannot terminate the code
@@ -176,7 +202,13 @@ impl ReportGenerator {
             if report.coverage.successful_scanners.is_empty() {
                 "(none)".to_string()
             } else {
-                report.coverage.successful_scanners.join(", ")
+                report
+                    .coverage
+                    .successful_scanners
+                    .iter()
+                    .map(|s| sanitize_markdown_inline(s))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             }
         ));
         md.push_str(&format!(
@@ -188,7 +220,13 @@ impl ReportGenerator {
                     .coverage
                     .unsuccessful_scanners
                     .iter()
-                    .map(|(scanner, status)| format!("{scanner} ({status})"))
+                    .map(|(scanner, status)| {
+                        format!(
+                            "{} ({})",
+                            sanitize_markdown_inline(scanner),
+                            sanitize_markdown_inline(status)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             }
@@ -240,7 +278,7 @@ impl ReportGenerator {
             };
             md.push_str(&format!(
                 "**Location:** `{}`\n\n",
-                location.replace('`', "")
+                strip_markdown_inline_breaks(&location)
             ));
             if let Some(cwe) = finding.cwe_id.as_deref() {
                 md.push_str(&format!("**CWE:** {}\n\n", sanitize_html_entities(cwe)));
@@ -274,10 +312,12 @@ impl ReportGenerator {
             if !finding.references.is_empty() {
                 md.push_str("**References:**\n\n");
                 for reference in &finding.references {
+                    let safe_url = sanitize_reference_url(&reference.url)
+                        .unwrap_or_else(|| "[disallowed URL scheme]".to_string());
                     md.push_str(&format!(
                         "- [{}] {}\n",
-                        sanitize_html_entities(&reference.reference_type),
-                        sanitize_html_entities(&reference.url)
+                        sanitize_markdown_inline(&reference.reference_type),
+                        safe_url
                     ));
                 }
                 md.push('\n');

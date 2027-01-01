@@ -250,7 +250,13 @@ async fn a_retry_does_not_overwrite_the_previous_executions_report(pool: PgPool)
     finalize_execution(
         &pool,
         &first,
-        &finalization_for(&first, &f1, &build_audit(&f1)),
+        &Finalization {
+            coverage_status: "partial".into(),
+            coverage_complete: false,
+            security_score: None,
+            job_status: "partial".into(),
+            ..finalization_for(&first, &f1, &build_audit(&f1))
+        },
     )
     .await
     .unwrap();
@@ -564,7 +570,13 @@ async fn the_api_keeps_historical_execution_reports_distinct(pool: PgPool) {
     finalize_execution(
         &pool,
         &first,
-        &finalization_for(&first, &f1, &build_audit(&f1)),
+        &Finalization {
+            coverage_status: "partial".into(),
+            coverage_complete: false,
+            security_score: None,
+            job_status: "partial".into(),
+            ..finalization_for(&first, &f1, &build_audit(&f1))
+        },
     )
     .await
     .unwrap();
